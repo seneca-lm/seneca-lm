@@ -413,7 +413,7 @@ def cmd_join(args: argparse.Namespace) -> int:
         signal.signal(signal.SIGTERM, _on_signal)
 
     http_timeout = httpx.Timeout(connect=30.0, read=600.0, write=300.0, pool=30.0)
-    with httpx.Client(base_url=url, timeout=http_timeout) as client:
+    with httpx.Client(base_url=url, timeout=http_timeout, headers={"User-Agent": "SENECA-Node/0.1"}) as client:
         api_key = args.api_key or cfg.get("api_key")
         if args.anon or not api_key:
             priv, pub_hex = _load_or_create_ed25519()

@@ -170,7 +170,7 @@ def submit_report(
         "log_tail": scrub_text(log_tail, max_len=12000),
     }
     url = coordinator_url.rstrip("/") + "/v1/reports"
-    with httpx.Client(timeout=20.0) as client:
+    with httpx.Client(timeout=20.0, headers={"User-Agent": "SENECA-Node/0.1"}) as client:
         r = client.post(url, json=payload)
         r.raise_for_status()
         return r.json()
