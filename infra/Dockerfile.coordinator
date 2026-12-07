@@ -1,0 +1,16 @@
+FROM python:3.12-slim
+
+WORKDIR /app
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+COPY pyproject.toml LICENSE ./
+COPY seneca ./seneca
+COPY web ./web
+COPY assets ./assets
+
+RUN pip install --no-cache-dir --upgrade pip \
+ && pip install --no-cache-dir ".[coordinator]" "psycopg[binary]>=3.2.0"
+
+EXPOSE 8000
+CMD ["uvicorn", "seneca.coordinator.app:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2"]

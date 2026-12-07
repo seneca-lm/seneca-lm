@@ -1,0 +1,186 @@
+"""Background Hugging Face Checkpoint Mirror for SENECA V4 (`SENECA-mini-preview`).
+
+Watches local SENECA round checkpoints (`round_XXXXX.safetensors`), compresses each new round
+with zstd-1 (~684 MB instead of 911 MB), and uploads it to a private Hugging Face model repo
+(`<owner>/seneca-v4-checkpoints`) in the background so Vast.ai GPU pods can pull checkpoints at
+datacenter 10 Gbps (~2 seconds instead of ~7 minutes over home upload).
+
+Security:
+  - Reads the HF token exclusively from `~/.local/state/server-manager-web/data-sources/integrationen.json`
+  - Never prints or logs the token
+  - Creates the target repo with `private=True`
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import time
+
+INTEGRATION_PATH = Path.home() / ".local" / "state" / "server-manager-web" / "data-sources" / "integrationen.json"
+CKPT_DIR = Path.home() / ".local" / "state" / "seneca" / "storage" / "runs" / "seneca-mini-preview" / "checkpoints"
+STATUS_PATH = Path.home() / ".local" / "state" / "seneca" / "hf_mirror_status.json"
+KEEP_REMOTE_ROUNDS = 2
+
+
+def load_hf_config() -> tuple[str | None, str | None]:
+    if not INTEGRATION_PATH.is_file():
+        return None, None
+    try:
+        doc = json.loads(INTEGRATION_PATH.read_text(encoding="utf-8"))
+        tok = str(doc.get("hf_token") or "").strip()
+        repo_base = str(doc.get("repo") or "").strip()
+        if not tok or "/" not in repo_base:
+            return None, None
+        owner = repo_base.split("/", 1)[0]
+        return tok, f"{owner}/seneca-v4-checkpoints"
+    except Exception:
+        return None, None
+
+
+def write_status(**fields) -> None:
+    STATUS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    doc = {}
+    if STATUS_PATH.is_file():
+        try:
+            doc = json.loads(STATUS_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            doc = {}
+    doc.update(fields)
+    doc["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    tmp = STATUS_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+    tmp.replace(STATUS_PATH)
+
+
+def latest_local_round() -> tuple[int, Path] | None:
+    if not CKPT_DIR.is_dir():
+        return None
+    best_r = -1
+    best_p: Path | None = None
+    for f in CKPT_DIR.glob("round_*.safetensors"):
+        try:
+            r = int(f.stem.split("_")[1])
+            if r > best_r and f.stat().st_size > 1024:
+                best_r = r
+                best_p = f
+        except Exception:
+            pass
+    return (best_r, best_p) if best_p is not None else None
+
+
+def ensure_zst(ckpt_path: Path) -> Path:
+    import zstandard as zstd
+
+    zst_path = ckpt_path.with_suffix(".safetensors.zst")
+    if zst_path.is_file() and zst_path.stat().st_mtime >= ckpt_path.stat().st_mtime and zst_path.stat().st_size > 1024:
+        return zst_path
+    tmp = zst_path.with_suffix(f".zst.tmp.{os.getpid()}")
+    cctx = zstd.ZstdCompressor(level=1, threads=min(8, os.cpu_count() or 2))
+    with open(ckpt_path, "rb") as fin, open(tmp, "wb") as fout:
+        cctx.copy_stream(fin, fout)
+    tmp.replace(zst_path)
+    return zst_path
+
+
+def prune_old_remote(api, repo_id: str, latest_r: int) -> None:
+    try:
+        files = api.list_repo_files(repo_id=repo_id, repo_type="model")
+        for fn in files:
+            if fn.startswith("round_") and fn.endswith(".safetensors.zst"):
+                try:
+                    r = int(fn.split("_")[1].split(".")[0])
+                    if r < latest_r - (KEEP_REMOTE_ROUNDS - 1):
+                        api.delete_file(
+                            path_in_repo=fn,
+                            repo_id=repo_id,
+                            repo_type="model",
+                            commit_message=f"Prune superseded checkpoint round {r}",
+                        )
+                        print(f"[HF-Mirror] Pruned old remote {fn}", flush=True)
+                except Exception:
+                    pass
+    except Exception as exc:
+        print(f"[HF-Mirror] Prune warning: {exc}", flush=True)
+
+
+def main() -> int:
+    from huggingface_hub import HfApi
+
+    tok, repo_id = load_hf_config()
+    if not tok or not repo_id:
+        print("[HF-Mirror] No Hugging Face token/owner configured — exiting.", flush=True)
+        write_status(configured=False, state="unconfigured")
+        return 1
+
+    api = HfApi(token=tok)
+    api.create_repo(repo_id=repo_id, repo_type="model", private=True, exist_ok=True)
+    print(f"[HF-Mirror] Private checkpoint mirror active -> {repo_id}", flush=True)
+
+    # Discover already-uploaded rounds on HF so restarts don't re-upload
+    uploaded_rounds: set[int] = set()
+    try:
+        for fn in api.list_repo_files(repo_id=repo_id, repo_type="model"):
+            if fn.startswith("round_") and fn.endswith(".safetensors.zst"):
+                try:
+                    uploaded_rounds.add(int(fn.split("_")[1].split(".")[0]))
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    latest_uploaded = max(uploaded_rounds) if uploaded_rounds else -1
+    write_status(
+        configured=True,
+        repo=repo_id,
+        state="idle",
+        latest_round=latest_uploaded if latest_uploaded >= 0 else None,
+        uploading_round=None,
+        error=None,
+    )
+
+    while True:
+        try:
+            cur = latest_local_round()
+            if cur is not None:
+                r_num, r_path = cur
+                if r_num not in uploaded_rounds:
+                    t0 = time.perf_counter()
+                    zst_path = ensure_zst(r_path)
+                    sz_mb = zst_path.stat().st_size / (1024**2)
+                    remote_name = zst_path.name
+                    print(f"[HF-Mirror] Uploading {remote_name} ({sz_mb:.1f} MB) -> {repo_id} ...", flush=True)
+                    write_status(state="uploading", uploading_round=r_num, error=None)
+                    api.upload_file(
+                        path_or_fileobj=str(zst_path),
+                        path_in_repo=remote_name,
+                        repo_id=repo_id,
+                        repo_type="model",
+                        commit_message=f"SENECA V4 round {r_num:05d}",
+                    )
+                    dt = max(0.1, time.perf_counter() - t0)
+                    uploaded_rounds.add(r_num)
+                    latest_uploaded = max(latest_uploaded, r_num)
+                    print(
+                        f"[HF-Mirror] Uploaded {remote_name} in {dt:.1f}s ({sz_mb / dt:.1f} MB/s)!",
+                        flush=True,
+                    )
+                    write_status(
+                        state="synced",
+                        latest_round=latest_uploaded,
+                        uploading_round=None,
+                        last_upload_sec=round(dt, 1),
+                        last_mb_per_sec=round(sz_mb / dt, 2),
+                        error=None,
+                    )
+                    prune_old_remote(api, repo_id, latest_uploaded)
+        except Exception as exc:
+            err = str(exc)[:240]
+            print(f"[HF-Mirror] Upload error: {err}", flush=True)
+            write_status(state="error", uploading_round=None, error=err)
+            time.sleep(20.0)
+            continue
+        time.sleep(5.0)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

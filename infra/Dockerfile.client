@@ -1,0 +1,14 @@
+# GPU-ready Linux contributor container (NVIDIA CUDA or AMD ROCm compatible base)
+FROM pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
+
+WORKDIR /app
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+COPY pyproject.toml LICENSE ./
+COPY seneca ./seneca
+
+RUN pip install --no-cache-dir -e ".[client]"
+
+ENTRYPOINT ["seneca-node"]
+CMD ["join", "--anon"]

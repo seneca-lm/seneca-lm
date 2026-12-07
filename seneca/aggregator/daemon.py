@@ -1,0 +1,377 @@
+"""Standalone SENECA Round Aggregator (works locally, on a GPU VM, or inside Modal Serverless L4)."""
+from __future__ import annotations
+
+import logging
+import os
+from pathlib import Path
+import time
+from typing import Any
+
+import httpx
+import numpy as np
+import torch
+
+from seneca.aggregator.outer_opt import OuterNesterovOptimizer, evaluate_holdout_ppl
+from seneca.aggregator.verify import CandidateDelta, verify_and_aggregate
+from seneca.coordinator.storage import StorageBackend, build_storage_from_env
+from seneca.shared.codec import decode_delta_bytes
+from seneca.shared.manifest import RunManifest
+from seneca.shared.models import build_model
+
+log = logging.getLogger("seneca.aggregator")
+
+
+def load_canary_batches(
+    canary_path: str | Path,
+    num_batches: int = 6,
+    batch_size: int = 2,
+    seq_len: int = 512,
+) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    """Loads deterministic (x, y) holdout slices from a uint16 private canary .bin file."""
+    p = Path(canary_path)
+    if not p.is_file():
+        return []
+    raw = np.memmap(p, dtype=np.uint16, mode="r")
+    stride = seq_len + 1
+    needed = num_batches * batch_size * stride
+    if len(raw) < stride * 2:
+        return []
+    # Spread deterministic slices evenly across the canary shard for broad domain coverage
+    max_start = max(1, len(raw) - stride)
+    total_seqs = num_batches * batch_size
+    step = max(stride, max_start // max(1, total_seqs))
+    batches: list[tuple[torch.Tensor, torch.Tensor]] = []
+    idx = 0
+    for _ in range(num_batches):
+        xs = []
+        ys = []
+        for _ in range(batch_size):
+            off = (idx * step) % max_start
+            seq = np.asarray(raw[off : off + stride], dtype=np.int64)
+            if len(seq) < stride:
+                continue
+            xs.append(torch.from_numpy(seq[:-1]))
+            ys.append(torch.from_numpy(seq[1:]))
+            idx += 1
+        if xs:
+            batches.append((torch.stack(xs, dim=0), torch.stack(ys, dim=0)))
+    return batches
+
+
+def run_single_aggregation_cycle(
+    coordinator_url: str,
+    internal_secret: str,
+    storage: StorageBackend | None = None,
+    run_id: str | None = None,
+    holdout_batches: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
+    device: str | None = None,
+    baseline_cache: dict[str, float] | None = None,
+    canary_monitor_only: bool = False,
+) -> dict[str, Any]:
+    """Polls Coordinator for pending deltas; if quorum is reached, verifies, updates & publishes checkpoint."""
+    store = storage or build_storage_from_env()
+    dev = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    headers = {"X-Seneca-Internal-Secret": internal_secret}
+
+    with httpx.Client(base_url=coordinator_url.rstrip("/"), timeout=120.0) as client:
+        params = {"run_id": run_id} if run_id else {}
+        resp = client.get("/v1/internal/pending-submissions", headers=headers, params=params)
+        resp.raise_for_status()
+        payload = resp.json()
+
+        if not payload["quorum_reached"]:
+            return {
+                "aggregated": False,
+                "reason": f"Waiting for quorum ({len(payload['submissions'])}/{payload['quorum']})",
+            }
+
+        # Coalescing window: when a 4x/8x GPU pod finishes a round, GPUs submit within ~15-25s of
+        # each other. Waiting briefly once when quorum==2 avoids splitting 4 same-round GPUs into
+        # two back-to-back stale steps!
+        coalesce_sec = float(os.getenv("SENECA_COALESCE_SECONDS", "0"))
+        if coalesce_sec > 0 and len(payload["submissions"]) < max(4, int(payload["quorum"])):
+            time.sleep(coalesce_sec)
+            resp2 = client.get("/v1/internal/pending-submissions", headers=headers, params=params)
+            resp2.raise_for_status()
+            payload = resp2.json()
+
+        manifest = RunManifest.model_validate(payload["manifest"])
+        model = build_model(manifest.arch).to(dev)
+        expected_shapes = {k: tuple(v.shape) for k, v in model.state_dict().items()}
+
+        ckpt_key = payload["latest_checkpoint_key"]
+        if ckpt_key and store.exists(ckpt_key):
+            master_state = OuterNesterovOptimizer.load_safetensors_bytes(store.read_bytes(ckpt_key))
+            model.load_state_dict({k: v.to(dev) for k, v in master_state.items()}, strict=True)
+        else:
+            master_state = {k: v.detach().float().cpu().clone() for k, v in model.state_dict().items()}
+
+        outer_opt = OuterNesterovOptimizer(
+            master_state,
+            lr_outer=manifest.outer_lr,
+            momentum=manifest.outer_momentum,
+        )
+
+        # Decode & Layer-1 verify all pending submissions
+        candidates: list[CandidateDelta] = []
+        pre_verdicts: list[dict[str, Any]] = []
+        for s in payload["submissions"]:
+            try:
+                blob = store.read_bytes(s["delta_object_key"])
+                delta = decode_delta_bytes(
+                    blob,
+                    expected_sha256=s["delta_sha256"],
+                    expected_shapes=expected_shapes,
+                )
+                candidates.append(
+                    CandidateDelta(
+                        submission_id=s["submission_id"],
+                        user_id=s["user_id"],
+                        trust_score=float(s["trust_score"]),
+                        staleness=int(s["staleness"]),
+                        delta=delta,
+                        tokens_processed=int(s.get("tokens_processed") or 0),
+                    )
+                )
+            except Exception as exc:
+                pre_verdicts.append(
+                    {
+                        "submission_id": s["submission_id"],
+                        "status": "rejected_numerical",
+                        "reason": f"Decode/SHA256 verification failed: {exc}",
+                    }
+                )
+
+        baseline_ppl: float | None = None
+        holdout_fn = None
+        if holdout_batches:
+            if baseline_cache is not None and ckpt_key and ckpt_key in baseline_cache:
+                baseline_ppl = baseline_cache[ckpt_key]
+            else:
+                baseline_ppl = evaluate_holdout_ppl(model, outer_opt.master_weights, holdout_batches, device=dev)
+                if baseline_cache is not None and ckpt_key:
+                    baseline_cache[ckpt_key] = baseline_ppl
+
+            if not canary_monitor_only:
+                def _eval_delta(agg_d: dict[str, torch.Tensor]) -> float:
+                    cand_w = outer_opt.preview_step(agg_d)
+                    return evaluate_holdout_ppl(model, cand_w, holdout_batches, device=dev)
+
+                holdout_fn = _eval_delta
+
+        report = verify_and_aggregate(
+            candidates=candidates,
+            expected_shapes=expected_shapes,
+            cosine_min_sim=manifest.cosine_min_sim,
+            trim_ratio=manifest.trim_ratio,
+            max_norm_ratio=manifest.max_norm_ratio,
+            max_staleness=manifest.max_staleness,
+            holdout_eval_fn=holdout_fn,
+            baseline_val_ppl=baseline_ppl,
+            max_val_ppl_regression=manifest.max_val_ppl_regression,
+        )
+
+        # Load persistent outer Nesterov velocity if present (prevents stateless 1.33x overshoot!)
+        vel_key = f"runs/{payload['run_id']}/checkpoints/outer_velocity.safetensors"
+        if store.exists(vel_key):
+            try:
+                vel_sd = OuterNesterovOptimizer.load_safetensors_bytes(store.read_bytes(vel_key))
+                if set(vel_sd.keys()) == set(outer_opt.velocity.keys()):
+                    outer_opt.velocity = vel_sd
+            except Exception as exc:
+                log.warning("Could not load outer velocity buffer (starting fresh): %s", exc)
+
+        # Staleness-aware outer LR damping: weighted_trimmed_mean normalizes weights to 1.0 even
+        # when all submissions are stale, so we must damp lr_scale explicitly by mean staleness!
+        accepted_ids = {v.submission_id for v in report.verdicts if v.status == "accepted"}
+        accepted_cands = [c for c in candidates if c.submission_id in accepted_ids]
+        mean_staleness = (
+            sum(max(0, c.staleness) for c in accepted_cands) / len(accepted_cands)
+            if accepted_cands
+            else 0.0
+        )
+        # Gentle staleness scaling (0->1.0, 1->0.74, 2->0.59) paired with adaptive val_ppl line-search
+        # below so staggered multi-GPU pods don't get choked to 10% LR while still preventing overshoots!
+        has_vel = any(float(v.abs().max().item()) > 0.0 for v in outer_opt.velocity.values())
+        cold_scale = 1.0 / (1.0 + outer_opt.momentum) if not has_vel else 1.0
+        lr_scale = (1.0 / (1.0 + 0.35 * mean_staleness)) * cold_scale
+
+        new_round = int(payload["current_round"]) + 1
+        new_ckpt_key = f"runs/{payload['run_id']}/checkpoints/round_{new_round:05d}.safetensors"
+        val_ppl_after = report.val_ppl_after
+        if report.aggregated_delta is not None:
+            if holdout_batches and canary_monitor_only and baseline_ppl is not None:
+                # Greedy best-step val_ppl line-search: evaluate candidate outer step sizes and
+                # ALWAYS pick the one that achieves the LOWEST holdout val_ppl (never drifts upward!).
+                max_jump = float(os.getenv("SENECA_MAX_PPL_JUMP", "1.015"))
+                best_scale: float | None = None
+                best_ppl = float("inf")
+                for mult in (1.0, 0.5, 0.25, 0.125):
+                    trial_scale = lr_scale * mult
+                    cand_w = outer_opt.preview_step(report.aggregated_delta, lr_scale=trial_scale)
+                    trial_ppl = evaluate_holdout_ppl(model, cand_w, holdout_batches, device=dev)
+                    log.info(
+                        "Line-search mult=%.3f (lr_scale=%.3f): val_ppl %.2f -> %.2f",
+                        mult, trial_scale, baseline_ppl, trial_ppl,
+                    )
+                    if trial_ppl < best_ppl:
+                        best_ppl = trial_ppl
+                        best_scale = trial_scale
+                    # Early-exit if 1.0x already improved val_ppl by >= 2%
+                    if mult == 1.0 and trial_ppl <= baseline_ppl * 0.98:
+                        break
+                    # Stop shrinking if smaller step got worse than previous best
+                    if best_scale is not None and trial_ppl > best_ppl * 1.01 and best_ppl <= baseline_ppl * max_jump:
+                        break
+                if best_scale is not None and best_ppl <= baseline_ppl * max_jump:
+                    outer_opt.step(report.aggregated_delta, lr_scale=best_scale)
+                    val_ppl_after = best_ppl
+                    log.info(
+                        "Committed outer step lr_scale=%.3f (val_ppl %.2f -> %.2f, staleness=%.1f)",
+                        best_scale, baseline_ppl, best_ppl, mean_staleness,
+                    )
+                else:
+                    # Dampen stale velocity so momentum doesn't keep pushing uphill
+                    for k in outer_opt.velocity:
+                        outer_opt.velocity[k].mul_(0.5)
+                    log.warning(
+                        "Skipped uphill outer step (best_ppl=%.2f vs base=%.2f, staleness=%.1f); damped velocity.",
+                        best_ppl, baseline_ppl, mean_staleness,
+                    )
+                    val_ppl_after = baseline_ppl
+            else:
+                outer_opt.step(report.aggregated_delta, lr_scale=lr_scale)
+                if holdout_batches and canary_monitor_only:
+                    val_ppl_after = evaluate_holdout_ppl(model, outer_opt.master_weights, holdout_batches, device=dev)
+
+        ckpt_bytes, ckpt_sha = outer_opt.export_safetensors_bytes(dtype=torch.bfloat16)
+        store.write_bytes(new_ckpt_key, ckpt_bytes)
+        try:
+            from safetensors.torch import save as st_save
+            vel_bytes = st_save({k: v.to(torch.bfloat16).contiguous() for k, v in outer_opt.velocity.items()})
+            store.write_bytes(vel_key, vel_bytes)
+        except Exception as exc:
+            log.warning("Could not persist outer velocity buffer: %s", exc)
+
+        verdicts = pre_verdicts + [
+            {
+                "submission_id": v.submission_id,
+                "status": v.status,
+                "cosine_sim": v.cosine_sim,
+                "norm_ratio": v.norm_ratio,
+                "reason": v.reason,
+            }
+            for v in report.verdicts
+        ]
+        fin = client.post(
+            "/v1/internal/finalize-round",
+            headers=headers,
+            json={
+                "run_id": payload["run_id"],
+                "new_round": new_round,
+                "checkpoint_key": new_ckpt_key,
+                "checkpoint_sha256": ckpt_sha,
+                "val_ppl_before": report.val_ppl_before,
+                "val_ppl_after": val_ppl_after,
+                "bisection_triggered": report.bisection_triggered,
+                "verdicts": verdicts,
+            },
+        )
+        fin.raise_for_status()
+        if val_ppl_after is not None and baseline_cache is not None:
+            baseline_cache[new_ckpt_key] = float(val_ppl_after)
+
+        # Auto-prune old already-aggregated deltas & superseded checkpoints to prevent SSD fill-up
+        try:
+            root_dir = getattr(store, "root", None)
+            if root_dir is not None:
+                run_dir = Path(root_dir) / "runs" / payload["run_id"]
+                ckpt_dir = run_dir / "checkpoints"
+                keep_last = max(2, int(os.getenv("SENECA_KEEP_CHECKPOINTS", "3")))
+                milestone_every = max(0, int(os.getenv("SENECA_MILESTONE_EVERY", "25")))
+                if ckpt_dir.is_dir():
+                    for f in ckpt_dir.glob("round_*.safetensors*"):
+                        try:
+                            r_idx = int(f.name.split("_")[1].split(".")[0])
+                        except Exception:
+                            continue
+                        is_milestone = (milestone_every > 0 and r_idx % milestone_every == 0 and f.suffix == ".safetensors")
+                        if r_idx <= new_round - keep_last and not is_milestone:
+                            f.unlink(missing_ok=True)
+                # Delete already-aggregated delta blobs from this cycle
+                for s in payload["submissions"]:
+                    try:
+                        p_del = store._safe_path(s["delta_object_key"])
+                        p_del.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                # Also sweep any empty old delta round directories
+                delta_root = run_dir / "deltas"
+                if delta_root.is_dir():
+                    for d in delta_root.iterdir():
+                        if d.is_dir():
+                            try:
+                                d.rmdir()
+                            except OSError:
+                                pass
+        except Exception as exc:
+            log.warning("Storage auto-prune warning: %s", exc)
+
+        res = fin.json()
+        res["aggregated"] = True
+        res["bisection_triggered"] = report.bisection_triggered
+        res["val_ppl_after"] = val_ppl_after
+        return res
+
+
+def daemon_main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+    url = os.getenv("SENECA_COORDINATOR_URL", "http://127.0.0.1:8000")
+    secret = os.getenv("SENECA_INTERNAL_SECRET", "seneca-internal-dev-secret")
+    poll_sec = float(os.getenv("SENECA_POLL_SECONDS", "30"))
+    agg_dev = os.getenv("SENECA_AGGREGATOR_DEVICE", "").strip() or None
+    canary_path = os.getenv("SENECA_CANARY_PATH", "").strip()
+    canary_batches_n = max(1, int(os.getenv("SENECA_CANARY_BATCHES", "4")))
+    canary_bs = max(1, int(os.getenv("SENECA_CANARY_BATCH_SIZE", "2")))
+    canary_seq = max(128, int(os.getenv("SENECA_CANARY_SEQ_LEN", "512")))
+    canary_monitor_only = os.getenv("SENECA_CANARY_MONITOR_ONLY", "0").strip().lower() in ("1", "true", "yes")
+
+    holdout_batches: list[tuple[torch.Tensor, torch.Tensor]] | None = None
+    if canary_path:
+        holdout_batches = load_canary_batches(
+            canary_path,
+            num_batches=canary_batches_n,
+            batch_size=canary_bs,
+            seq_len=canary_seq,
+        )
+        if holdout_batches:
+            tot_tok = sum(int(x.numel()) for x, _ in holdout_batches)
+            mode_str = "MONITOR-ONLY (measures val_ppl without rejecting)" if canary_monitor_only else "ENFORCING Layer-4 Bisection"
+            log.info(
+                "Loaded Private Holdout Canary %s (%d batches, %d tokens) -> %s",
+                canary_path, len(holdout_batches), tot_tok, mode_str,
+            )
+        else:
+            log.warning("SENECA_CANARY_PATH=%s could not be loaded; val_ppl disabled.", canary_path)
+
+    baseline_cache: dict[str, float] = {}
+    log.info("SENECA Aggregator Daemon watching %s every %.0fs (device=%s)", url, poll_sec, agg_dev or "auto")
+    while True:
+        try:
+            out = run_single_aggregation_cycle(
+                url,
+                secret,
+                device=agg_dev,
+                holdout_batches=holdout_batches,
+                baseline_cache=baseline_cache,
+                canary_monitor_only=canary_monitor_only,
+            )
+            if out.get("aggregated"):
+                log.info("Round aggregated: %s", out)
+        except Exception as exc:
+            log.exception("Aggregation cycle error: %s", exc)
+        time.sleep(poll_sec)
+
+
+if __name__ == "__main__":
+    daemon_main()

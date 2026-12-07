@@ -1,0 +1,359 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SENECA — Decentralized LoopedLM</title>
+  <link rel="icon" href="logo.jpg" type="image/jpeg" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img src="logo.jpg" alt="SENECA" class="brand-logo" onerror="this.src='/assets/logo.jpg'" />
+      <span class="brand-title">SENECA</span>
+      <span class="brand-org">seneca-lm</span>
+    </div>
+    <nav class="nav-tabs" role="tablist">
+      <button class="nav-btn active" data-tab="live">Live</button>
+      <button class="nav-btn" data-tab="architecture">Architecture</button>
+      <button class="nav-btn" data-tab="security">Security</button>
+      <button class="nav-btn" data-tab="datasets">Datasets</button>
+      <button class="nav-btn join-btn" data-tab="join">Join</button>
+    </nav>
+    <div class="status-pill" id="connPill">
+      <span class="dot"></span>
+      <span id="connText">Connecting</span>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- ==================== LIVE ==================== -->
+    <section id="tab-live" class="tab-panel active">
+      <div class="header-row">
+        <div>
+          <div class="mono-label" id="runArchBadge">LOOPED_V4_450M · 1–5× ADAPTIVE LOOPS (22–78L)</div>
+          <h1 id="runTitle">SENECA LoopedLM v4 · 450M</h1>
+        </div>
+        <div class="progress-box">
+          <div class="progress-top">
+            <span id="globalTokens">0 B / 50.0 B tok</span>
+            <strong id="progressPct">0.0%</strong>
+          </div>
+          <div class="bar-track"><div class="bar-fill" id="progressBar"></div></div>
+          <div class="progress-bot">
+            <span id="kpiRound">Round #0</span>
+            <span id="quorumBadge">Quorum 0 / 8</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="kpi-strip">
+        <div class="kpi">
+          <span class="kpi-k">Active GPUs</span>
+          <strong class="kpi-v" id="kpiGpus">—</strong>
+          <span class="kpi-s" id="kpiContributors">0 nodes</span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-k">Throughput</span>
+          <strong class="kpi-v gold" id="kpiToks">—</strong>
+          <span class="kpi-s">tok / sec</span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-k">Holdout Val-PPL</span>
+          <strong class="kpi-v ok" id="kpiPpl">—</strong>
+          <span class="kpi-s">Layer-4 canary</span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-k">Byzantine Filter</span>
+          <strong class="kpi-v" id="kpiShield">—</strong>
+          <span class="kpi-s" id="kpiShieldSub">0 blocked</span>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <span>Holdout Perplexity (Val-PPL)</span>
+            <span class="meta">lower is better</span>
+          </div>
+          <canvas id="chartPpl" class="chart-canvas"></canvas>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <span>Mean Inner Loss</span>
+            <span class="meta">Semi-Async DiLoCo</span>
+          </div>
+          <canvas id="chartLoss" class="chart-canvas"></canvas>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <span>Contributors</span>
+            <span class="meta">Trust 0–100</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>#</th><th>Node</th><th>Rank</th><th>Trust</th><th>Rounds</th><th>Tokens</th></tr>
+              </thead>
+              <tbody id="leaderboardBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <span>Round Audit</span>
+            <span class="meta">verified deltas</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Round</th><th>Val-PPL</th><th>OK</th><th>Blocked</th><th>Bisection</th></tr>
+              </thead>
+              <tbody id="auditBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== ARCHITECTURE ==================== -->
+    <section id="tab-architecture" class="tab-panel">
+      <div class="card">
+        <div class="card-head">
+          <span>LoopedLM v4 Forward Pass</span>
+          <div class="loop-picker" id="loopPicker">
+            <span class="meta">Test-time loops:</span>
+            <button class="lp-btn" data-k="1">1×</button>
+            <button class="lp-btn" data-k="2">2×</button>
+            <button class="lp-btn active" data-k="3">3×</button>
+            <button class="lp-btn" data-k="4">4×</button>
+            <button class="lp-btn" data-k="5">5×</button>
+            <span class="mono-val" id="loopDepthOut">50 eff. layers</span>
+          </div>
+        </div>
+        <svg viewBox="0 0 920 250" class="arch-svg" role="img" aria-label="SENECA LoopedLM v4 Diagram">
+          <defs>
+            <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#d4af5f" />
+            </marker>
+          </defs>
+
+          <!-- Clean loop arc with generous top clearance above the curve -->
+          <text x="485" y="24" class="svg-loop" id="svgLoopLabel">Variable k ∈ 1..5 passes · currently 3× (50 effective layers, 0 extra weights)</text>
+          <path d="M 560 88 C 560 40, 410 40, 410 84" fill="none" stroke="#d4af5f" stroke-width="1.8" stroke-dasharray="5 4" marker-end="url(#arr)" />
+
+          <rect x="16" y="106" width="118" height="84" rx="8" class="svg-box" />
+          <text x="75" y="142" class="svg-t">Embed</text>
+          <text x="75" y="164" class="svg-s">49k BPE</text>
+
+          <line x1="134" y1="148" x2="170" y2="148" class="svg-line" marker-end="url(#arr)" />
+
+          <rect x="174" y="96" width="152" height="104" rx="8" class="svg-box" />
+          <text x="250" y="130" class="svg-t">Entry (4L)</text>
+          <text x="250" y="152" class="svg-s">Entry-Engram</text>
+          <text x="250" y="172" class="svg-s">v0 Anchor · 4k→16k SWA</text>
+
+          <line x1="326" y1="148" x2="366" y2="148" class="svg-line" marker-end="url(#arr)" />
+
+          <rect x="370" y="88" width="230" height="124" rx="10" class="svg-box hi" />
+          <text x="485" y="122" class="svg-t gold">Shared Core (14L × k)</text>
+          <text x="485" y="146" class="svg-s">Per-Loop AdaRMSNorm (FiLM)</text>
+          <text x="485" y="167" class="svg-s">GQA · QK-Norm · Value-Residual</text>
+          <text x="485" y="188" class="svg-s">mHC Stream · SwiGLU (Muon)</text>
+
+          <line x1="600" y1="148" x2="640" y2="148" class="svg-line" marker-end="url(#arr)" />
+
+          <rect x="644" y="96" width="130" height="104" rx="8" class="svg-box" />
+          <text x="709" y="136" class="svg-t">Exit (4L)</text>
+          <text x="709" y="158" class="svg-s">FlexAttention</text>
+          <text x="709" y="178" class="svg-s">RMSNorm</text>
+
+          <line x1="774" y1="148" x2="806" y2="148" class="svg-line" marker-end="url(#arr)" />
+
+          <rect x="810" y="106" width="96" height="84" rx="8" class="svg-box" />
+          <text x="858" y="142" class="svg-t">LM Head</text>
+          <text x="858" y="164" class="svg-s">Tied + MTP</text>
+        </svg>
+      </div>
+
+      <div class="grid-3">
+        <div class="card compact">
+          <div class="mono-label">BANDWIDTH</div>
+          <div class="spec-title">Semi-Async DiLoCo</div>
+          <p><code>H = 250</code> local steps per round. Staleness <code>s ≤ 3</code> weighted by <code>w / (1 + s)</code>. Zero server proxying via R2 presigned URLs.</p>
+        </div>
+        <div class="card compact">
+          <div class="mono-label">COMPRESSION</div>
+          <div class="spec-title">Int8-Blockwise + Zstd</div>
+          <p><code>B = 256</code> blocks with <code>fp16</code> scales. Shrinks 450M updates from 905 MB to <strong>~320 MB</strong> (&lt;0.25% rel. L2 error).</p>
+        </div>
+        <div class="card compact">
+          <div class="mono-label">PHASE 2</div>
+          <div class="spec-title">Verifiable C-GRPO</div>
+          <p>Nodes generate reasoning rollouts; Aggregator deterministically verifies exact math and isolated Python unit tests.</p>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <span>Model Presets</span>
+          <span class="meta">Apache-2.0</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Preset</th><th>Unique Params</th><th>Physical</th><th>Loops</th><th>Effective Depth</th><th>Context</th><th>Delta</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>looped_v3_455m</code></td><td>452M</td><td>22L (4+14+4)</td><td>2× fixed</td><td>36L</td><td>2k</td><td>~320 MB</td></tr>
+              <tr><td><code>looped_v4_450m</code></td><td>~450M</td><td>22L (4+14+4)</td><td>1×–5× adaptive</td><td><strong>22L – 78L</strong></td><td>4k → 16k SWA</td><td>~320 MB</td></tr>
+              <tr><td><code>seneca_1b</code></td><td>~1.1B</td><td>28L (4+18+6)</td><td>1×–5× adaptive</td><td><strong>28L – 100L</strong></td><td>4k → 16k SWA</td><td>~720 MB</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== SECURITY ==================== -->
+    <section id="tab-security" class="tab-panel">
+      <div class="grid-4">
+        <div class="card compact">
+          <div class="mono-label">LAYER 01</div>
+          <div class="spec-title">Integrity &amp; Caps</div>
+          <p>Single-use R2 presigned PUT URLs, hard byte cap, SHA-256 &amp; exact tensor shapes.</p>
+        </div>
+        <div class="card compact">
+          <div class="mono-label">LAYER 02</div>
+          <div class="spec-title">Numerical Gate</div>
+          <p>Drops NaN/Inf, zero-deltas, and L2 norm spikes <code>&gt; 3.0×</code> round median.</p>
+        </div>
+        <div class="card compact">
+          <div class="mono-label">LAYER 03</div>
+          <div class="spec-title">Cosine + Trimmed Mean</div>
+          <p>Rejects <code>cos &lt; 0.05</code> vs coordinate median; merges survivors with 15% trimmed mean.</p>
+        </div>
+        <div class="card compact">
+          <div class="mono-label">LAYER 04</div>
+          <div class="spec-title">Holdout Bisection</div>
+          <p>Private canary eval; <code>val_ppl &gt; +3%</code> triggers binary-search isolation &amp; quarantine.</p>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <span>Trust Score &amp; Ranks</span>
+          <span class="meta">Ed25519 anon → GitHub / Discord OAuth</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Rank</th><th>Score</th><th>Weight</th><th>Spot-Check</th><th>Max GPUs</th><th>Auth</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><span class="tag">Cadet</span></td><td>0 – 29 (start 15)</td><td>0.25×</td><td>100%</td><td>1 / IP</td><td>Anonymous <code>--anon</code></td></tr>
+              <tr><td><span class="tag cyan">Verified Node</span></td><td>30 – 69 (start 35)</td><td>0.85×</td><td>20%</td><td>4</td><td>GitHub / Discord</td></tr>
+              <tr><td><span class="tag ok">Trusted Core</span></td><td>70 – 89</td><td>1.00×</td><td>5%</td><td>8</td><td>Clean streaks</td></tr>
+              <tr><td><span class="tag gold">Sentinel</span></td><td>90 – 100</td><td>1.00×</td><td>2%</td><td>16</td><td>+ RL Verifier</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== DATASETS ==================== -->
+    <section id="tab-datasets" class="tab-panel">
+      <div class="card">
+        <div class="card-head">
+          <span>seneca-open-corpus-v1</span>
+          <span class="meta">64 MiB uint16 shards · 33.55M tok/shard · SHA-256 verified</span>
+        </div>
+        <div class="mix-list">
+          <div class="mix-row"><span>Atlantic-CC v1.0 (2024–2026) <small>Common Crawl Open</small></span><strong>25%</strong><div class="bar-track"><div class="bar-fill" style="width:25%"></div></div></div>
+          <div class="mix-row"><span>FineWeb-Edu <small>ODC-By 1.0</small></span><strong>25%</strong><div class="bar-track"><div class="bar-fill" style="width:25%"></div></div></div>
+          <div class="mix-row"><span>Cosmopedia v2 <small>Apache-2.0</small></span><strong>15%</strong><div class="bar-track"><div class="bar-fill" style="width:15%"></div></div></div>
+          <div class="mix-row"><span>Multi-Code (Py / TS / C++ / Rust / SQL) <small>MIT / Apache</small></span><strong>14%</strong><div class="bar-track"><div class="bar-fill" style="width:14%"></div></div></div>
+          <div class="mix-row"><span>FineMath-4+ / OpenWebMath <small>Permissive</small></span><strong>9%</strong><div class="bar-track"><div class="bar-fill" style="width:9%"></div></div></div>
+          <div class="mix-row"><span>Web &amp; UI (HTML / CSS / Tailwind / JSX / SVG) <small>MIT / Apache</small></span><strong>7%</strong><div class="bar-track"><div class="bar-fill" style="width:7%"></div></div></div>
+          <div class="mix-row"><span>Wikimedia (EN / DE) <small>CC-BY-SA</small></span><strong>5%</strong><div class="bar-track"><div class="bar-fill" style="width:5%"></div></div></div>
+        </div>
+      </div>
+
+      <div class="grid-3">
+        <div class="card compact">
+          <div class="mono-label">LEASING</div>
+          <div class="spec-title">Zero Duplicate Work</div>
+          <p>PostgreSQL <code>SKIP LOCKED</code> leases each shard atomically with automatic TTL reclaim.</p>
+        </div>
+        <div class="card compact">
+          <div class="mono-label">HETEROGENEOUS GPUS</div>
+          <div class="spec-title">Auto-VRAM Calibration</div>
+          <p>8 GB to 32+ GB cards run identical effective batch size via auto grad-accum &amp; checkpointing.</p>
+        </div>
+        <div class="card compact">
+          <div class="mono-label">EVAL ISOLATION</div>
+          <div class="spec-title">Private 0.2% Canary</div>
+          <p>Holdout split lives exclusively on the Aggregator to prevent overfitting or gaming.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== JOIN ==================== -->
+    <section id="tab-join" class="tab-panel">
+      <div class="card">
+        <div class="card-head">
+          <span>Join in 60 Seconds</span>
+          <span class="meta">Auto-detects CUDA (bf16/fp16/fp32) · ROCm (bf16) · MPS (fp32)</span>
+        </div>
+        <div class="wiz-grid wiz-3">
+          <div class="wiz-group">
+            <label>OS</label>
+            <div class="seg" data-wiz="os">
+              <button class="seg-btn active" data-val="windows">Windows</button>
+              <button class="seg-btn" data-val="linux">Linux</button>
+              <button class="seg-btn" data-val="macos">macOS</button>
+            </div>
+          </div>
+          <div class="wiz-group">
+            <label>Identity</label>
+            <div class="seg" data-wiz="auth">
+              <button class="seg-btn active" data-val="anon">Anonymous (--anon)</button>
+              <button class="seg-btn" data-val="oauth">GitHub / Discord</button>
+            </div>
+          </div>
+          <div class="wiz-group">
+            <label>Mode</label>
+            <div class="seg" data-wiz="mode">
+              <button class="seg-btn active" data-val="idle">Idle-Only</button>
+              <button class="seg-btn" data-val="always">24/7</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="cmd-box">
+          <div class="cmd-head">
+            <span id="cmdLabel">PowerShell · Auto-Detect GPU · Anonymous</span>
+            <button id="copyCmdBtn" class="copy-btn">Copy</button>
+          </div>
+          <pre><code id="cmdOutput"></code></pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span>SENECA · Apache-2.0</span>
+    <span>
+      <a href="https://github.com/seneca-lm" target="_blank" rel="noopener">GitHub</a> ·
+      <a href="https://huggingface.co/seneca-lm" target="_blank" rel="noopener">Hugging Face</a>
+    </span>
+  </footer>
+
+  <script src="charts.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

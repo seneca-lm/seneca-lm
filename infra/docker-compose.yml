@@ -1,0 +1,56 @@
+# SENECA Coordinator Stack (Package A — Hetzner CPX21 ~4-6 EUR/mo)
+# Stateless FastAPI + PostgreSQL 16 + Caddy automatic Let's Encrypt HTTPS.
+# All large checkpoints & deltas flow directly between GPUs and Cloudflare R2 ($0 egress).
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: seneca
+      POSTGRES_USER: seneca
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_in_prod}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U seneca"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  coordinator:
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.coordinator
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      SENECA_DATABASE_URL: postgresql+psycopg://seneca:${POSTGRES_PASSWORD:-change_me_in_prod}@postgres:5432/seneca
+      SENECA_INTERNAL_SECRET: ${SENECA_INTERNAL_SECRET:?Set SENECA_INTERNAL_SECRET in .env}
+      SENECA_ALLOW_DEV_OAUTH: "0"
+      SENECA_R2_ENDPOINT: ${SENECA_R2_ENDPOINT:?Set SENECA_R2_ENDPOINT in .env}
+      SENECA_R2_BUCKET: ${SENECA_R2_BUCKET:-seneca-lm}
+      SENECA_R2_ACCESS_KEY_ID: ${SENECA_R2_ACCESS_KEY_ID:?Set SENECA_R2_ACCESS_KEY_ID in .env}
+      SENECA_R2_SECRET_ACCESS_KEY: ${SENECA_R2_SECRET_ACCESS_KEY:?Set SENECA_R2_SECRET_ACCESS_KEY in .env}
+    expose:
+      - "8000"
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - coordinator
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  pgdata:
+  caddy_data:
+  caddy_config:
