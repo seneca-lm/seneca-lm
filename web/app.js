@@ -263,8 +263,77 @@
       .join("");
   }
 
-  function renderDashboard(ov, rounds, leaderboard, fleetData, samplesData, isLive) {
-    lastData = { ov, rounds, leaderboard, fleetData, samplesData, isLive };
+  const BENCH_SPECS = [
+    { key: "avg", label: "6-Suite Avg", color: "#ffffff", width: 2.4 },
+    { key: "lambada", label: "LAMBADA", color: "#34d399", width: 1.7 },
+    { key: "hellaswag", label: "HellaSwag", color: "#d4af5f", width: 1.7 },
+    { key: "piqa", label: "PIQA", color: "#60a5fa", width: 1.7 },
+    { key: "arc_easy", label: "ARC-Easy", color: "#f472b6", width: 1.7 },
+    { key: "winogrande", label: "WinoGrande", color: "#a78bfa", width: 1.7 },
+    { key: "mmlu", label: "MMLU", color: "#fb923c", width: 1.7 },
+  ];
+
+  function renderBenchmarks(benchList) {
+    const chipsEl = document.getElementById("benchChips");
+    const metaEl = document.getElementById("benchMeta");
+    const canvas = document.getElementById("chartBench");
+    if (!chipsEl || !canvas) return;
+
+    const list = Array.isArray(benchList) ? benchList : [];
+    if (!list.length) {
+      chipsEl.innerHTML = `<span class="muted" style="font-size:12px">First automated 6-suite benchmark run in progress (runs automatically every 4h on CPU) …</span>`;
+      window.SenecaCharts.drawLineChart(canvas, [], { emptyText: "First benchmark snapshot running …" });
+      return;
+    }
+
+    const latest = list[list.length - 1];
+    if (metaEl) {
+      metaEl.textContent = `Latest: Round #${latest.round} (${fmtTokensShort(latest.global_tokens)} tok · n=${latest.n_samples}) · ${fmtAge(latest.created_at)}`;
+    }
+    const sc = latest.scores || {};
+    chipsEl.innerHTML = BENCH_SPECS.map((sp) => {
+      const val = sp.key === "avg" ? latest.avg_score : sc[sp.key];
+      const valStr = val != null ? `${Number(val).toFixed(1)}%` : "—";
+      return `<span class="bench-chip"><span class="bench-dot" style="background:${sp.color}"></span><span>${sp.label}</span><strong>${valStr}</strong></span>`;
+    }).join("");
+
+    const useTok = chartPrefs.xaxis === "tokens";
+    const xVal = (b) => (useTok ? (b.global_tokens || b.round * 16e6) : b.round);
+    const xFmt = useTok ? fmtTokensShort : (v) => "R" + Math.round(v);
+
+    const series = BENCH_SPECS.map((sp) => ({
+      color: sp.color,
+      width: sp.width,
+      noArea: sp.key !== "avg",
+      points: list
+        .map((b) => {
+          const y = sp.key === "avg" ? b.avg_score : (b.scores || {})[sp.key];
+          return y != null ? { x: xVal(b), y: Number(y), meta: b } : null;
+        })
+        .filter(Boolean),
+    })).filter((s) => s.points.length > 0);
+
+    window.SenecaCharts.drawLineChart(canvas, series, {
+      logScale: false,
+      showEma: false,
+      xFormat: xFmt,
+      yFormat: (v) => `${Math.round(v)}%`,
+      tooltipHtml: (p) => {
+        const b = p.meta || {};
+        const bsc = b.scores || {};
+        const rows = BENCH_SPECS.map((sp) => {
+          const v = sp.key === "avg" ? b.avg_score : bsc[sp.key];
+          return v != null
+            ? `<div><span class="bench-dot" style="background:${sp.color};margin-right:5px"></span>${sp.label}: <strong>${Number(v).toFixed(1)}%</strong></div>`
+            : "";
+        }).join("");
+        return `<strong>Round #${b.round}</strong> <span class="muted">(${fmtTokensShort(b.global_tokens)} · n=${b.n_samples})</span>${rows}`;
+      },
+    });
+  }
+
+  function renderDashboard(ov, rounds, leaderboard, fleetData, samplesData, benchData, isLive) {
+    lastData = { ov, rounds, leaderboard, fleetData, samplesData, benchData, isLive };
 
     const pill = document.getElementById("connPill");
     const txt = document.getElementById("connText");
@@ -305,6 +374,7 @@
 
     renderFleet(fleetData);
     renderCharts(ov, rounds);
+    renderBenchmarks((benchData && benchData.benchmarks) || []);
     renderSamples((samplesData && samplesData.snapshots) || []);
 
     document.getElementById("leaderboardBody").innerHTML = leaderboard.length
@@ -362,12 +432,13 @@
 
   async function refreshTelemetry() {
     try {
-      const [ovR, rdR, lbR, flR, spR] = await Promise.all([
+      const [ovR, rdR, lbR, flR, spR, bnR] = await Promise.all([
         fetch(`${API_BASE}/v1/public/overview`),
         fetch(`${API_BASE}/v1/public/rounds?limit=500`),
         fetch(`${API_BASE}/v1/public/leaderboard?limit=15`),
         fetch(`${API_BASE}/v1/public/fleet`),
         fetch(`${API_BASE}/v1/public/samples?limit=12`),
+        fetch(`${API_BASE}/v1/public/benchmarks?limit=100`),
       ]);
       if (!ovR.ok) throw new Error("unreachable");
       const ov = await ovR.json();
@@ -375,9 +446,10 @@
       const lb = lbR.ok ? (await lbR.json()).contributors || [] : [];
       const fl = flR.ok ? await flR.json() : { fleet: [] };
       const sp = spR.ok ? await spR.json() : { snapshots: [] };
-      renderDashboard(ov, rd, lb, fl, sp, true);
+      const bn = bnR.ok ? await bnR.json() : { benchmarks: [] };
+      renderDashboard(ov, rd, lb, fl, sp, bn, true);
     } catch (_err) {
-      renderDashboard(PREVIEW_OVERVIEW, PREVIEW_ROUNDS, PREVIEW_LEADERBOARD, { fleet: [] }, { snapshots: [] }, false);
+      renderDashboard(PREVIEW_OVERVIEW, PREVIEW_ROUNDS, PREVIEW_LEADERBOARD, { fleet: [] }, { snapshots: [] }, { benchmarks: [] }, false);
     }
   }
 
@@ -393,7 +465,10 @@
     btn.addEventListener("click", () => {
       chartPrefs.xaxis = btn.dataset.xaxis;
       document.querySelectorAll("[data-xaxis]").forEach((b) => b.classList.toggle("active", b === btn));
-      if (lastData) renderCharts(lastData.ov, lastData.rounds);
+      if (lastData) {
+        renderCharts(lastData.ov, lastData.rounds);
+        renderBenchmarks((lastData.benchData && lastData.benchData.benchmarks) || []);
+      }
     });
   });
   document.querySelectorAll("[data-range]").forEach((btn) => {

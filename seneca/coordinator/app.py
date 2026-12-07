@@ -29,7 +29,7 @@ from seneca.coordinator.auth import (
     register_anonymous_user,
     register_or_login_oauth_user,
 )
-from seneca.coordinator.db import BugReport, DatasetShard, Lease, ModelSample, RoundMetric, Run, Submission, User, Worker, init_db, utcnow
+from seneca.coordinator.db import BenchmarkResult, BugReport, DatasetShard, Lease, ModelSample, RoundMetric, Run, Submission, User, Worker, init_db, utcnow
 from seneca.coordinator.scheduler import (
     allocate_lease,
     bootstrap_demo_run,
@@ -113,6 +113,16 @@ class ModelSamplesReq(BaseModel):
     global_tokens: int = 0
     val_ppl: float | None = None
     samples: list[dict[str, str]]
+
+
+class BenchmarkReq(BaseModel):
+    run_id: str
+    round_number: int
+    global_tokens: int = 0
+    val_ppl: float | None = None
+    n_samples: int = 200
+    avg_score: float = 0.0
+    scores: dict[str, float]
 
 
 class FinalizeRoundReq(BaseModel):
@@ -706,6 +716,76 @@ def create_app(
             )
         db.commit()
         return {"ok": True, "round": req.round_number, "count": len(req.samples[:8])}
+
+    @app.get("/v1/public/benchmarks")
+    def public_benchmarks(
+        run_id: str | None = None,
+        limit: int = Query(default=100, ge=1, le=500),
+        db: Session = Depends(get_db),
+    ):
+        """Returns 6-suite zero-shot benchmark evolution over time/tokens."""
+        import json as _json
+        run = _active_run(db, run_id)
+        rows = list(
+            db.scalars(
+                select(BenchmarkResult)
+                .where(BenchmarkResult.run_id == run.run_id)
+                .order_by(BenchmarkResult.round_number.desc())
+                .limit(limit)
+            )
+        )
+        rows.reverse()
+        items = []
+        for r in rows:
+            try:
+                sc = _json.loads(r.scores_json or "{}")
+            except Exception:
+                sc = {}
+            items.append(
+                {
+                    "round": r.round_number,
+                    "global_tokens": r.global_tokens,
+                    "val_ppl": round(r.val_ppl, 2) if r.val_ppl is not None else None,
+                    "n_samples": r.n_samples,
+                    "avg_score": round(float(r.avg_score), 2),
+                    "scores": sc,
+                    "created_at": r.created_at.isoformat(),
+                }
+            )
+        return {"run_id": run.run_id, "benchmarks": items}
+
+    @app.post("/v1/internal/benchmarks", dependencies=[Depends(require_internal)])
+    def internal_save_benchmarks(req: BenchmarkReq, db: Session = Depends(get_db)):
+        import json as _json
+        run = _active_run(db, req.run_id)
+        existing = db.scalar(
+            select(BenchmarkResult).where(
+                BenchmarkResult.run_id == run.run_id,
+                BenchmarkResult.round_number == req.round_number,
+            )
+        )
+        encoded = _json.dumps(req.scores)
+        if existing is not None:
+            existing.global_tokens = req.global_tokens
+            existing.val_ppl = req.val_ppl
+            existing.n_samples = req.n_samples
+            existing.avg_score = req.avg_score
+            existing.scores_json = encoded
+            existing.created_at = utcnow()
+        else:
+            db.add(
+                BenchmarkResult(
+                    run_id=run.run_id,
+                    round_number=req.round_number,
+                    global_tokens=req.global_tokens,
+                    val_ppl=req.val_ppl,
+                    n_samples=req.n_samples,
+                    avg_score=req.avg_score,
+                    scores_json=encoded,
+                )
+            )
+        db.commit()
+        return {"ok": True, "round": req.round_number, "avg_score": req.avg_score}
 
     # ------------------------------------------------------------------
     # Internal Aggregator Endpoints (Modal Serverless L4 / Daemon)

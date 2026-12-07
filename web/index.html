@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>SENECA — Decentralized LoopedLM</title>
   <link rel="icon" href="logo.jpg" type="image/jpeg" />
-  <link rel="stylesheet" href="style.css?v=2" />
+  <link rel="stylesheet" href="style.css?v=3" />
 </head>
 <body>
   <header class="topbar">
@@ -34,6 +34,10 @@
         <div>
           <div class="mono-label" id="runArchBadge">LOOPED_V4_450M · 1–5× ADAPTIVE LOOPS (22–78L)</div>
           <h1 id="runTitle">SENECA LoopedLM v4 · 450M</h1>
+          <div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap">
+            <a class="hf-cta" href="https://huggingface.co/seneca-lm/SENECA-mini-preview" target="_blank" rel="noopener">Open Weights on Hugging Face ↗</a>
+            <a class="hf-cta secondary" href="https://github.com/seneca-lm/seneca-lm" target="_blank" rel="noopener">GitHub Source ↗</a>
+          </div>
         </div>
         <div class="progress-box">
           <div class="progress-top">
@@ -125,6 +129,19 @@
         </div>
         <div class="chart-wrap">
           <canvas id="chartTps" class="chart-canvas sm"></canvas>
+        </div>
+      </div>
+
+      <div class="card" style="margin-bottom:14px">
+        <div class="card-head">
+          <span>Zero-Shot 6-Benchmark Evolution (LAMBADA · HellaSwag · PIQA · ARC-E · WinoGrande · MMLU)</span>
+          <span class="meta" id="benchMeta">Automated evaluation · n=200 per suite</span>
+        </div>
+        <div id="benchChips" class="bench-chips">
+          <span class="muted" style="font-size:12px">First automated 6-suite benchmark run in progress …</span>
+        </div>
+        <div class="chart-wrap">
+          <canvas id="chartBench" class="chart-canvas"></canvas>
         </div>
       </div>
 
@@ -404,11 +421,11 @@
     <span>
       <a href="https://github.com/seneca-lm/seneca-lm" target="_blank" rel="noopener">GitHub</a> ·
       <a href="https://github.com/seneca-lm/seneca-lm/issues" target="_blank" rel="noopener">Report Issue</a> ·
-      <a href="https://huggingface.co/seneca-lm" target="_blank" rel="noopener">Hugging Face</a>
+      <a href="https://huggingface.co/seneca-lm/SENECA-mini-preview" target="_blank" rel="noopener">Hugging Face Weights</a>
     </span>
   </footer>
 
-  <script src="charts.js?v=2"></script>
-  <script src="app.js?v=2"></script>
+  <script src="charts.js?v=3"></script>
+  <script src="app.js?v=3"></script>
 </body>
 </html>
