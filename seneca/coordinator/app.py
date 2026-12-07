@@ -29,7 +29,7 @@ from seneca.coordinator.auth import (
     register_anonymous_user,
     register_or_login_oauth_user,
 )
-from seneca.coordinator.db import DatasetShard, Lease, RoundMetric, Run, Submission, User, Worker, init_db, utcnow
+from seneca.coordinator.db import BugReport, DatasetShard, Lease, RoundMetric, Run, Submission, User, Worker, init_db, utcnow
 from seneca.coordinator.scheduler import (
     allocate_lease,
     bootstrap_demo_run,
@@ -89,6 +89,22 @@ class SubmissionVerdict(BaseModel):
     norm_ratio: float | None = None
     reason: str = ""
     spot_checked: bool = False
+
+
+class BugReportReq(BaseModel):
+    kind: str = Field(default="bug", max_length=16)
+    handle: str = Field(default="", max_length=64)
+    summary: str = Field(default="", max_length=240)
+    description: str = Field(default="", max_length=4000)
+    os_name: str = Field(default="", max_length=64)
+    gpu_name: str = Field(default="", max_length=120)
+    gpu_vram_gb: float = Field(default=0.0, ge=0.0, le=512.0)
+    backend: str = Field(default="", max_length=32)
+    python_version: str = Field(default="", max_length=32)
+    torch_version: str = Field(default="", max_length=48)
+    seneca_version: str = Field(default="", max_length=32)
+    traceback: str = Field(default="", max_length=8000)
+    log_tail: str = Field(default="", max_length=12000)
 
 
 class FinalizeRoundReq(BaseModel):
@@ -204,6 +220,54 @@ def create_app(
     def health(db: Session = Depends(get_db)):
         runs = int(db.scalar(select(func.count(Run.run_id))) or 0)
         return {"status": "ok", "service": "seneca-coordinator", "runs": runs}
+
+    # ------------------------------------------------------------------
+    # Privacy-First Crash & Bug Reports (Rate-Limited per IP)
+    # ------------------------------------------------------------------
+    @app.post("/v1/reports")
+    def submit_bug_report(req: BugReportReq, request: Request, db: Session = Depends(get_db)):
+        from seneca.client.telemetry import scrub_text
+
+        cf_ip = (request.headers.get("cf-connecting-ip") or "").strip()
+        xff = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+        client_ip = cf_ip or xff or (request.client.host if request.client else "127.0.0.1")
+        ip_h = hash_ip(client_ip)
+
+        window = utcnow() - timedelta(hours=1)
+        recent_cnt = int(
+            db.scalar(
+                select(func.count(BugReport.id)).where(
+                    BugReport.ip_hash == ip_h,
+                    BugReport.created_at >= window,
+                )
+            )
+            or 0
+        )
+        if recent_cnt >= 5:
+            raise HTTPException(status_code=429, detail="Rate limit reached (max 5 reports per hour). Please try again later.")
+
+        kind = "crash" if req.kind.strip().lower() == "crash" else "bug"
+        rep = BugReport(
+            id=f"rep_{uuid.uuid4().hex[:14]}",
+            kind=kind,
+            status="open",
+            handle=scrub_text(req.handle, max_len=64),
+            summary=scrub_text(req.summary or ("Crash report" if kind == "crash" else "Bug report"), max_len=240),
+            description=scrub_text(req.description, max_len=4000),
+            os_name=scrub_text(req.os_name, max_len=64),
+            gpu_name=scrub_text(req.gpu_name, max_len=120),
+            gpu_vram_gb=float(req.gpu_vram_gb or 0.0),
+            backend=scrub_text(req.backend, max_len=32),
+            python_version=scrub_text(req.python_version, max_len=32),
+            torch_version=scrub_text(req.torch_version, max_len=48),
+            seneca_version=scrub_text(req.seneca_version, max_len=32),
+            traceback=scrub_text(req.traceback, max_len=8000),
+            log_tail=scrub_text(req.log_tail, max_len=12000),
+            ip_hash=ip_h,
+        )
+        db.add(rep)
+        db.commit()
+        return {"report_id": rep.id, "kind": rep.kind, "status": "received"}
 
     # ------------------------------------------------------------------
     # Auth (Anonymous Ed25519 + GitHub/Discord OAuth + Migration)

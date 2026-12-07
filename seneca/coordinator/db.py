@@ -161,6 +161,28 @@ class RoundMetric(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
+class BugReport(Base):
+    __tablename__ = "bug_reports"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(16), default="bug", index=True)  # crash | bug
+    status: Mapped[str] = mapped_column(String(16), default="open", index=True)  # open | resolved
+    handle: Mapped[str] = mapped_column(String(64), default="")
+    summary: Mapped[str] = mapped_column(String(240), default="")
+    description: Mapped[str] = mapped_column(Text, default="")
+    os_name: Mapped[str] = mapped_column(String(64), default="")
+    gpu_name: Mapped[str] = mapped_column(String(120), default="")
+    gpu_vram_gb: Mapped[float] = mapped_column(Float, default=0.0)
+    backend: Mapped[str] = mapped_column(String(32), default="")
+    python_version: Mapped[str] = mapped_column(String(32), default="")
+    torch_version: Mapped[str] = mapped_column(String(48), default="")
+    seneca_version: Mapped[str] = mapped_column(String(32), default="")
+    traceback: Mapped[str] = mapped_column(Text, default="")
+    log_tail: Mapped[str] = mapped_column(Text, default="")
+    ip_hash: Mapped[str] = mapped_column(String(64), default="", index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
 def create_db_engine(database_url: str):
     connect_args = {}
     if database_url.startswith("sqlite"):

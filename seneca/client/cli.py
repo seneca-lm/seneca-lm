@@ -26,6 +26,14 @@ import torch
 from seneca.aggregator.outer_opt import OuterNesterovOptimizer
 from seneca.client.autocalib import calibrate_for_vram, detect_hardware
 from seneca.client.idle_watch import is_machine_idle
+from seneca.client.telemetry import (
+    build_github_issue_url,
+    clear_last_crash,
+    collect_system_info,
+    load_last_crash,
+    save_crash_report,
+    submit_report,
+)
 from seneca.client.trainer import benchmark_gpu_tok_per_sec, load_token_shard, train_inner_diloco_round
 from seneca.shared.models import build_model
 
@@ -492,193 +500,289 @@ def cmd_join(args: argparse.Namespace) -> int:
             _emit(f"[SENECA] Mini-benchmark skipped ({exc}); using VRAM fallback.", {"warning": str(exc)}, args.headless)
 
         while not stop_requested:
-            if stop_flag_path.is_file():
-                _emit(
-                    "[SENECA] Graceful stop requested (STOP_AFTER_ROUND) — exiting before next round.",
-                    {"state": "stopped_after_round"},
-                    args.headless,
-                )
-                break
-            if args.max_rounds and rounds_done >= args.max_rounds:
-                break
-            if args.idle_only and not is_machine_idle(min_idle_seconds=args.idle_seconds):
-                _emit("[SENECA] Waiting for system idle (--idle-only)...", {"state": "waiting_idle"}, args.headless)
-                time.sleep(15.0)
-                continue
-
             try:
-                lease_resp = client.post(
-                    "/v1/lease",
-                    headers=headers,
-                    json={
-                        "run_id": args.run_id,
-                        "worker_id": worker_id,
-                        "gpu_name": hw.gpu_name,
-                        "gpu_vram_gb": hw.vram_gb,
-                        "backend": hw.backend,
-                        "os_name": hw.os_name,
-                        "est_tok_per_sec": est_tok_per_sec,
-                    },
-                )
-                lease_resp.raise_for_status()
-            except (httpx.HTTPStatusError, httpx.RequestError) as exc:
-                code = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else 0
-                _emit(f"[SENECA] Lease request failed (HTTP {code or 'net'}: {exc}) — retrying in 15s ...", {"warning": str(exc)}, args.headless)
-                time.sleep(15.0)
-                continue
-            lease = lease_resp.json()
-            worker_id = lease["worker_id"]
-            cfg["worker_id"] = worker_id
-            _save_config(cfg)
-
-            manifest = lease["manifest"]
-            if cached_model is None or cached_arch != manifest["arch"]:
-                cached_model = build_model(manifest["arch"])
-                cached_arch = manifest["arch"]
-            model = cached_model
-            # Download master checkpoint once per round (shared across multi-GPU workers on the same host)
-            ckpt_url = _resolve_storage_url(lease["checkpoint"]["download_url"], url)
-            ckpt_path = shared_cache / f"round_{int(lease['base_round']):05d}.safetensors"
-            try:
-                hit, nbytes = _download_cached_file(
-                    client, ckpt_url, ckpt_path, min_bytes=33, label=f"round_{int(lease['base_round']):05d}.safetensors"
-                )
-                if nbytes > 32:
-                    sd = OuterNesterovOptimizer.load_safetensors_bytes(ckpt_path.read_bytes())
-                    model.load_state_dict(sd, strict=True)
+                if stop_flag_path.is_file():
                     _emit(
-                        f"[SENECA] Checkpoint round_{int(lease['base_round']):05d} loaded ({'cache hit' if hit else f'downloaded {nbytes / (1024**2):.1f} MB'}).",
-                        {"state": "checkpoint_loaded", "round": lease["base_round"], "cache_hit": hit},
+                        "[SENECA] Graceful stop requested (STOP_AFTER_ROUND) — exiting before next round.",
+                        {"state": "stopped_after_round"},
                         args.headless,
                     )
-                    # Prune older cached checkpoints (keep current & previous round)
-                    for old_ck in shared_cache.glob("round_*.safetensors"):
-                        try:
-                            old_r = int(old_ck.stem.split("_")[1])
-                            if old_r < int(lease["base_round"]) - 1:
-                                old_ck.unlink(missing_ok=True)
-                        except Exception:
-                            pass
-            except Exception as exc:
-                _emit(f"[SENECA] Checkpoint load warning: {exc}", {"warning": str(exc)}, args.headless)
+                    break
+                if args.max_rounds and rounds_done >= args.max_rounds:
+                    break
+                if args.idle_only and not is_machine_idle(min_idle_seconds=args.idle_seconds):
+                    _emit("[SENECA] Waiting for system idle (--idle-only)...", {"state": "waiting_idle"}, args.headless)
+                    time.sleep(15.0)
+                    continue
 
-            # Download shard (falls back to deterministic local tokens in empty dev setups)
-            shard_url = _resolve_storage_url(lease["shard"]["download_url"], url)
-            shard_path = shared_cache / f"shard_{lease['shard']['shard_index']:05d}.bin"
-            try:
-                _download_cached_file(client, shard_url, shard_path, min_bytes=64)
-            except Exception:
-                pass
-            tokens = load_token_shard(shard_path, vocab_size=model.cfg.vocab_size)
-
-            plan = calibrate_for_vram(
-                vram_gb=hw.vram_gb,
-                seq_len=min(model.cfg.context, 2048),
-                target_effective_tokens=manifest["effective_batch_tokens"],
-                supports_bf16=hw.supports_bf16,
-                backend=hw.backend,
-                precision=args.precision,
-            )
-            if args.inner_steps_override:
-                inner_steps = int(args.inner_steps_override)
-            else:
-                eff_batch = max(1, int(manifest["effective_batch_tokens"]))
-                sub_tok = int(lease["shard"].get("subshard_tokens") or 0)
-                assigned = (sub_tok // eff_batch) if sub_tok >= eff_batch else int(manifest["inner_steps"])
-                inner_steps = max(1, min(int(manifest["inner_steps"]), assigned))
-                if inner_steps < int(manifest["inner_steps"]):
-                    est_min = (inner_steps * eff_batch) / max(1.0, est_tok_per_sec or 1500.0) / 60.0
-                    _emit(
-                        f"[SENECA] Speed-adaptive work unit: {inner_steps}/{manifest['inner_steps']} steps ({(inner_steps * eff_batch)/1e6:.2f}M tokens, ~{est_min:.0f} min).",
-                        {"assigned_steps": inner_steps, "full_steps": manifest["inner_steps"]},
-                        args.headless,
-                    )
-
-            def _hb(step: int, loss: float, tok_s: float):
                 try:
-                    client.post("/v1/heartbeat", headers=headers, json={"lease_id": lease["lease_id"], "tok_per_sec": tok_s})
-                except Exception:
-                    pass
-                _emit(
-                    f"  [Round {lease['base_round']}] step {step}/{inner_steps} | loss={loss:.4f} | {tok_s:,.0f} tok/s",
-                    {"round": lease["base_round"], "step": step, "loss": round(loss, 4), "tok_per_sec": round(tok_s, 1)},
-                    args.headless,
-                )
-
-            res = train_inner_diloco_round(
-                model=model,
-                tokens=tokens,
-                hw=hw,
-                plan=plan,
-                inner_steps=inner_steps,
-                inner_lr=manifest["inner_lr"],
-                weight_decay=manifest["inner_weight_decay"],
-                pause_check=lambda: stop_requested,
-                heartbeat_cb=_hb,
-                resume_path=cache_dir / f"resume_{lease['lease_id']}.pt",
-            )
-            if res.paused:
-                _emit("[SENECA] Cleanly paused and saved local resume snapshot.", {"state": "paused"}, args.headless)
-                break
-
-            # Direct upload to Presigned R2 / Storage URL (single-flight + 24 MB chunking for /v1/storage/)
-            upload_url = _resolve_storage_url(lease["upload"]["upload_url"], url)
-            uploaded_ok = _upload_delta_bytes(
-                client=client,
-                upload_url=upload_url,
-                data=res.delta_bytes,
-                shared_cache=shared_cache,
-                headless=args.headless,
-            )
-            if not uploaded_ok:
-                _emit("[SENECA] Skipping submission after upload failures; continuing to next round.", {"warning": "upload_failed"}, args.headless)
-                continue
-
-            sub = None
-            for _attempt in range(3):
-                try:
-                    sub_r = client.post(
-                        "/v1/submit",
+                    lease_resp = client.post(
+                        "/v1/lease",
                         headers=headers,
                         json={
-                            "lease_id": lease["lease_id"],
-                            "delta_sha256": res.delta_sha256,
-                            "delta_bytes": len(res.delta_bytes),
-                            "tokens_processed": res.tokens_processed,
-                            "inner_loss": res.mean_loss,
-                            "tok_per_sec": res.tok_per_sec,
+                            "run_id": args.run_id,
+                            "worker_id": worker_id,
+                            "gpu_name": hw.gpu_name,
+                            "gpu_vram_gb": hw.vram_gb,
+                            "backend": hw.backend,
+                            "os_name": hw.os_name,
+                            "est_tok_per_sec": est_tok_per_sec,
                         },
                     )
-                    sub_r.raise_for_status()
-                    sub = sub_r.json()
-                    break
+                    lease_resp.raise_for_status()
                 except (httpx.HTTPStatusError, httpx.RequestError) as exc:
-                    _emit(f"[SENECA] Submit attempt {_attempt + 1}/3 failed ({exc}); retrying in 5s ...", {"warning": str(exc)}, args.headless)
-                    time.sleep(5.0)
-            if sub is None:
-                _emit("[SENECA] Could not register submission after 3 attempts; continuing to next round.", {"warning": "submit_failed"}, args.headless)
-                continue
-            rounds_done += 1
-            if res.tok_per_sec > 0:
-                est_tok_per_sec = round(float(res.tok_per_sec), 1)
-                cfg["bench_tok_per_sec"] = est_tok_per_sec
-                cfg["bench_gpu"] = hw.gpu_name
-                cfg["bench_arch"] = manifest["arch"]
-                cfg["bench_precision"] = args.precision
+                    code = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else 0
+                    _emit(f"[SENECA] Lease request failed (HTTP {code or 'net'}: {exc}) — retrying in 15s ...", {"warning": str(exc)}, args.headless)
+                    time.sleep(15.0)
+                    continue
+                lease = lease_resp.json()
+                worker_id = lease["worker_id"]
+                cfg["worker_id"] = worker_id
                 _save_config(cfg)
-            _emit(
-                f"[SENECA] Submitted delta {sub['submission_id']} ({len(res.delta_bytes)/1e6:.2f} MB, loss={res.mean_loss:.4f}, quorum={sub['quorum_reached']})",
-                sub,
-                args.headless,
-            )
-            if stop_flag_path.is_file():
+
+                manifest = lease["manifest"]
+                if cached_model is None or cached_arch != manifest["arch"]:
+                    cached_model = build_model(manifest["arch"])
+                    cached_arch = manifest["arch"]
+                model = cached_model
+                # Download master checkpoint once per round (shared across multi-GPU workers on the same host)
+                ckpt_url = _resolve_storage_url(lease["checkpoint"]["download_url"], url)
+                ckpt_path = shared_cache / f"round_{int(lease['base_round']):05d}.safetensors"
+                try:
+                    hit, nbytes = _download_cached_file(
+                        client, ckpt_url, ckpt_path, min_bytes=33, label=f"round_{int(lease['base_round']):05d}.safetensors"
+                    )
+                    if nbytes > 32:
+                        sd = OuterNesterovOptimizer.load_safetensors_bytes(ckpt_path.read_bytes())
+                        model.load_state_dict(sd, strict=True)
+                        _emit(
+                            f"[SENECA] Checkpoint round_{int(lease['base_round']):05d} loaded ({'cache hit' if hit else f'downloaded {nbytes / (1024**2):.1f} MB'}).",
+                            {"state": "checkpoint_loaded", "round": lease["base_round"], "cache_hit": hit},
+                            args.headless,
+                        )
+                        # Prune older cached checkpoints (keep current & previous round)
+                        for old_ck in shared_cache.glob("round_*.safetensors"):
+                            try:
+                                old_r = int(old_ck.stem.split("_")[1])
+                                if old_r < int(lease["base_round"]) - 1:
+                                    old_ck.unlink(missing_ok=True)
+                            except Exception:
+                                pass
+                except Exception as exc:
+                    _emit(f"[SENECA] Checkpoint load warning: {exc}", {"warning": str(exc)}, args.headless)
+
+                # Download shard (falls back to deterministic local tokens in empty dev setups)
+                shard_url = _resolve_storage_url(lease["shard"]["download_url"], url)
+                shard_path = shared_cache / f"shard_{lease['shard']['shard_index']:05d}.bin"
+                try:
+                    _download_cached_file(client, shard_url, shard_path, min_bytes=64)
+                except Exception:
+                    pass
+                tokens = load_token_shard(shard_path, vocab_size=model.cfg.vocab_size)
+
+                plan = calibrate_for_vram(
+                    vram_gb=hw.vram_gb,
+                    seq_len=min(model.cfg.context, 2048),
+                    target_effective_tokens=manifest["effective_batch_tokens"],
+                    supports_bf16=hw.supports_bf16,
+                    backend=hw.backend,
+                    precision=args.precision,
+                )
+                if args.inner_steps_override:
+                    inner_steps = int(args.inner_steps_override)
+                else:
+                    eff_batch = max(1, int(manifest["effective_batch_tokens"]))
+                    sub_tok = int(lease["shard"].get("subshard_tokens") or 0)
+                    assigned = (sub_tok // eff_batch) if sub_tok >= eff_batch else int(manifest["inner_steps"])
+                    inner_steps = max(1, min(int(manifest["inner_steps"]), assigned))
+                    if inner_steps < int(manifest["inner_steps"]):
+                        est_min = (inner_steps * eff_batch) / max(1.0, est_tok_per_sec or 1500.0) / 60.0
+                        _emit(
+                            f"[SENECA] Speed-adaptive work unit: {inner_steps}/{manifest['inner_steps']} steps ({(inner_steps * eff_batch)/1e6:.2f}M tokens, ~{est_min:.0f} min).",
+                            {"assigned_steps": inner_steps, "full_steps": manifest["inner_steps"]},
+                            args.headless,
+                        )
+
+                def _hb(step: int, loss: float, tok_s: float):
+                    try:
+                        client.post("/v1/heartbeat", headers=headers, json={"lease_id": lease["lease_id"], "tok_per_sec": tok_s})
+                    except Exception:
+                        pass
+                    _emit(
+                        f"  [Round {lease['base_round']}] step {step}/{inner_steps} | loss={loss:.4f} | {tok_s:,.0f} tok/s",
+                        {"round": lease["base_round"], "step": step, "loss": round(loss, 4), "tok_per_sec": round(tok_s, 1)},
+                        args.headless,
+                    )
+
+                res = train_inner_diloco_round(
+                    model=model,
+                    tokens=tokens,
+                    hw=hw,
+                    plan=plan,
+                    inner_steps=inner_steps,
+                    inner_lr=manifest["inner_lr"],
+                    weight_decay=manifest["inner_weight_decay"],
+                    pause_check=lambda: stop_requested,
+                    heartbeat_cb=_hb,
+                    resume_path=cache_dir / f"resume_{lease['lease_id']}.pt",
+                )
+                if res.paused:
+                    _emit("[SENECA] Cleanly paused and saved local resume snapshot.", {"state": "paused"}, args.headless)
+                    break
+
+                # Direct upload to Presigned R2 / Storage URL (single-flight + 24 MB chunking for /v1/storage/)
+                upload_url = _resolve_storage_url(lease["upload"]["upload_url"], url)
+                uploaded_ok = _upload_delta_bytes(
+                    client=client,
+                    upload_url=upload_url,
+                    data=res.delta_bytes,
+                    shared_cache=shared_cache,
+                    headless=args.headless,
+                )
+                if not uploaded_ok:
+                    _emit("[SENECA] Skipping submission after upload failures; continuing to next round.", {"warning": "upload_failed"}, args.headless)
+                    continue
+
+                sub = None
+                for _attempt in range(3):
+                    try:
+                        sub_r = client.post(
+                            "/v1/submit",
+                            headers=headers,
+                            json={
+                                "lease_id": lease["lease_id"],
+                                "delta_sha256": res.delta_sha256,
+                                "delta_bytes": len(res.delta_bytes),
+                                "tokens_processed": res.tokens_processed,
+                                "inner_loss": res.mean_loss,
+                                "tok_per_sec": res.tok_per_sec,
+                            },
+                        )
+                        sub_r.raise_for_status()
+                        sub = sub_r.json()
+                        break
+                    except (httpx.HTTPStatusError, httpx.RequestError) as exc:
+                        _emit(f"[SENECA] Submit attempt {_attempt + 1}/3 failed ({exc}); retrying in 5s ...", {"warning": str(exc)}, args.headless)
+                        time.sleep(5.0)
+                if sub is None:
+                    _emit("[SENECA] Could not register submission after 3 attempts; continuing to next round.", {"warning": "submit_failed"}, args.headless)
+                    continue
+                rounds_done += 1
+                if res.tok_per_sec > 0:
+                    est_tok_per_sec = round(float(res.tok_per_sec), 1)
+                    cfg["bench_tok_per_sec"] = est_tok_per_sec
+                    cfg["bench_gpu"] = hw.gpu_name
+                    cfg["bench_arch"] = manifest["arch"]
+                    cfg["bench_precision"] = args.precision
+                    _save_config(cfg)
                 _emit(
-                    "[SENECA] Graceful stop complete — current round finished and submitted. Exiting cleanly.",
-                    {"state": "stopped_after_round"},
+                    f"[SENECA] Submitted delta {sub['submission_id']} ({len(res.delta_bytes)/1e6:.2f} MB, loss={res.mean_loss:.4f}, quorum={sub['quorum_reached']})",
+                    sub,
                     args.headless,
                 )
+                if stop_flag_path.is_file():
+                    _emit(
+                        "[SENECA] Graceful stop complete — current round finished and submitted. Exiting cleanly.",
+                        {"state": "stopped_after_round"},
+                        args.headless,
+                    )
+                    break
+            except KeyboardInterrupt:
                 break
+            except Exception as exc:
+                crash_doc = save_crash_report(exc, hw=hw, config_dir=CONFIG_DIR)
+                _emit(f"[SENECA] Crash captured: {crash_doc['summary']}", {"state": "crashed", "error": crash_doc["summary"]}, args.headless)
+                auto_opt_in = bool(getattr(args, "auto_report", False) or cfg.get("auto_crash_reports", False))
+                if auto_opt_in:
+                    try:
+                        r_rep = submit_report(
+                            coordinator_url=url,
+                            kind="crash",
+                            summary=crash_doc["summary"],
+                            description="Auto-submitted crash report (user opted in).",
+                            traceback_text=crash_doc.get("traceback", ""),
+                            log_tail=crash_doc.get("log_tail", ""),
+                            handle=str(cfg.get("handle") or ""),
+                            sys_info=crash_doc,
+                        )
+                        clear_last_crash(CONFIG_DIR)
+                        _emit(f"[SENECA] Anonymous crash report submitted ({r_rep.get('report_id')}).", r_rep, args.headless)
+                    except Exception as rep_exc:
+                        _emit(f"[SENECA] Could not auto-submit crash report ({rep_exc}); saved locally.", {"warning": str(rep_exc)}, args.headless)
+                else:
+                    _emit(
+                        "[SENECA] Scrubbed crash snapshot saved locally. Run 'seneca-node report' to submit or open a GitHub issue.",
+                        {"state": "crash_saved"},
+                        args.headless,
+                    )
+                return 1
 
+    return 0
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    """Submits a scrubbed crash or bug report to the SENECA Coordinator or prints a pre-filled GitHub Issue URL."""
+    cfg = _load_config()
+    url = args.coordinator.rstrip("/") if args.coordinator else str(cfg.get("coordinator") or "https://api.seneca-lm.net").rstrip("/")
+    crash = load_last_crash(CONFIG_DIR)
+    hw = detect_hardware(force_cpu=False)
+    sys_info = {
+        "os_name": crash.get("os_name") if crash else None,
+        "gpu_name": crash.get("gpu_name") if crash else None,
+        "gpu_vram_gb": crash.get("gpu_vram_gb") if crash else None,
+        "backend": crash.get("backend") if crash else None,
+        "python_version": crash.get("python_version") if crash else None,
+        "torch_version": crash.get("torch_version") if crash else None,
+        "seneca_version": crash.get("seneca_version") if crash else None,
+    }
+    if not crash:
+        sys_info = collect_system_info(hw)
+
+    kind = "crash" if (crash and not args.bug) else "bug"
+    summary = args.summary or (crash.get("summary") if crash and kind == "crash" else "User bug report")
+    description = args.message or ""
+    tb_text = crash.get("traceback", "") if (crash and kind == "crash") else ""
+    log_tail = crash.get("log_tail", "") if crash else ""
+
+    if not description and not args.yes and sys.stdin.isatty():
+        print(f"[SENECA] Preparing scrubbed {kind.upper()} report:")
+        print(f"  OS / GPU : {sys_info.get('os_name')} · {sys_info.get('gpu_name')} ({sys_info.get('gpu_vram_gb')} GB, {sys_info.get('backend')})")
+        print(f"  Versions : Python {sys_info.get('python_version')} · PyTorch {sys_info.get('torch_version')} · SENECA {sys_info.get('seneca_version')}")
+        print(f"  Summary  : {summary}")
+        print("  Privacy  : API keys, tokens, local usernames, and LAN IPs are automatically redacted.")
+        try:
+            description = input("Optional description (Enter to skip): ").strip()
+        except EOFError:
+            description = ""
+
+    gh_url = build_github_issue_url(kind, summary, description, sys_info, traceback_text=tb_text, log_tail=log_tail)
+    if args.github:
+        print(f"\nPre-filled GitHub Issue URL:\n{gh_url}\n")
+        return 0
+
+    if not args.yes and sys.stdin.isatty():
+        try:
+            ans = input(f"Send this scrubbed report to {url}/v1/reports? [Y/n]: ").strip().lower()
+        except EOFError:
+            ans = "y"
+        if ans in ("n", "no"):
+            print("Cancelled. You can also open a pre-filled GitHub issue instead:")
+            print(gh_url)
+            return 0
+
+    res = submit_report(
+        coordinator_url=url,
+        kind=kind,
+        summary=summary,
+        description=description,
+        log_tail=log_tail,
+        traceback_text=tb_text,
+        handle=str(cfg.get("handle") or ""),
+        sys_info=sys_info,
+    )
+    if kind == "crash":
+        clear_last_crash(CONFIG_DIR)
+    _emit(f"[SENECA] Report submitted cleanly (ID: {res.get('report_id')}). Thank you!", res, args.headless)
     return 0
 
 
@@ -711,6 +815,14 @@ def build_parser() -> argparse.ArgumentParser:
     pj.add_argument("--inner-steps-override", type=int, default=0, help="Override inner steps (for local testing)")
     pj.add_argument("--precision", choices=["auto", "bf16", "fp16", "fp32"], default="auto", help="Training precision override")
     pj.add_argument("--cpu", action="store_true", help="Force CPU mode")
+    pj.add_argument("--auto-report", action="store_true", help="Opt-in: auto-submit scrubbed anonymous crash reports on unexpected failure")
+
+    pr = sub.add_parser("report", help="Submit a scrubbed crash/bug report or generate a pre-filled GitHub issue URL")
+    pr.add_argument("--summary", default="", help="Short one-line title")
+    pr.add_argument("--message", "-m", default="", help="Optional description of what happened")
+    pr.add_argument("--bug", action="store_true", help="Force bug report even if a recent crash snapshot exists")
+    pr.add_argument("--github", action="store_true", help="Print a pre-filled GitHub issue link instead of sending to the Coordinator")
+    pr.add_argument("--yes", "-y", action="store_true", help="Skip confirmation prompt")
 
     pu = sub.add_parser("ui", help="Launch local cross-platform Web UI (macOS, Windows, Linux)")
     pu.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
@@ -730,6 +842,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_login(args)
     if args.command == "join":
         return cmd_join(args)
+    if args.command == "report":
+        return cmd_report(args)
     if args.command == "ui":
         from seneca.client.ui import run_ui_server
         return run_ui_server(

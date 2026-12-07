@@ -23,7 +23,15 @@ import urllib.parse
 import webbrowser
 
 from seneca.client.autocalib import detect_hardware
-from seneca.client.cli import CONFIG_DIR, CONFIG_FILE, _load_config
+from seneca.client.cli import CONFIG_DIR, CONFIG_FILE, _load_config, _save_config
+from seneca.client.telemetry import (
+    build_github_issue_url,
+    clear_last_crash,
+    collect_system_info,
+    load_last_crash,
+    save_crash_report,
+    submit_report,
+)
 
 STEP_RE = re.compile(
     r"\[Round\s+(\d+)\]\s+step\s+(\d+)/(\d+)\s*\|\s*loss=([0-9.]+)\s*\|\s*([0-9,]+(?:\.[0-9]+)?)\s*tok/s"
@@ -39,6 +47,7 @@ class NodeUIController:
         self._proc: subprocess.Popen | None = None
         self._mode: str = "idle"  # idle | training | benchmark
         self._draining: bool = False
+        self._manual_stop: bool = False
         self._started_at: float | None = None
         self._logs: deque[str] = deque(maxlen=400)
         self._points: deque[dict] = deque(maxlen=300)
@@ -109,14 +118,60 @@ class NodeUIController:
         except Exception as exc:
             self._append_log(f"[UI] Log stream ended: {exc}")
         rc = proc.wait()
+        crashed = False
+        log_snapshot = ""
         with self._lock:
             if self._proc is proc:
                 self._proc = None
                 self._mode = "idle"
                 self._draining = False
-                if rc not in (0, -signal.SIGINT, -signal.SIGTERM) and mode == "training":
+                if rc not in (0, -signal.SIGINT, -signal.SIGTERM) and mode == "training" and not self._manual_stop:
                     self._last_error = f"Process exited with code {rc}"
+                    crashed = True
+                    log_snapshot = "\n".join(list(self._logs)[-50:])
+                self._manual_stop = False
                 self._logs.append(f"[UI] {mode} finished (exit code {rc}).")
+        if crashed:
+            crash = load_last_crash(CONFIG_DIR)
+            if crash is None:
+                crash = save_crash_report(
+                    f"Worker exited unexpectedly (exit code {rc})",
+                    hw=self._hw_profile(),
+                    log_tail=log_snapshot,
+                    round_idx=self._last_metric.get("round"),
+                    config_dir=CONFIG_DIR,
+                )
+            elif not crash.get("log_tail") and log_snapshot:
+                crash = save_crash_report(
+                    crash.get("summary") or f"Worker exited with code {rc}",
+                    hw=self._hw_profile(),
+                    log_tail=log_snapshot,
+                    round_idx=self._last_metric.get("round"),
+                    config_dir=CONFIG_DIR,
+                )
+            cfg = _load_config()
+            if cfg.get("auto_crash_reports"):
+                try:
+                    coord = str(cfg.get("coordinator") or self._default_coordinator).strip().rstrip("/")
+                    res = submit_report(
+                        coordinator_url=coord,
+                        kind="crash",
+                        summary=crash.get("summary", f"Worker exit {rc}"),
+                        description="Auto-submitted anonymous crash report (opt-in enabled in SENECA UI).",
+                        traceback_text=crash.get("traceback", ""),
+                        log_tail=crash.get("log_tail", log_snapshot),
+                        handle=str(cfg.get("handle") or ""),
+                        sys_info=crash,
+                    )
+                    clear_last_crash(CONFIG_DIR)
+                    self._append_log(f"[UI] Anonymous crash report submitted ({res.get('report_id')}).")
+                except Exception as exc:
+                    self._append_log(f"[UI] Auto crash report failed ({exc}); you can submit manually via Report Bug / Crash.")
+
+    def _hw_profile(self):
+        if self._hw is None:
+            self.hardware()
+        return detect_hardware(force_cpu=False)
 
     def status(self) -> dict:
         cfg = _load_config()
@@ -137,12 +192,64 @@ class NodeUIController:
                     "handle": cfg.get("handle") or "",
                     "provider": cfg.get("provider") or "",
                     "signed_in": bool(cfg.get("api_key")),
+                    "auto_crash_reports": bool(cfg.get("auto_crash_reports", False)),
                 },
                 "metrics": dict(self._last_metric),
                 "points": list(self._points)[-120:],
                 "logs": "\n".join(self._logs),
                 "error": self._last_error,
+                "last_crash": load_last_crash(CONFIG_DIR),
             }
+
+    def set_prefs(self, body: dict) -> dict:
+        cfg = _load_config()
+        if "auto_crash_reports" in body:
+            cfg["auto_crash_reports"] = bool(body["auto_crash_reports"])
+        _save_config(cfg)
+        return self.status()
+
+    def dismiss_crash(self) -> dict:
+        clear_last_crash(CONFIG_DIR)
+        with self._lock:
+            self._last_error = None
+        return self.status()
+
+    def send_report(self, body: dict) -> dict:
+        cfg = _load_config()
+        coord = str(body.get("coordinator") or cfg.get("coordinator") or self._default_coordinator).strip().rstrip("/")
+        kind = "crash" if str(body.get("kind") or "").lower() == "crash" else "bug"
+        crash = load_last_crash(CONFIG_DIR)
+        with self._lock:
+            live_logs = "\n".join(list(self._logs)[-50:])
+        sys_info = {
+            k: crash[k] for k in ("os_name", "gpu_name", "gpu_vram_gb", "backend", "python_version", "torch_version", "seneca_version")
+            if crash and k in crash
+        } or collect_system_info(self._hw_profile())
+        summary = str(body.get("summary") or "").strip() or (crash.get("summary") if crash and kind == "crash" else "User bug report")
+        description = str(body.get("description") or "").strip()
+        tb_text = (crash.get("traceback") or "") if (crash and kind == "crash") else ""
+        log_tail = live_logs or (crash.get("log_tail") or "" if crash else "")
+
+        gh_url = build_github_issue_url(kind, summary, description, sys_info, traceback_text=tb_text, log_tail=log_tail)
+        if bool(body.get("github_only", False)):
+            return {"ok": True, "github_url": gh_url}
+
+        res = submit_report(
+            coordinator_url=coord,
+            kind=kind,
+            summary=summary,
+            description=description,
+            log_tail=log_tail,
+            traceback_text=tb_text,
+            handle=str(cfg.get("handle") or ""),
+            sys_info=sys_info,
+        )
+        if kind == "crash":
+            clear_last_crash(CONFIG_DIR)
+            with self._lock:
+                self._last_error = None
+        self._append_log(f"[UI] Submitted scrubbed {kind} report (ID: {res.get('report_id')}).")
+        return {"ok": True, "report": res, "github_url": gh_url, "status": self.status()}
 
     def login(self, coordinator: str, provider: str, token: str) -> dict:
         coord = coordinator.strip().rstrip("/")
@@ -201,6 +308,9 @@ class NodeUIController:
                     cmd.extend(["--max-rounds", str(max_rounds)])
                 if force_cpu:
                     cmd.append("--cpu")
+                if bool(body.get("auto_report", False)):
+                    cmd.append("--auto-report")
+                self._manual_stop = False
                 self._points.clear()
                 self._last_metric = {
                     "round": None,
@@ -255,6 +365,7 @@ class NodeUIController:
         with self._lock:
             proc = self._proc
             self._draining = False
+            self._manual_stop = True
         if proc is not None and proc.poll() is None:
             self._append_log("[UI] Sending clean pause/stop signal (saving local snapshot) ...")
             try:
@@ -348,6 +459,21 @@ UI_HTML = """<!doctype html>
   details.acct { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); }
   details.acct summary { cursor: pointer; font-size: 12.5px; color: var(--muted); }
   .toast { font-size: 12.5px; color: var(--accent); margin-top: 8px; min-height: 18px; }
+  .crash-banner {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    padding: 12px 16px; border-radius: 12px;
+    background: rgba(239,68,68,.14); border: 1px solid rgba(239,68,68,.45); color: #fecaca;
+  }
+  .crash-banner small { display: block; color: #fca5a5; margin-top: 2px; font-size: 12px; }
+  dialog.rep-dlg {
+    background: var(--card); color: var(--text); border: 1px solid var(--line); border-radius: 14px;
+    padding: 18px 20px; width: min(560px, 94vw); box-shadow: 0 24px 60px rgba(0,0,0,.6);
+  }
+  dialog.rep-dlg::backdrop { background: rgba(5,8,15,.72); }
+  textarea {
+    background: var(--inset); color: var(--text); border: 1px solid var(--line); border-radius: 8px;
+    padding: 8px 10px; font-size: 13px; width: 100%; font-family: inherit; resize: vertical;
+  }
   @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } .kpis { grid-template-columns: repeat(2, 1fr); } }
 </style>
 </head>
@@ -362,10 +488,22 @@ UI_HTML = """<!doctype html>
       </div>
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+      <button type="button" id="btn-report-open" style="padding:5px 11px;font-size:12px">Report Bug / Crash</button>
       <span id="acct-pill" class="pill">Anonymous</span>
       <span id="state-pill" class="pill"><span class="dot"></span><span id="state-txt">Idle</span></span>
     </div>
   </header>
+
+  <div id="crash-banner" class="crash-banner" hidden>
+    <div>
+      <strong>Unexpected crash captured</strong>
+      <small id="crash-summary">—</small>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <button type="button" id="btn-crash-send" class="primary">Send Crash Report</button>
+      <button type="button" id="btn-crash-dismiss">Dismiss</button>
+    </div>
+  </div>
 
   <section class="card">
     <div class="kpis">
@@ -385,7 +523,7 @@ UI_HTML = """<!doctype html>
       </div>
       <div class="form-grid">
         <label class="full">Coordinator URL
-          <input id="f-coord" type="url" placeholder="http://192.168.178.45:8780">
+          <input id="f-coord" type="url" placeholder="https://api.seneca-lm.net">
         </label>
         <label>Precision
           <select id="f-prec">
@@ -403,6 +541,7 @@ UI_HTML = """<!doctype html>
         <label class="check"><input id="f-idle" type="checkbox"> Only train when PC is idle</label>
         <label class="check"><input id="f-anon" type="checkbox"> Anonymous Sandbox</label>
         <label class="check"><input id="f-cpu" type="checkbox"> Force CPU</label>
+        <label class="check" title="Opt-in: automatically submit scrubbed anonymous crash reports on unexpected exit"><input id="f-autorep" type="checkbox"> Auto Crash-Reports (anonymous)</label>
       </div>
       <div class="actions">
         <button type="button" id="btn-start" class="primary">Start Training</button>
@@ -417,8 +556,8 @@ UI_HTML = """<!doctype html>
           <label>Provider
             <select id="l-prov"><option value="github">GitHub</option><option value="discord">Discord</option></select>
           </label>
-          <label>Token (e.g. dev:DrLuc or OAuth token)
-            <input id="l-tok" type="password" placeholder="dev:YourName">
+          <label>OAuth Token
+            <input id="l-tok" type="password" placeholder="GitHub or Discord OAuth token">
           </label>
         </div>
         <div class="actions">
@@ -437,6 +576,35 @@ UI_HTML = """<!doctype html>
     </section>
   </div>
 </div>
+
+<dialog id="rep-dlg" class="rep-dlg">
+  <div class="section-head" style="margin-bottom:12px">
+    <h2>Report Bug or Crash</h2>
+    <button type="button" id="rep-close" style="padding:4px 10px">✕</button>
+  </div>
+  <div class="form-grid">
+    <label>Type
+      <select id="rep-kind">
+        <option value="bug">Bug Report</option>
+        <option value="crash">Crash Report</option>
+      </select>
+    </label>
+    <label>Short Summary
+      <input id="rep-summary" type="text" maxlength="180" placeholder="e.g. OOM during step 10 on RTX 3060">
+    </label>
+    <label class="full">What happened? (optional)
+      <textarea id="rep-desc" rows="4" maxlength="3500" placeholder="Steps to reproduce or what you observed …"></textarea>
+    </label>
+  </div>
+  <small style="display:block;color:var(--muted);margin-top:8px;font-size:11.5px">
+    Privacy: Hardware/PyTorch versions &amp; recent logs are attached. All API keys, tokens, local usernames, and private LAN IPs are automatically redacted before sending.
+  </small>
+  <div class="actions" style="justify-content:space-between">
+    <button type="button" id="rep-gh">Open GitHub Issue ↗</button>
+    <button type="button" id="rep-submit" class="primary">Send to SENECA</button>
+  </div>
+  <div id="rep-msg" class="toast"></div>
+</dialog>
 
 <script>
 const $ = id => document.getElementById(id);
@@ -487,7 +655,13 @@ function render(s) {
   if (!initializedCoord && cfg.coordinator) {
     $('f-coord').value = cfg.coordinator;
     $('f-anon').checked = !cfg.signed_in;
+    $('f-autorep').checked = Boolean(cfg.auto_crash_reports);
     initializedCoord = true;
+  }
+  const lc = s.last_crash || null;
+  $('crash-banner').hidden = !lc;
+  if (lc) {
+    $('crash-summary').textContent = `${lc.summary || 'Worker crashed'} (${lc.gpu_name || 'GPU'} · ${lc.torch_version || ''})`;
   }
   $('acct-pill').textContent = cfg.signed_in ? `@${cfg.handle || 'User'} (${cfg.provider || 'auth'})` : 'Anonymous';
   $('acct-pill').className = 'pill ' + (cfg.signed_in ? 'good' : '');
@@ -547,6 +721,7 @@ $('btn-start').onclick = async () => {
       idle_only: $('f-idle').checked,
       anon: $('f-anon').checked,
       cpu: $('f-cpu').checked,
+      auto_report: $('f-autorep').checked,
     }));
     setToast('Training started.');
   } catch (e) { setToast('Error: ' + e.message); }
@@ -592,6 +767,56 @@ $('btn-login').onclick = async () => {
     $('f-anon').checked = false;
     setToast('Signed in successfully!');
   } catch (e) { setToast('Login error: ' + e.message); }
+};
+
+$('f-autorep').onchange = async () => {
+  try {
+    render(await req('/api/prefs', { auto_crash_reports: $('f-autorep').checked }));
+    setToast($('f-autorep').checked ? 'Opt-in enabled: anonymous crash reports will auto-submit.' : 'Auto crash reports disabled.');
+  } catch (e) { setToast('Prefs error: ' + e.message); }
+};
+
+function openReportModal(kind, summary) {
+  $('rep-kind').value = kind || 'bug';
+  $('rep-summary').value = summary || '';
+  $('rep-desc').value = '';
+  $('rep-msg').textContent = '';
+  $('rep-dlg').showModal();
+}
+
+$('btn-report-open').onclick = () => openReportModal('bug', '');
+$('btn-crash-send').onclick = () => openReportModal('crash', $('crash-summary').textContent || 'Worker crash');
+$('btn-crash-dismiss').onclick = async () => {
+  try { render(await req('/api/dismiss-crash', {})); } catch {}
+};
+$('rep-close').onclick = () => $('rep-dlg').close();
+
+$('rep-submit').onclick = async () => {
+  try {
+    $('rep-msg').textContent = 'Sending scrubbed report …';
+    const res = await req('/api/report', {
+      coordinator: $('f-coord').value.trim(),
+      kind: $('rep-kind').value,
+      summary: $('rep-summary').value.trim(),
+      description: $('rep-desc').value.trim(),
+    });
+    if (res.status) render(res.status);
+    $('rep-msg').textContent = `Submitted! Report ID: ${res.report?.report_id || 'ok'}. Thank you!`;
+    setTimeout(() => $('rep-dlg').close(), 1200);
+  } catch (e) { $('rep-msg').textContent = 'Error: ' + e.message; }
+};
+
+$('rep-gh').onclick = async () => {
+  try {
+    const res = await req('/api/report', {
+      coordinator: $('f-coord').value.trim(),
+      kind: $('rep-kind').value,
+      summary: $('rep-summary').value.trim(),
+      description: $('rep-desc').value.trim(),
+      github_only: true,
+    });
+    if (res.github_url) window.open(res.github_url, '_blank', 'noopener');
+  } catch (e) { $('rep-msg').textContent = 'Error: ' + e.message; }
 };
 
 poll();
@@ -660,6 +885,12 @@ def run_ui_server(
                     self._send_json(200, ctrl.stop_now())
                 elif path == "/api/login":
                     self._send_json(200, ctrl.login(body.get("coordinator", ""), body.get("provider", "github"), body.get("token", "")))
+                elif path == "/api/prefs":
+                    self._send_json(200, ctrl.set_prefs(body))
+                elif path == "/api/dismiss-crash":
+                    self._send_json(200, ctrl.dismiss_crash())
+                elif path == "/api/report":
+                    self._send_json(200, ctrl.send_report(body))
                 else:
                     self._send_json(404, {"error": "Not found"})
             except Exception as exc:
