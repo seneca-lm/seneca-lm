@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>SENECA — Decentralized LoopedLM</title>
   <link rel="icon" href="logo.jpg" type="image/jpeg" />
-  <link rel="stylesheet" href="style.css" />
+  <link rel="stylesheet" href="style.css?v=2" />
 </head>
 <body>
   <header class="topbar">
@@ -55,14 +55,14 @@
           <span class="kpi-s" id="kpiContributors">0 nodes</span>
         </div>
         <div class="kpi">
-          <span class="kpi-k">Throughput</span>
+          <span class="kpi-k">Throughput &amp; Pace</span>
           <strong class="kpi-v gold" id="kpiToks">—</strong>
-          <span class="kpi-s">tok / sec</span>
+          <span class="kpi-s" id="kpiPace">tok / sec</span>
         </div>
         <div class="kpi">
           <span class="kpi-k">Holdout Val-PPL</span>
           <strong class="kpi-v ok" id="kpiPpl">—</strong>
-          <span class="kpi-s">Layer-4 canary</span>
+          <span class="kpi-s" id="kpiPplDelta">Layer-4 canary</span>
         </div>
         <div class="kpi">
           <span class="kpi-k">Byzantine Filter</span>
@@ -71,20 +71,71 @@
         </div>
       </div>
 
+      <div class="fleet-bar" id="fleetBar">
+        <span class="fleet-title">LIVE CLUSTER FLEET</span>
+        <span id="fleetChips" style="display:inline-flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <span class="muted" style="font-size:12px">Detecting active GPUs …</span>
+        </span>
+      </div>
+
+      <div class="chart-toolbar">
+        <div class="ctrl-group">
+          <span class="ctrl-lbl">Scale</span>
+          <button class="pill-btn active" data-scale="log">Log</button>
+          <button class="pill-btn" data-scale="lin">Linear</button>
+          <span class="ctrl-lbl" style="margin-left:8px">X-Axis</span>
+          <button class="pill-btn active" data-xaxis="tokens">Tokens</button>
+          <button class="pill-btn" data-xaxis="round">Rounds</button>
+          <span class="ctrl-lbl" style="margin-left:8px">Range</span>
+          <button class="pill-btn active" data-range="all">All</button>
+          <button class="pill-btn" data-range="skip1">Skip R1</button>
+          <button class="pill-btn" data-range="last25">Last 25</button>
+        </div>
+        <div class="ctrl-group">
+          <button class="pill-btn active" id="btnEma">EMA Trend</button>
+          <span class="meta" id="liveRefreshMeta" style="font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--muted)">auto · 15s</span>
+        </div>
+      </div>
+
       <div class="grid-2">
         <div class="card">
           <div class="card-head">
             <span>Holdout Perplexity (Val-PPL)</span>
-            <span class="meta">lower is better</span>
+            <span class="meta" id="metaPplRange">log scale · hover for details</span>
           </div>
-          <canvas id="chartPpl" class="chart-canvas"></canvas>
+          <div class="chart-wrap">
+            <canvas id="chartPpl" class="chart-canvas"></canvas>
+          </div>
         </div>
         <div class="card">
           <div class="card-head">
             <span>Mean Inner Loss</span>
-            <span class="meta">Semi-Async DiLoCo</span>
+            <span class="meta">Semi-Async DiLoCo · Moonlight-Muon</span>
           </div>
-          <canvas id="chartLoss" class="chart-canvas"></canvas>
+          <div class="chart-wrap">
+            <canvas id="chartLoss" class="chart-canvas"></canvas>
+          </div>
+        </div>
+      </div>
+
+      <div class="card" style="margin-bottom:14px">
+        <div class="card-head">
+          <span>Cluster Throughput (tok/s per Round)</span>
+          <span class="meta" id="etaMeta">ETA calculating …</span>
+        </div>
+        <div class="chart-wrap">
+          <canvas id="chartTps" class="chart-canvas sm"></canvas>
+        </div>
+      </div>
+
+      <div class="card" style="margin-bottom:14px">
+        <div class="card-head">
+          <span>Model Evolution — Live Generation Samples</span>
+          <span class="meta" id="sampleMeta">Fixed EN / DE / Code prompts · sampled every 5 rounds</span>
+        </div>
+        <div id="sampleTabs" class="sample-tabs"></div>
+        <div id="sampleGrid" class="sample-grid">
+          <div class="muted" style="font-size:12.5px">Waiting for first sample checkpoint …</div>
         </div>
       </div>
 
@@ -112,7 +163,7 @@
           <div class="table-wrap">
             <table>
               <thead>
-                <tr><th>Round</th><th>Val-PPL</th><th>OK</th><th>Blocked</th><th>Bisection</th></tr>
+                <tr><th>Round</th><th>Tokens</th><th>Val-PPL</th><th>Δ PPL</th><th>Speed</th><th>OK / Blk</th><th>Age</th></tr>
               </thead>
               <tbody id="auditBody"></tbody>
             </table>
@@ -341,6 +392,9 @@
           </div>
           <pre><code id="cmdOutput"></code></pre>
         </div>
+        <p style="margin-top:12px;font-size:12.5px;color:var(--muted)">
+          Prefer a graphical dashboard? Run <code>seneca-node ui</code> after installing for a local 1-click Web UI (with live sparklines, Idle-Only mode, and built-in scrubbed <code>seneca-node report</code> bug/crash reporting).
+        </p>
       </div>
     </section>
   </main>
@@ -348,12 +402,13 @@
   <footer class="footer">
     <span>SENECA · Apache-2.0</span>
     <span>
-      <a href="https://github.com/seneca-lm" target="_blank" rel="noopener">GitHub</a> ·
+      <a href="https://github.com/seneca-lm/seneca-lm" target="_blank" rel="noopener">GitHub</a> ·
+      <a href="https://github.com/seneca-lm/seneca-lm/issues" target="_blank" rel="noopener">Report Issue</a> ·
       <a href="https://huggingface.co/seneca-lm" target="_blank" rel="noopener">Hugging Face</a>
     </span>
   </footer>
 
-  <script src="charts.js"></script>
-  <script src="app.js"></script>
+  <script src="charts.js?v=2"></script>
+  <script src="app.js?v=2"></script>
 </body>
 </html>

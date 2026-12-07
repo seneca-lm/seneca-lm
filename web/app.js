@@ -1,4 +1,4 @@
-/* SENECA Live Portal */
+/* SENECA Live Portal (Interactive Charts, Live Fleet, Model Evolution, 15s Auto-Refresh) */
 (function () {
   const API_BASE = window.SENECA_API_BASE || "";
 
@@ -7,45 +7,82 @@
     title: "SENECA LoopedLM v4 · 450M",
     arch: "looped_v4_450m",
     current_round: 14,
-    global_tokens: 3_670_016_000,
-    target_tokens: 50_000_000_000,
-    progress_pct: 7.34,
-    latest_val_ppl: 12.84,
-    active_gpus: 26,
-    community_tok_per_sec: 148_400,
-    total_contributors: 19,
-    round_quorum: 8,
-    pending_submissions: 5,
-    accepted_submissions: 112,
-    quarantined_submissions: 3,
+    global_tokens: 385_024_000,
+    target_tokens: 25_000_000_000,
+    progress_pct: 1.54,
+    latest_val_ppl: 90.26,
+    active_gpus: 4,
+    community_tok_per_sec: 46_200,
+    total_contributors: 1,
+    round_quorum: 4,
+    pending_submissions: 2,
+    accepted_submissions: 47,
+    quarantined_submissions: 0,
   };
 
   const PREVIEW_ROUNDS = Array.from({ length: 14 }, (_, i) => {
     const r = i + 1;
-    const ppl = +(26.5 * Math.pow(0.945, r) + 1.4).toFixed(2);
+    const ppl = +(2080 * Math.pow(0.76, r - 1) + 45).toFixed(2);
     return {
       round: r,
-      mean_inner_loss: +(Math.log(ppl) + 0.08).toFixed(3),
+      global_tokens: r * 27_500_000,
+      mean_inner_loss: +(Math.log(ppl) + 0.15).toFixed(3),
       val_ppl_after: ppl,
-      accepted_count: 8,
-      quarantined_count: r === 6 ? 2 : r === 11 ? 1 : 0,
-      bisection_triggered: r === 11,
+      accepted_count: 4,
+      quarantined_count: 0,
+      bisection_triggered: false,
+      community_tok_per_sec: 46000,
+      created_at: new Date(Date.now() - (14 - r) * 12 * 60000).toISOString(),
     };
   });
 
   const PREVIEW_LEADERBOARD = [
-    { handle: "drluc-r9700", provider: "github", rank: "Sentinel", trust_score: 96.5, rounds_accepted: 14, total_tokens: 580_000_000 },
-    { handle: "perry-node42", provider: "github", rank: "Trusted Core", trust_score: 82.0, rounds_accepted: 11, total_tokens: 412_000_000 },
-    { handle: "athenian-gpu", provider: "discord", rank: "Trusted Core", trust_score: 74.5, rounds_accepted: 9, total_tokens: 318_000_000 },
-    { handle: "sol-positron", provider: "github", rank: "Verified Node", trust_score: 58.0, rounds_accepted: 6, total_tokens: 196_000_000 },
-    { handle: "anon-7a9c1f", provider: "anon", rank: "Cadet", trust_score: 24.0, rounds_accepted: 3, total_tokens: 65_000_000 },
+    { handle: "DrLuc", provider: "github", rank: "Sentinel", trust_score: 100.0, rounds_accepted: 47, total_tokens: 385_024_000 },
   ];
 
+  const chartPrefs = {
+    scale: "log",     // log | lin
+    xaxis: "tokens",  // tokens | round
+    range: "all",     // all | skip1 | last25
+    ema: true,
+  };
+
+  let lastData = null;
+  let selectedSampleRound = null;
+
   function fmtTokens(n) {
+    n = Number(n || 0);
     if (n >= 1e9) return (n / 1e9).toFixed(2) + " B";
     if (n >= 1e6) return (n / 1e6).toFixed(1) + " M";
     if (n >= 1e3) return (n / 1e3).toFixed(1) + " k";
-    return String(n);
+    return String(Math.round(n));
+  }
+
+  function fmtTokensShort(n) {
+    n = Number(n || 0);
+    if (n >= 1e9) return (n / 1e9).toFixed(2) + "B";
+    if (n >= 1e6) return (n / 1e6).toFixed(0) + "M";
+    if (n >= 1e3) return (n / 1e3).toFixed(0) + "k";
+    return String(Math.round(n));
+  }
+
+  function fmtAge(iso) {
+    if (!iso) return "—";
+    const t = Date.parse(iso.endsWith("Z") ? iso : iso + "Z");
+    if (!isFinite(t)) return "—";
+    const sec = Math.max(0, Math.floor((Date.now() - t) / 1000));
+    if (sec < 60) return `${sec}s ago`;
+    if (sec < 3600) return `${Math.floor(sec / 60)}m ago`;
+    if (sec < 86400) return `${(sec / 3600).toFixed(1)}h ago`;
+    return `${(sec / 86400).toFixed(1)}d ago`;
+  }
+
+  function fmtEta(remTokens, tokPerSec) {
+    if (!tokPerSec || tokPerSec <= 10 || remTokens <= 0) return "—";
+    const hrs = remTokens / (tokPerSec * 3600);
+    if (hrs < 1) return `${Math.round(hrs * 60)} min`;
+    if (hrs < 48) return `${hrs.toFixed(1)} h`;
+    return `${(hrs / 24).toFixed(1)} days`;
   }
 
   function rankClass(rank) {
@@ -60,7 +97,175 @@
     return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   }
 
-  function renderDashboard(ov, rounds, leaderboard, isLive) {
+  function filterRounds(rounds) {
+    if (!rounds || !rounds.length) return [];
+    let out = rounds.slice();
+    if (chartPrefs.range === "skip1" && out.length > 2) {
+      out = out.filter((r) => r.round > 1);
+    } else if (chartPrefs.range === "last25" && out.length > 25) {
+      out = out.slice(-25);
+    }
+    return out;
+  }
+
+  function renderCharts(ov, allRounds) {
+    const filtered = filterRounds(allRounds);
+    const useTok = chartPrefs.xaxis === "tokens";
+    const xVal = (r) => (useTok ? (r.global_tokens || r.round * 16e6) : r.round);
+    const xFmt = useTok ? fmtTokensShort : (v) => "R" + Math.round(v);
+
+    // Precompute delta % for tooltips
+    const prevPplMap = {};
+    let prev = null;
+    for (const r of allRounds) {
+      if (r.val_ppl_after != null) {
+        prevPplMap[r.round] = prev != null ? ((r.val_ppl_after - prev) / prev) * 100 : null;
+        prev = r.val_ppl_after;
+      }
+    }
+
+    const pplPts = filtered
+      .filter((r) => r.val_ppl_after != null && r.val_ppl_after > 0)
+      .map((r) => ({ x: xVal(r), y: r.val_ppl_after, meta: r }));
+    const lossPts = filtered
+      .filter((r) => r.mean_inner_loss != null && r.mean_inner_loss > 0)
+      .map((r) => ({ x: xVal(r), y: r.mean_inner_loss, meta: r }));
+    const tpsPts = filtered
+      .filter((r) => (r.community_tok_per_sec || 0) > 0)
+      .map((r) => ({ x: xVal(r), y: r.community_tok_per_sec, meta: r }));
+
+    const metaRange = document.getElementById("metaPplRange");
+    if (metaRange) {
+      metaRange.textContent = `${chartPrefs.scale === "log" ? "log" : "linear"} · ${useTok ? "tokens" : "rounds"} · hover for details`;
+    }
+
+    const mkTip = (p, metricLabel, metricVal) => {
+      const r = p.meta || {};
+      const dp = prevPplMap[r.round];
+      const dpStr = dp != null ? ` (<span style="color:${dp <= 0 ? "#34d399" : "#f87171"}">${dp > 0 ? "+" : ""}${dp.toFixed(1)}%</span>)` : "";
+      return (
+        `<strong>Round #${r.round ?? "?"}</strong> <span class="muted">· ${fmtAge(r.created_at)}</span><br>` +
+        `Tokens: ${fmtTokens(r.global_tokens || 0)}<br>` +
+        `${metricLabel}: <strong>${metricVal}</strong>${metricLabel === "Val-PPL" ? dpStr : ""}<br>` +
+        `<span class="muted">Speed: ${Math.round(r.community_tok_per_sec || 0).toLocaleString()} tok/s · OK ${r.accepted_count ?? 0}</span>`
+      );
+    };
+
+    window.SenecaCharts.drawLineChart(
+      document.getElementById("chartPpl"),
+      [{ points: pplPts, color: "#34d399" }],
+      {
+        logScale: chartPrefs.scale === "log",
+        showEma: chartPrefs.ema,
+        xFormat: xFmt,
+        decimals: 1,
+        tooltipHtml: (p) => mkTip(p, "Val-PPL", Number(p.y).toFixed(2)),
+      }
+    );
+
+    window.SenecaCharts.drawLineChart(
+      document.getElementById("chartLoss"),
+      [{ points: lossPts, color: "#d4af5f" }],
+      {
+        logScale: false,
+        showEma: chartPrefs.ema,
+        xFormat: xFmt,
+        decimals: 2,
+        tooltipHtml: (p) => mkTip(p, "Inner Loss", Number(p.y).toFixed(4)),
+      }
+    );
+
+    window.SenecaCharts.drawLineChart(
+      document.getElementById("chartTps"),
+      [{ points: tpsPts, color: "#60a5fa" }],
+      {
+        logScale: false,
+        showEma: chartPrefs.ema,
+        xFormat: xFmt,
+        yFormat: (v) => (v >= 1000 ? (v / 1000).toFixed(1) + "k" : Math.round(v)),
+        tooltipHtml: (p) => mkTip(p, "Throughput", `${Math.round(p.y).toLocaleString()} tok/s`),
+      }
+    );
+
+    // Live ETA meta
+    const etaEl = document.getElementById("etaMeta");
+    if (etaEl && ov) {
+      const liveTps = Number(ov.community_tok_per_sec || 0);
+      const curTok = Number(ov.global_tokens || 0);
+      const targetTok = Number(ov.target_tokens || 25e9);
+      const mTokH = ((liveTps * 3600) / 1e6).toFixed(1);
+      const nextMilestone = [1e9, 2.5e9, 5e9, 10e9, 25e9].find((m) => m > curTok) || targetTok;
+      etaEl.textContent =
+        liveTps > 10
+          ? `${mTokH}M tok/h · ETA to ${fmtTokensShort(nextMilestone)}: ${fmtEta(nextMilestone - curTok, liveTps)} · Full ${fmtTokensShort(targetTok)}: ${fmtEta(targetTok - curTok, liveTps)}`
+          : "Waiting for active cluster throughput …";
+    }
+  }
+
+  function renderFleet(fleetData) {
+    const chips = document.getElementById("fleetChips");
+    if (!chips) return;
+    const list = (fleetData && fleetData.fleet) || [];
+    if (!list.length) {
+      chips.innerHTML = `<span class="muted" style="font-size:12px">No active GPUs in the last 20 minutes — join with <code>seneca-node join --anon</code></span>`;
+      return;
+    }
+    chips.innerHTML = list
+      .map(
+        (g) =>
+          `<span class="fleet-chip"><strong>${g.count}×</strong> ${escHtml(g.gpu_name)} <small>${g.vram_gb}GB ${escHtml(g.backend.toUpperCase())} · ${Math.round(g.tok_per_sec).toLocaleString()} tok/s</small></span>`
+      )
+      .join("");
+  }
+
+  function renderSamples(snapshots) {
+    const tabsEl = document.getElementById("sampleTabs");
+    const gridEl = document.getElementById("sampleGrid");
+    const metaEl = document.getElementById("sampleMeta");
+    if (!tabsEl || !gridEl) return;
+
+    if (!snapshots || !snapshots.length) {
+      tabsEl.innerHTML = "";
+      gridEl.innerHTML = `<div class="muted" style="font-size:12.5px">Samples are generated automatically every 5 rounds right after checkpoint publish.</div>`;
+      return;
+    }
+
+    if (selectedSampleRound == null || !snapshots.some((s) => s.round === selectedSampleRound)) {
+      selectedSampleRound = snapshots[0].round;
+    }
+
+    tabsEl.innerHTML = snapshots
+      .map(
+        (s) =>
+          `<button class="pill-btn ${s.round === selectedSampleRound ? "active" : ""}" data-sample-round="${s.round}">R#${s.round} · ${fmtTokensShort(s.global_tokens)}${s.val_ppl != null ? ` · PPL ${Number(s.val_ppl).toFixed(1)}` : ""}</button>`
+      )
+      .join("");
+
+    tabsEl.querySelectorAll("[data-sample-round]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        selectedSampleRound = Number(btn.dataset.sampleRound);
+        renderSamples(snapshots);
+      });
+    });
+
+    const cur = snapshots.find((s) => s.round === selectedSampleRound) || snapshots[0];
+    if (metaEl) {
+      metaEl.textContent = `Round #${cur.round} · ${fmtTokens(cur.global_tokens)} tok · ${cur.val_ppl != null ? "Val-PPL " + Number(cur.val_ppl).toFixed(2) + " · " : ""}${fmtAge(cur.created_at)}`;
+    }
+    const items = cur.samples || [];
+    gridEl.innerHTML = items
+      .map(
+        (it) => `<div class="sample-card">
+          <div class="sample-head"><span class="tag gold">${escHtml(it.lang || "TXT")}</span><span class="muted">temp 0.75 · top-k 40</span></div>
+          <pre class="sample-text"><span class="sample-prompt">${escHtml(it.prompt || "")}</span>${escHtml(it.output || "")}</pre>
+        </div>`
+      )
+      .join("");
+  }
+
+  function renderDashboard(ov, rounds, leaderboard, fleetData, samplesData, isLive) {
+    lastData = { ov, rounds, leaderboard, fleetData, samplesData, isLive };
+
     const pill = document.getElementById("connPill");
     const txt = document.getElementById("connText");
     pill.classList.toggle("live", isLive);
@@ -70,22 +275,37 @@
     document.getElementById("runTitle").textContent = ov.title || "SENECA LoopedLM v4 · 450M";
     document.getElementById("progressPct").textContent = `${Number(ov.progress_pct || 0).toFixed(2)}%`;
     document.getElementById("progressBar").style.width = `${Math.min(100, Math.max(0, Number(ov.progress_pct || 0)))}%`;
-    document.getElementById("globalTokens").textContent = `${fmtTokens(ov.global_tokens || 0)} / ${fmtTokens(ov.target_tokens || 50e9)} tok`;
-    document.getElementById("quorumBadge").textContent = `Quorum ${ov.pending_submissions || 0} / ${ov.round_quorum || 8}`;
+    document.getElementById("globalTokens").textContent = `${fmtTokens(ov.global_tokens || 0)} / ${fmtTokens(ov.target_tokens || 25e9)} tok`;
+    document.getElementById("quorumBadge").textContent = `Quorum ${ov.pending_submissions || 0} / ${ov.round_quorum || 4}`;
     document.getElementById("kpiRound").textContent = `Round #${ov.current_round ?? 0}`;
 
     document.getElementById("kpiGpus").textContent = String(ov.active_gpus ?? 0);
     document.getElementById("kpiContributors").textContent = `${ov.total_contributors ?? 0} nodes`;
-    document.getElementById("kpiToks").textContent = Number(ov.community_tok_per_sec || 0).toLocaleString();
+    const tps = Number(ov.community_tok_per_sec || 0);
+    document.getElementById("kpiToks").textContent = Math.round(tps).toLocaleString();
+    const paceEl = document.getElementById("kpiPace");
+    if (paceEl) paceEl.textContent = tps > 0 ? `tok/s · ${((tps * 3600) / 1e6).toFixed(1)}M tok/h` : "tok / sec";
+
     document.getElementById("kpiPpl").textContent = ov.latest_val_ppl != null ? Number(ov.latest_val_ppl).toFixed(2) : "—";
+    const pplWithVals = rounds.filter((r) => r.val_ppl_after != null);
+    const deltaEl = document.getElementById("kpiPplDelta");
+    if (deltaEl) {
+      if (pplWithVals.length >= 2) {
+        const last = pplWithVals[pplWithVals.length - 1].val_ppl_after;
+        const prev = pplWithVals[pplWithVals.length - 2].val_ppl_after;
+        const pct = ((last - prev) / prev) * 100;
+        deltaEl.textContent = `${pct > 0 ? "+" : ""}${pct.toFixed(1)}% vs R#${pplWithVals[pplWithVals.length - 2].round}`;
+      } else {
+        deltaEl.textContent = "Layer-4 canary";
+      }
+    }
+
     document.getElementById("kpiShield").textContent = `${ov.accepted_submissions ?? 0} / ${(ov.accepted_submissions ?? 0) + (ov.quarantined_submissions ?? 0)}`;
     document.getElementById("kpiShieldSub").textContent = `${ov.quarantined_submissions ?? 0} blocked`;
 
-    const pplPts = rounds.filter((r) => r.val_ppl_after != null).map((r) => ({ x: r.round, y: r.val_ppl_after }));
-    const lossPts = rounds.map((r) => ({ x: r.round, y: r.mean_inner_loss }));
-
-    window.SenecaCharts.drawLineChart(document.getElementById("chartPpl"), [{ points: pplPts, color: "#34d399" }], { decimals: 2 });
-    window.SenecaCharts.drawLineChart(document.getElementById("chartLoss"), [{ points: lossPts, color: "#d4af5f" }], { decimals: 2 });
+    renderFleet(fleetData);
+    renderCharts(ov, rounds);
+    renderSamples((samplesData && samplesData.snapshots) || []);
 
     document.getElementById("leaderboardBody").innerHTML = leaderboard.length
       ? leaderboard
@@ -102,37 +322,94 @@
           .join("")
       : `<tr><td colspan="6" style="color:var(--muted)">No rounds yet</td></tr>`;
 
-    const recent = rounds.slice().reverse().slice(0, 10);
+    // Enriched Round Audit table with Δ PPL, tokens, speed & age
+    const prevPpl = {};
+    let pLast = null;
+    for (const r of rounds) {
+      if (r.val_ppl_after != null) {
+        prevPpl[r.round] = pLast != null ? ((r.val_ppl_after - pLast) / pLast) * 100 : null;
+        pLast = r.val_ppl_after;
+      }
+    }
+    const recent = rounds.slice().reverse().slice(0, 15);
     document.getElementById("auditBody").innerHTML = recent.length
       ? recent
-          .map(
-            (r) => `<tr>
+          .map((r) => {
+            const dp = prevPpl[r.round];
+            const dpHtml =
+              dp != null
+                ? `<span class="${dp <= 0 ? "delta-good" : "delta-bad"}">${dp > 0 ? "+" : ""}${dp.toFixed(1)}%</span>`
+                : "—";
+            return `<tr>
               <td>#${r.round}</td>
+              <td>${fmtTokensShort(r.global_tokens || 0)}</td>
               <td>${r.val_ppl_after != null ? Number(r.val_ppl_after).toFixed(2) : "—"}</td>
-              <td style="color:var(--ok)">${r.accepted_count}</td>
-              <td style="color:${r.quarantined_count > 0 ? "var(--bad)" : "var(--muted)"}">${r.quarantined_count}</td>
-              <td>${r.bisection_triggered ? '<span class="tag gold">Isolated</span>' : "—"}</td>
-            </tr>`
-          )
+              <td>${dpHtml}</td>
+              <td>${r.community_tok_per_sec ? Math.round(r.community_tok_per_sec / 1000) + "k/s" : "—"}</td>
+              <td><span style="color:var(--ok)">${r.accepted_count}</span> / <span style="color:${r.quarantined_count > 0 ? "var(--bad)" : "var(--muted)"}">${r.quarantined_count}</span></td>
+              <td style="color:var(--muted)">${fmtAge(r.created_at)}</td>
+            </tr>`;
+          })
           .join("")
-      : `<tr><td colspan="5" style="color:var(--muted)">No rounds yet</td></tr>`;
+      : `<tr><td colspan="7" style="color:var(--muted)">No rounds yet</td></tr>`;
+
+    const refMeta = document.getElementById("liveRefreshMeta");
+    if (refMeta) {
+      const t = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+      refMeta.textContent = `auto 15s · ${t}`;
+    }
   }
 
   async function refreshTelemetry() {
     try {
-      const [ovR, rdR, lbR] = await Promise.all([
+      const [ovR, rdR, lbR, flR, spR] = await Promise.all([
         fetch(`${API_BASE}/v1/public/overview`),
-        fetch(`${API_BASE}/v1/public/rounds?limit=60`),
+        fetch(`${API_BASE}/v1/public/rounds?limit=500`),
         fetch(`${API_BASE}/v1/public/leaderboard?limit=15`),
+        fetch(`${API_BASE}/v1/public/fleet`),
+        fetch(`${API_BASE}/v1/public/samples?limit=12`),
       ]);
       if (!ovR.ok) throw new Error("unreachable");
       const ov = await ovR.json();
       const rd = rdR.ok ? (await rdR.json()).rounds || [] : [];
       const lb = lbR.ok ? (await lbR.json()).contributors || [] : [];
-      renderDashboard(ov, rd, lb, true);
+      const fl = flR.ok ? await flR.json() : { fleet: [] };
+      const sp = spR.ok ? await spR.json() : { snapshots: [] };
+      renderDashboard(ov, rd, lb, fl, sp, true);
     } catch (_err) {
-      renderDashboard(PREVIEW_OVERVIEW, PREVIEW_ROUNDS, PREVIEW_LEADERBOARD, false);
+      renderDashboard(PREVIEW_OVERVIEW, PREVIEW_ROUNDS, PREVIEW_LEADERBOARD, { fleet: [] }, { snapshots: [] }, false);
     }
+  }
+
+  // Chart Toolbar Bindings
+  document.querySelectorAll("[data-scale]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      chartPrefs.scale = btn.dataset.scale;
+      document.querySelectorAll("[data-scale]").forEach((b) => b.classList.toggle("active", b === btn));
+      if (lastData) renderCharts(lastData.ov, lastData.rounds);
+    });
+  });
+  document.querySelectorAll("[data-xaxis]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      chartPrefs.xaxis = btn.dataset.xaxis;
+      document.querySelectorAll("[data-xaxis]").forEach((b) => b.classList.toggle("active", b === btn));
+      if (lastData) renderCharts(lastData.ov, lastData.rounds);
+    });
+  });
+  document.querySelectorAll("[data-range]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      chartPrefs.range = btn.dataset.range;
+      document.querySelectorAll("[data-range]").forEach((b) => b.classList.toggle("active", b === btn));
+      if (lastData) renderCharts(lastData.ov, lastData.rounds);
+    });
+  });
+  const emaBtn = document.getElementById("btnEma");
+  if (emaBtn) {
+    emaBtn.addEventListener("click", () => {
+      chartPrefs.ema = !chartPrefs.ema;
+      emaBtn.classList.toggle("active", chartPrefs.ema);
+      if (lastData) renderCharts(lastData.ov, lastData.rounds);
+    });
   }
 
   // Tabs
@@ -156,7 +433,7 @@
     });
   });
 
-  // Join Wizard (installer auto-detects NVIDIA CUDA, AMD ROCm, Apple Silicon MPS)
+  // Join Wizard
   const wizState = { os: "windows", auth: "anon", mode: "idle" };
   function updateWizard() {
     const { os, auth, mode } = wizState;
@@ -197,7 +474,14 @@
 
   updateWizard();
   refreshTelemetry();
+  setInterval(() => {
+    if (!document.hidden && document.getElementById("tab-live").classList.contains("active")) {
+      refreshTelemetry();
+    }
+  }, 15000);
   window.addEventListener("resize", () => {
-    if (document.getElementById("tab-live").classList.contains("active")) refreshTelemetry();
+    if (lastData && document.getElementById("tab-live").classList.contains("active")) {
+      renderCharts(lastData.ov, lastData.rounds);
+    }
   });
 })();

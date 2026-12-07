@@ -183,6 +183,18 @@ class BugReport(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
 
 
+class ModelSample(Base):
+    __tablename__ = "model_samples"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    run_id: Mapped[str] = mapped_column(ForeignKey("runs.run_id"), index=True)
+    round_number: Mapped[int] = mapped_column(Integer, index=True)
+    global_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    val_ppl: Mapped[float | None] = mapped_column(Float, nullable=True)
+    samples_json: Mapped[str] = mapped_column(Text, default="[]")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
 def create_db_engine(database_url: str):
     connect_args = {}
     if database_url.startswith("sqlite"):

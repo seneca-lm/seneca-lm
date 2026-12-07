@@ -21,6 +21,73 @@ from seneca.shared.models import build_model
 log = logging.getLogger("seneca.aggregator")
 
 
+DEFAULT_SAMPLE_PROMPTS: list[tuple[str, str]] = [
+    ("EN", "The theory of gravity explains why"),
+    ("DE", "Künstliche Intelligenz verändert die Welt, weil"),
+    ("Code", 'def fibonacci(n: int) -> int:\n    """Return the n-th Fibonacci number."""\n'),
+]
+
+
+@torch.no_grad()
+def generate_model_samples(
+    model: torch.nn.Module,
+    master_weights: dict[str, torch.Tensor],
+    tokenizer_path: str | Path,
+    device: str = "cpu",
+    max_new_tokens: int = 36,
+    temperature: float = 0.75,
+    top_k: int = 40,
+    rep_penalty: float = 1.15,
+) -> list[dict[str, str]]:
+    """Generates short deterministic EN/DE/Code samples from the latest checkpoint (runs post-finalize)."""
+    p = Path(tokenizer_path)
+    if not p.is_file():
+        return []
+    from tokenizers import Tokenizer
+    tok = Tokenizer.from_file(str(p))
+
+    model.load_state_dict({k: v.to(device=device, dtype=torch.float32) for k, v in master_weights.items()}, strict=True)
+    model.eval()
+
+    results: list[dict[str, str]] = []
+    gen = torch.Generator(device="cpu")
+    gen.manual_seed(42)
+
+    for lang, prompt in DEFAULT_SAMPLE_PROMPTS:
+        enc = tok.encode(prompt)
+        ids = list(enc.ids)
+        if not ids:
+            continue
+        generated: list[int] = []
+        for _ in range(max_new_tokens):
+            ctx = ids[-256:]
+            x = torch.tensor([ctx], dtype=torch.long, device=device)
+            logits, _ = model(x, targets=None, deep_supervision=False, run_mtp=False, return_logits=True)
+            next_logits = logits[0, -1].detach().float().cpu()
+            # Mild repetition penalty on recently generated tokens
+            for seen in set(ids[-48:]):
+                if 0 <= seen < next_logits.numel():
+                    if next_logits[seen] > 0:
+                        next_logits[seen] /= rep_penalty
+                    else:
+                        next_logits[seen] *= rep_penalty
+            next_logits = next_logits / max(0.1, temperature)
+            if top_k > 0 and top_k < next_logits.numel():
+                top_vals, top_idx = torch.topk(next_logits, top_k)
+                probs = torch.softmax(top_vals, dim=-1)
+                pick = int(top_idx[int(torch.multinomial(probs, 1, generator=gen).item())].item())
+            else:
+                pick = int(torch.argmax(next_logits).item())
+            ids.append(pick)
+            generated.append(pick)
+            # Stop cleanly on EOS token if present
+            if pick in (0, 2):
+                break
+        out_text = tok.decode(generated, skip_special_tokens=True)
+        results.append({"lang": lang, "prompt": prompt, "output": out_text})
+    return results
+
+
 def load_canary_batches(
     canary_path: str | Path,
     num_batches: int = 6,
@@ -321,6 +388,36 @@ def run_single_aggregation_cycle(
         res["aggregated"] = True
         res["bisection_triggered"] = report.bisection_triggered
         res["val_ppl_after"] = val_ppl_after
+
+        # Post-finalize Model Evolution sampling (runs AFTER round is published so GPUs never wait!)
+        tok_path = os.getenv("SENECA_TOKENIZER_PATH", "").strip()
+        sample_every = max(1, int(os.getenv("SENECA_SAMPLE_EVERY_ROUNDS", "5")))
+        if tok_path and (new_round == 1 or new_round % sample_every == 0):
+            try:
+                t_s0 = time.perf_counter()
+                samples = generate_model_samples(
+                    model=model,
+                    master_weights=outer_opt.master_weights,
+                    tokenizer_path=tok_path,
+                    device=dev,
+                    max_new_tokens=int(os.getenv("SENECA_SAMPLE_TOKENS", "36")),
+                )
+                if samples:
+                    client.post(
+                        "/v1/internal/model-samples",
+                        headers=headers,
+                        json={
+                            "run_id": payload["run_id"],
+                            "round_number": new_round,
+                            "global_tokens": int(res.get("global_tokens") or 0),
+                            "val_ppl": val_ppl_after,
+                            "samples": samples,
+                        },
+                    )
+                    log.info("Published %d Model Evolution samples for Round #%d in %.1fs", len(samples), new_round, time.perf_counter() - t_s0)
+            except Exception as exc:
+                log.warning("Model Evolution sampling skipped: %s", exc)
+
         return res
 
 

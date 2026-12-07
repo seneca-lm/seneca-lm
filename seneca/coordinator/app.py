@@ -29,7 +29,7 @@ from seneca.coordinator.auth import (
     register_anonymous_user,
     register_or_login_oauth_user,
 )
-from seneca.coordinator.db import BugReport, DatasetShard, Lease, RoundMetric, Run, Submission, User, Worker, init_db, utcnow
+from seneca.coordinator.db import BugReport, DatasetShard, Lease, ModelSample, RoundMetric, Run, Submission, User, Worker, init_db, utcnow
 from seneca.coordinator.scheduler import (
     allocate_lease,
     bootstrap_demo_run,
@@ -105,6 +105,14 @@ class BugReportReq(BaseModel):
     seneca_version: str = Field(default="", max_length=32)
     traceback: str = Field(default="", max_length=8000)
     log_tail: str = Field(default="", max_length=12000)
+
+
+class ModelSamplesReq(BaseModel):
+    run_id: str
+    round_number: int
+    global_tokens: int = 0
+    val_ppl: float | None = None
+    samples: list[dict[str, str]]
 
 
 class FinalizeRoundReq(BaseModel):
@@ -575,7 +583,7 @@ def create_app(
     @app.get("/v1/public/rounds")
     def public_rounds(
         run_id: str | None = None,
-        limit: int = Query(default=60, ge=1, le=500),
+        limit: int = Query(default=200, ge=1, le=1000),
         db: Session = Depends(get_db),
     ):
         run = _active_run(db, run_id)
@@ -606,6 +614,98 @@ def create_app(
                 for r in rows
             ],
         }
+
+    @app.get("/v1/public/fleet")
+    def public_fleet(db: Session = Depends(get_db)):
+        """Returns anonymized breakdown of currently active GPUs (last 20 min heartbeats)."""
+        cutoff = utcnow() - timedelta(minutes=20)
+        active = list(db.scalars(select(Worker).where(Worker.last_heartbeat_at >= cutoff)))
+        groups: dict[tuple[str, str], dict[str, Any]] = {}
+        for w in active:
+            gname = (w.gpu_name or "Unknown GPU").strip()
+            back = (w.backend or "cuda").strip().lower()
+            key = (gname, back)
+            if key not in groups:
+                groups[key] = {
+                    "gpu_name": gname,
+                    "backend": back,
+                    "vram_gb": round(float(w.gpu_vram_gb or 0.0), 1),
+                    "count": 0,
+                    "tok_per_sec": 0.0,
+                }
+            groups[key]["count"] += 1
+            groups[key]["tok_per_sec"] += max(0.0, float(w.tok_per_sec or 0.0))
+        fleet = sorted(groups.values(), key=lambda x: (-x["tok_per_sec"], -x["count"]))
+        for item in fleet:
+            item["tok_per_sec"] = round(item["tok_per_sec"], 1)
+        return {
+            "total_active_gpus": len(active),
+            "total_tok_per_sec": round(sum(item["tok_per_sec"] for item in fleet), 1),
+            "fleet": fleet,
+        }
+
+    @app.get("/v1/public/samples")
+    def public_samples(
+        run_id: str | None = None,
+        limit: int = Query(default=12, ge=1, le=50),
+        db: Session = Depends(get_db),
+    ):
+        """Returns periodic text generation checkpoints showing live Model Evolution."""
+        import json as _json
+        run = _active_run(db, run_id)
+        rows = list(
+            db.scalars(
+                select(ModelSample)
+                .where(ModelSample.run_id == run.run_id)
+                .order_by(ModelSample.round_number.desc())
+                .limit(limit)
+            )
+        )
+        items = []
+        for r in rows:
+            try:
+                parsed = _json.loads(r.samples_json or "[]")
+            except Exception:
+                parsed = []
+            items.append(
+                {
+                    "round": r.round_number,
+                    "global_tokens": r.global_tokens,
+                    "val_ppl": round(r.val_ppl, 2) if r.val_ppl is not None else None,
+                    "samples": parsed,
+                    "created_at": r.created_at.isoformat(),
+                }
+            )
+        return {"run_id": run.run_id, "snapshots": items}
+
+    @app.post("/v1/internal/model-samples", dependencies=[Depends(require_internal)])
+    def internal_save_samples(req: ModelSamplesReq, db: Session = Depends(get_db)):
+        import json as _json
+        run = _active_run(db, req.run_id)
+        existing = db.scalar(
+            select(ModelSample).where(
+                ModelSample.run_id == run.run_id,
+                ModelSample.round_number == req.round_number,
+            )
+        )
+        encoded = _json.dumps(req.samples[:8], ensure_ascii=False)
+        if existing is not None:
+            existing.global_tokens = req.global_tokens
+            existing.val_ppl = req.val_ppl
+            existing.samples_json = encoded
+            existing.created_at = utcnow()
+        else:
+            db.add(
+                ModelSample(
+                    run_id=run.run_id,
+                    round_number=req.round_number,
+                    global_tokens=req.global_tokens,
+                    val_ppl=req.val_ppl,
+                    samples_json=encoded,
+                )
+            )
+        db.commit()
+        return {"ok": True, "round": req.round_number, "count": len(req.samples[:8])}
 
     # ------------------------------------------------------------------
     # Internal Aggregator Endpoints (Modal Serverless L4 / Daemon)
