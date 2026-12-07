@@ -327,9 +327,13 @@ def main() -> int:
                 # 1. Hourly public HF open-weights upload (runs immediately on first launch so repo is live right away!)
                 need_pub = (cur_r > last_published_round) and (last_publish_ts == 0.0 or (now - last_publish_ts) >= PUBLISH_INTERVAL_SEC)
                 if need_pub:
-                    publish_public_checkpoint(api, state)
-                    last_published_round = cur_r
-                    last_publish_ts = time.monotonic()
+                    try:
+                        publish_public_checkpoint(api, state)
+                        last_published_round = cur_r
+                        last_publish_ts = time.monotonic()
+                    except Exception as exc:
+                        print(f"[PublicHF] Publish error (will retry next cycle): {exc}", flush=True)
+                        last_publish_ts = time.monotonic() - PUBLISH_INTERVAL_SEC + 300  # retry in 5 min
 
                 # 2. Periodic 6-suite benchmark (immediately if 0 benchmarks exist yet, else every BENCH_INTERVAL_SEC on new round)
                 need_bench = (
