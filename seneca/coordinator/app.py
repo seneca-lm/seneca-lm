@@ -12,6 +12,7 @@ from datetime import timedelta
 import math
 import os
 from pathlib import Path
+import re
 from typing import Any
 import uuid
 
@@ -924,10 +925,29 @@ def create_app(
     # ------------------------------------------------------------------
     if isinstance(store, LocalDiskStorage):
 
+        _virtual_slice_re = re.compile(r"^(.+)/slice_(\d{5})_off(\d+)_len(\d+)\.bin$")
+
         @app.get("/v1/storage/{object_key:path}")
         def storage_get(object_key: str, exp: int, sig: str, request: Request):
             if not store.verify_token("GET", object_key, exp, 0, sig):
                 raise HTTPException(status_code=403, detail="Invalid or expired presigned GET URL")
+            m_slice = _virtual_slice_re.match(object_key)
+            if m_slice and not store.exists(object_key):
+                prefix, parent_idx_s, off_s, len_s = m_slice.groups()
+                parent_key = f"{prefix}/shard_{int(parent_idx_s):05d}.bin"
+                if not store.exists(parent_key):
+                    raise HTTPException(status_code=404, detail="Parent shard not found")
+                parent_path = store._safe_path(parent_key)
+                byte_off = int(off_s) * 2
+                byte_len = int(len_s) * 2
+                file_size = parent_path.stat().st_size
+                if byte_off < 0 or byte_len <= 0 or byte_off >= file_size or byte_len > 64 * 1024 * 1024:
+                    raise HTTPException(status_code=400, detail="Invalid virtual shard slice bounds")
+                read_len = min(byte_len, file_size - byte_off)
+                with open(parent_path, "rb") as fh:
+                    fh.seek(byte_off)
+                    chunk = fh.read(read_len)
+                return Response(content=chunk, media_type="application/octet-stream")
             if not store.exists(object_key):
                 raise HTTPException(status_code=404, detail="Object not found")
             path = store._safe_path(object_key)
