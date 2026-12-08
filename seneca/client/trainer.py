@@ -131,6 +131,8 @@ def train_inner_diloco_round(
         optimizer = build_muon_adamw(model, adamw_lr=inner_lr, weight_decay=weight_decay)
     else:
         optimizer = torch.optim.AdamW(model.parameters(), lr=inner_lr, weight_decay=weight_decay, betas=(0.9, 0.95))
+    base_lrs = [float(pg["lr"]) for pg in optimizer.param_groups]
+    warmup_steps = min(10, max(1, inner_steps // 8)) if inner_steps >= 16 else 0
 
     var_env = os.getenv("SENECA_VARIABLE_LOOPS", "0").strip().lower()
     use_var_loops = (
@@ -238,6 +240,12 @@ def train_inner_diloco_round(
 
             step_loss += float(loss.detach().item()) / plan.grad_accum
             step_tokens += int(x_t.numel())
+
+        # Short cold-start linear inner warmup prevents uncalibrated AdamW/Muon variance spikes on Steps 1..10
+        if warmup_steps > 0:
+            lr_mult = (0.15 + 0.85 * ((step + 1) / warmup_steps)) if step < warmup_steps else 1.0
+            for pg, blr in zip(optimizer.param_groups, base_lrs):
+                pg["lr"] = blr * lr_mult
 
         if scaler.is_enabled():
             scaler.unscale_(optimizer)
