@@ -198,6 +198,7 @@ def run_single_aggregation_cycle(
                         staleness=int(s["staleness"]),
                         delta=delta,
                         tokens_processed=int(s.get("tokens_processed") or 0),
+                        inner_loss=float(s["inner_loss"]) if s.get("inner_loss") is not None else None,
                     )
                 )
             except Exception as exc:

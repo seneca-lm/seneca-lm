@@ -9,6 +9,7 @@ Designed to run on a ~4-6 EUR/mo Hetzner CPX21 VPS with PostgreSQL 16 + Cloudfla
 from __future__ import annotations
 
 from datetime import timedelta
+import math
 import os
 from pathlib import Path
 from typing import Any
@@ -469,6 +470,13 @@ def create_app(
 
     @app.post("/v1/submit")
     def post_submit(req: SubmitReq, user: User = Depends(require_user), db: Session = Depends(get_db)):
+        if not math.isfinite(float(req.inner_loss)) or float(req.inner_loss) <= 0.05:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid inner_loss ({req.inner_loss}); refusing zero/degenerate delta submission.",
+            )
+        if int(req.tokens_processed) <= 0:
+            raise HTTPException(status_code=400, detail="tokens_processed must be > 0")
         try:
             sub, quorum_reached = record_submission(
                 db,

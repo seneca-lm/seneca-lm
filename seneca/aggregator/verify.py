@@ -29,6 +29,7 @@ class CandidateDelta:
     staleness: int
     delta: dict[str, torch.Tensor]
     tokens_processed: int = 0
+    inner_loss: float | None = None
 
 
 @dataclass
@@ -181,12 +182,20 @@ def verify_and_aggregate(
             )
             continue
 
-        norm = _global_l2_norm(c.delta, keys)
-        if norm <= 1e-12:
+        if c.inner_loss is not None and (not math.isfinite(float(c.inner_loss)) or float(c.inner_loss) <= 0.05):
             verdicts_map[c.submission_id] = VerifierVerdict(
                 submission_id=c.submission_id,
                 status="rejected_numerical",
-                reason="Zero-norm no-op delta",
+                reason=f"Degenerate/zero inner_loss ({c.inner_loss})",
+            )
+            continue
+
+        norm = _global_l2_norm(c.delta, keys)
+        if norm <= 1e-6:
+            verdicts_map[c.submission_id] = VerifierVerdict(
+                submission_id=c.submission_id,
+                status="rejected_numerical",
+                reason=f"Zero/near-zero no-op delta (norm={norm:.2e})",
             )
             continue
         finite_survivors.append((c, norm))
