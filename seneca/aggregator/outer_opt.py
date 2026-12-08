@@ -44,7 +44,7 @@ class OuterNesterovOptimizer:
         out: dict[str, torch.Tensor] = {}
         for k, w in self.master_weights.items():
             g = pseudo_grad[k].detach().float().cpu()
-            v_next = mu * self.velocity[k] + g
+            v_next = mu * self.velocity[k] + lr_scale * g
             out[k] = w - lr * (mu * v_next + g)
         return out
 
@@ -53,12 +53,16 @@ class OuterNesterovOptimizer:
         pseudo_grad: Mapping[str, torch.Tensor],
         lr_scale: float = 1.0,
     ) -> dict[str, torch.Tensor]:
-        """Commits the Nesterov outer update to FP32 master weights & momentum state."""
+        """Commits the Nesterov outer update to FP32 master weights & momentum state.
+
+        Scales the velocity accumulation by `lr_scale` so damped line-search rounds
+        never snowball stale momentum faster than master weights actually move.
+        """
         lr = self.lr_outer * lr_scale
         mu = self.momentum
         for k, w in self.master_weights.items():
             g = pseudo_grad[k].detach().float().cpu()
-            v_next = mu * self.velocity[k] + g
+            v_next = mu * self.velocity[k] + lr_scale * g
             self.velocity[k] = v_next
             self.master_weights[k] = w - lr * (mu * v_next + g)
         return self.master_weights
