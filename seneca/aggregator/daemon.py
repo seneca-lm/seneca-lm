@@ -269,9 +269,13 @@ def run_single_aggregation_cycle(
         val_ppl_after = report.val_ppl_after
         if report.aggregated_delta is not None:
             if holdout_batches and canary_monitor_only and baseline_ppl is not None:
-                # Greedy best-step val_ppl line-search: evaluate candidate outer step sizes and
-                # ALWAYS pick the one that achieves the LOWEST holdout val_ppl (never drifts upward!).
+                # Backtracking val_ppl safeguard: accept the largest outer step whose holdout
+                # val_ppl stays within normal stochastic noise (default +0.8%), so constant-LR
+                # DiLoCo keeps making full-speed progress instead of freezing at 0.125x!
+                accept_tol = float(os.getenv("SENECA_PPL_ACCEPT_TOL", "1.008"))
                 max_jump = float(os.getenv("SENECA_MAX_PPL_JUMP", "1.015"))
+                chosen_scale: float | None = None
+                chosen_ppl = float("inf")
                 best_scale: float | None = None
                 best_ppl = float("inf")
                 for mult in (1.0, 0.5, 0.25, 0.125):
@@ -285,18 +289,19 @@ def run_single_aggregation_cycle(
                     if trial_ppl < best_ppl:
                         best_ppl = trial_ppl
                         best_scale = trial_scale
-                    # Early-exit if 1.0x already improved val_ppl by >= 2%
-                    if mult == 1.0 and trial_ppl <= baseline_ppl * 0.98:
+                    if trial_ppl <= baseline_ppl * accept_tol:
+                        chosen_scale = trial_scale
+                        chosen_ppl = trial_ppl
                         break
-                    # Stop shrinking if smaller step got worse than previous best
-                    if best_scale is not None and trial_ppl > best_ppl * 1.01 and best_ppl <= baseline_ppl * max_jump:
-                        break
-                if best_scale is not None and best_ppl <= baseline_ppl * max_jump:
-                    outer_opt.step(report.aggregated_delta, lr_scale=best_scale)
-                    val_ppl_after = best_ppl
+                if chosen_scale is None and best_scale is not None and best_ppl <= baseline_ppl * max_jump:
+                    chosen_scale = best_scale
+                    chosen_ppl = best_ppl
+                if chosen_scale is not None:
+                    outer_opt.step(report.aggregated_delta, lr_scale=chosen_scale)
+                    val_ppl_after = chosen_ppl
                     log.info(
                         "Committed outer step lr_scale=%.3f (val_ppl %.2f -> %.2f, staleness=%.1f)",
-                        best_scale, baseline_ppl, best_ppl, mean_staleness,
+                        chosen_scale, baseline_ppl, chosen_ppl, mean_staleness,
                     )
                 else:
                     # Dampen stale velocity so momentum doesn't keep pushing uphill
