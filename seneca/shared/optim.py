@@ -129,24 +129,31 @@ def build_muon_adamw(
     momentum: float = 0.95,
     betas: tuple[float, float] = (0.9, 0.95),
 ) -> MuonAdamW:
-    """Splits model parameters into Muon (2D block matrices) and AdamW (embeddings, norms, FiLM, scalars)."""
+    """Splits model parameters into Muon (2D block matrices) and AdamW (embeddings, norms, FiLM, scalars).
+
+    Embeddings (`emb`, `lm_head`, `loop_emb`), FiLM scales, norms, and 1D scalars always get
+    `weight_decay=0.0` so rare-token embeddings never shrink toward zero between DiLoCo rounds.
+    """
     muon_params: list[torch.nn.Parameter] = []
-    adamw_params: list[torch.nn.Parameter] = []
+    adamw_decay_params: list[torch.nn.Parameter] = []
+    adamw_nodecay_params: list[torch.nn.Parameter] = []
 
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
-        is_hidden_matrix = (
-            p.ndim == 2
-            and "emb" not in name
-            and "lm_head" not in name
-            and "loop_film" not in name
-            and "norm" not in name
+        is_no_decay = (
+            p.ndim < 2
+            or "emb" in name
+            or "lm_head" in name
+            or "loop_film" in name
+            or "norm" in name
         )
-        if is_hidden_matrix:
+        if p.ndim == 2 and not is_no_decay:
             muon_params.append(p)
+        elif is_no_decay:
+            adamw_nodecay_params.append(p)
         else:
-            adamw_params.append(p)
+            adamw_decay_params.append(p)
 
     # Moonlight / Muon v2 applies `0.2 * sqrt(max(A, B))` inside step(), which ALREADY matches
     # AdamW's RMS update scale — so default muon_lr MUST equal adamw_lr (1x, NOT 15x!).
@@ -154,6 +161,8 @@ def build_muon_adamw(
     groups = []
     if muon_params:
         groups.append({"params": muon_params, "use_muon": True, "lr": eff_muon_lr, "weight_decay": weight_decay, "momentum": momentum})
-    if adamw_params:
-        groups.append({"params": adamw_params, "use_muon": False, "lr": adamw_lr, "weight_decay": weight_decay, "betas": betas})
+    if adamw_decay_params:
+        groups.append({"params": adamw_decay_params, "use_muon": False, "lr": adamw_lr, "weight_decay": weight_decay, "betas": betas})
+    if adamw_nodecay_params:
+        groups.append({"params": adamw_nodecay_params, "use_muon": False, "lr": adamw_lr, "weight_decay": 0.0, "betas": betas})
     return MuonAdamW(groups, muon_lr=eff_muon_lr, adamw_lr=adamw_lr, momentum=momentum, betas=betas, weight_decay=weight_decay)

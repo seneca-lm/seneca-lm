@@ -130,9 +130,53 @@ def train_inner_diloco_round(
     if use_muon:
         optimizer = build_muon_adamw(model, adamw_lr=inner_lr, weight_decay=weight_decay)
     else:
-        optimizer = torch.optim.AdamW(model.parameters(), lr=inner_lr, weight_decay=weight_decay, betas=(0.9, 0.95))
+        decay_p, nodecay_p = [], []
+        for pname, param in model.named_parameters():
+            if not param.requires_grad:
+                continue
+            if param.ndim < 2 or "emb" in pname or "lm_head" in pname or "loop_film" in pname or "norm" in pname:
+                nodecay_p.append(param)
+            else:
+                decay_p.append(param)
+        optimizer = torch.optim.AdamW(
+            [
+                {"params": decay_p, "weight_decay": weight_decay},
+                {"params": nodecay_p, "weight_decay": 0.0},
+            ],
+            lr=inner_lr,
+            betas=(0.9, 0.95),
+        )
     base_lrs = [float(pg["lr"]) for pg in optimizer.param_groups]
-    warmup_steps = min(10, max(1, inner_steps // 8)) if inner_steps >= 16 else 0
+
+    # Persistent local AdamW second-moment (`exp_avg_sq`) warm-start across DiLoCo rounds on the same worker:
+    # avoids throwing away curvature estimates every 80 steps (0 bytes bandwidth, resets 1st moment cleanly).
+    warm_cache: dict[str, torch.Tensor] | None = getattr(model, "_seneca_warm_exp_avg_sq", None)
+    warm_started = False
+    if warm_cache and not (resume_path is not None and resume_path.is_file()):
+        warm_step = 20
+        beta2_default = 0.95
+        b2_corr = 1.0 - (beta2_default ** warm_step)
+        param_by_id = {id(p): name for name, p in model.named_parameters()}
+        restored = 0
+        for group in optimizer.param_groups:
+            if group.get("use_muon", False):
+                continue
+            b2 = float(group.get("betas", (0.9, 0.95))[1])
+            corr = 1.0 - (b2 ** warm_step)
+            for p in group["params"]:
+                pname = param_by_id.get(id(p))
+                if pname and pname in warm_cache and tuple(warm_cache[pname].shape) == tuple(p.shape):
+                    st = optimizer.state[p]
+                    st["step"] = warm_step if use_muon else torch.tensor(float(warm_step))
+                    st["exp_avg"] = torch.zeros_like(p)
+                    st["exp_avg_sq"] = (warm_cache[pname].to(device=p.device, dtype=p.dtype) * corr).clone()
+                    restored += 1
+        warm_started = restored > 0
+
+    if warm_started:
+        warmup_steps = min(5, max(1, inner_steps // 16)) if inner_steps >= 16 else 0
+    else:
+        warmup_steps = min(10, max(1, inner_steps // 8)) if inner_steps >= 16 else 0
 
     var_env = os.getenv("SENECA_VARIABLE_LOOPS", "0").strip().lower()
     use_var_loops = (
@@ -275,6 +319,31 @@ def train_inner_diloco_round(
 
     if not paused and resume_path is not None and resume_path.is_file():
         resume_path.unlink(missing_ok=True)
+
+    # Persist unbiased AdamW second-moment (`exp_avg_sq`) on CPU for next round's warm-start
+    if not paused and (steps_done - start_step) >= 10:
+        try:
+            param_by_id = {id(p): name for name, p in model.named_parameters()}
+            new_warm: dict[str, torch.Tensor] = {}
+            for group in optimizer.param_groups:
+                if group.get("use_muon", False):
+                    continue
+                b2 = float(group.get("betas", (0.9, 0.95))[1])
+                for p in group["params"]:
+                    st = optimizer.state.get(p)
+                    if not st or "exp_avg_sq" not in st:
+                        continue
+                    pname = param_by_id.get(id(p))
+                    if not pname:
+                        continue
+                    raw_step = st.get("step", steps_done)
+                    t_step = int(raw_step.item()) if isinstance(raw_step, torch.Tensor) else int(raw_step)
+                    denom_corr = max(1e-6, 1.0 - (b2 ** max(1, t_step)))
+                    new_warm[pname] = (st["exp_avg_sq"].detach().float().cpu() / denom_corr).clone()
+            if new_warm:
+                setattr(model, "_seneca_warm_exp_avg_sq", new_warm)
+        except Exception:
+            pass
 
     elapsed = max(1e-3, time.perf_counter() - t0)
     mean_loss = loss_sum / max(1, steps_done - start_step)

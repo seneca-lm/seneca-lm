@@ -269,16 +269,20 @@ def run_single_aggregation_cycle(
         val_ppl_after = report.val_ppl_after
         if report.aggregated_delta is not None:
             if holdout_batches and canary_monitor_only and baseline_ppl is not None:
-                # Backtracking val_ppl safeguard: accept the largest outer step whose holdout
-                # val_ppl stays within normal stochastic noise (default +0.8%), so constant-LR
-                # DiLoCo keeps making full-speed progress instead of freezing at 0.125x!
-                accept_tol = float(os.getenv("SENECA_PPL_ACCEPT_TOL", "1.008"))
+                # Ratchet-proof line-search: always compare 1.0x AND 0.5x so we never blindly
+                # ratchet uphill when 0.5x is better, and enforce a best-seen PPL ceiling +
+                # velocity damping on uphill steps so outer momentum never snowballs.
                 max_jump = float(os.getenv("SENECA_MAX_PPL_JUMP", "1.015"))
-                chosen_scale: float | None = None
-                chosen_ppl = float("inf")
-                best_scale: float | None = None
-                best_ppl = float("inf")
-                for mult in (1.0, 0.5, 0.25, 0.125):
+                best_cap_mult = float(os.getenv("SENECA_BEST_PPL_CAP", "1.02"))
+                if baseline_cache is not None:
+                    prev_best = baseline_cache.get("__best_seen_ppl__")
+                    best_seen_ppl = min(float(prev_best), float(baseline_ppl)) if prev_best is not None else float(baseline_ppl)
+                    baseline_cache["__best_seen_ppl__"] = best_seen_ppl
+                else:
+                    best_seen_ppl = float(baseline_ppl)
+
+                trials: list[tuple[float, float, float]] = []  # (mult, trial_scale, trial_ppl)
+                for mult in (1.0, 0.5):
                     trial_scale = lr_scale * mult
                     cand_w = outer_opt.preview_step(report.aggregated_delta, lr_scale=trial_scale)
                     trial_ppl = evaluate_holdout_ppl(model, cand_w, holdout_batches, device=dev)
@@ -286,30 +290,51 @@ def run_single_aggregation_cycle(
                         "Line-search mult=%.3f (lr_scale=%.3f): val_ppl %.2f -> %.2f",
                         mult, trial_scale, baseline_ppl, trial_ppl,
                     )
-                    if trial_ppl < best_ppl:
-                        best_ppl = trial_ppl
-                        best_scale = trial_scale
-                    if trial_ppl <= baseline_ppl * accept_tol:
-                        chosen_scale = trial_scale
-                        chosen_ppl = trial_ppl
-                        break
-                if chosen_scale is None and best_scale is not None and best_ppl <= baseline_ppl * max_jump:
-                    chosen_scale = best_scale
-                    chosen_ppl = best_ppl
-                if chosen_scale is not None:
+                    trials.append((mult, trial_scale, trial_ppl))
+
+                # Only probe smaller steps (0.25x, 0.125x) if neither 1.0x nor 0.5x improved/held cleanly
+                best_12 = min(trials, key=lambda x: x[2])
+                if best_12[2] > baseline_ppl * 1.001 or best_12[2] > best_seen_ppl * best_cap_mult:
+                    for mult in (0.25, 0.125):
+                        trial_scale = lr_scale * mult
+                        cand_w = outer_opt.preview_step(report.aggregated_delta, lr_scale=trial_scale)
+                        trial_ppl = evaluate_holdout_ppl(model, cand_w, holdout_batches, device=dev)
+                        log.info(
+                            "Line-search mult=%.3f (lr_scale=%.3f): val_ppl %.2f -> %.2f",
+                            mult, trial_scale, baseline_ppl, trial_ppl,
+                        )
+                        trials.append((mult, trial_scale, trial_ppl))
+                        if trial_ppl <= baseline_ppl:
+                            break
+
+                # Pick the lowest-PPL candidate, preferring larger mult on near-ties (within 0.1%)
+                min_ppl = min(t[2] for t in trials)
+                near_best = [t for t in trials if t[2] <= min_ppl * 1.001]
+                chosen_mult, chosen_scale, chosen_ppl = max(near_best, key=lambda x: x[0])
+
+                # Guard against ratcheting above best_seen_ppl * best_cap_mult
+                if chosen_ppl <= baseline_ppl * max_jump and (
+                    chosen_ppl <= baseline_ppl or chosen_ppl <= best_seen_ppl * best_cap_mult
+                ):
                     outer_opt.step(report.aggregated_delta, lr_scale=chosen_scale)
+                    if chosen_ppl > baseline_ppl:
+                        # Damp momentum on uphill steps so velocity never snowballs
+                        for k in outer_opt.velocity:
+                            outer_opt.velocity[k].mul_(0.75)
                     val_ppl_after = chosen_ppl
+                    if baseline_cache is not None and chosen_ppl < best_seen_ppl:
+                        baseline_cache["__best_seen_ppl__"] = float(chosen_ppl)
                     log.info(
-                        "Committed outer step lr_scale=%.3f (val_ppl %.2f -> %.2f, staleness=%.1f)",
-                        chosen_scale, baseline_ppl, chosen_ppl, mean_staleness,
+                        "Committed outer step mult=%.3f lr_scale=%.3f (val_ppl %.2f -> %.2f, best=%.2f, staleness=%.1f)",
+                        chosen_mult, chosen_scale, baseline_ppl, chosen_ppl, best_seen_ppl, mean_staleness,
                     )
                 else:
                     # Dampen stale velocity so momentum doesn't keep pushing uphill
                     for k in outer_opt.velocity:
                         outer_opt.velocity[k].mul_(0.5)
                     log.warning(
-                        "Skipped uphill outer step (best_ppl=%.2f vs base=%.2f, staleness=%.1f); damped velocity.",
-                        best_ppl, baseline_ppl, mean_staleness,
+                        "Skipped uphill outer step (best_trial=%.2f vs base=%.2f, best_seen=%.2f, staleness=%.1f); damped velocity.",
+                        chosen_ppl, baseline_ppl, best_seen_ppl, mean_staleness,
                     )
                     val_ppl_after = baseline_ppl
             else:
