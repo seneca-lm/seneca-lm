@@ -150,6 +150,22 @@ def allocate_lease(
             stmt = stmt.with_for_update(skip_locked=True)
 
         shard = db.scalar(stmt)
+        if shard is None and int(run.global_tokens or 0) < int(manifest.target_tokens or 0):
+            # Auto-recycle completed shards for next epoch when DyLU/sub-shard leases exhaust the
+            # first pass before target_tokens is reached (prevents 503 stalls on active fleets!).
+            completed_shards = list(
+                db.scalars(
+                    select(DatasetShard).where(
+                        DatasetShard.run_id == run.run_id,
+                        DatasetShard.status == "completed",
+                    )
+                )
+            )
+            if completed_shards:
+                for cs in completed_shards:
+                    cs.status = "pending"
+                db.flush()
+                shard = db.scalar(stmt)
         if shard is None:
             raise LookupError("No pending dataset shards available right now")
 
