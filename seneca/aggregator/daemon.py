@@ -143,6 +143,8 @@ def run_single_aggregation_cycle(
     with httpx.Client(base_url=coordinator_url.rstrip("/"), timeout=120.0) as client:
         params = {"run_id": run_id} if run_id else {}
         resp = client.get("/v1/internal/pending-submissions", headers=headers, params=params)
+        if resp.status_code == 404:
+            return {"aggregated": False, "reason": "No active run (paused)"}
         resp.raise_for_status()
         payload = resp.json()
 
@@ -163,6 +165,18 @@ def run_single_aggregation_cycle(
             payload = resp2.json()
 
         manifest = RunManifest.model_validate(payload["manifest"])
+        # Support per-run holdout canary override (e.g. SENECA-X 5-domain canary)
+        run_canary_path = (manifest.canary_path or "").strip()
+        if run_canary_path and Path(run_canary_path).is_file():
+            run_batches = load_canary_batches(
+                run_canary_path,
+                num_batches=max(1, int(os.getenv("SENECA_CANARY_BATCHES", "12"))),
+                batch_size=max(1, int(os.getenv("SENECA_CANARY_BATCH_SIZE", "1"))),
+                seq_len=max(128, int(os.getenv("SENECA_CANARY_SEQ_LEN", "512"))),
+            )
+            if run_batches:
+                holdout_batches = run_batches
+
         model = build_model(manifest.arch).to(dev)
         expected_shapes = {k: tuple(v.shape) for k, v in model.state_dict().items()}
 
@@ -177,6 +191,7 @@ def run_single_aggregation_cycle(
             master_state,
             lr_outer=manifest.outer_lr,
             momentum=manifest.outer_momentum,
+            delay_n=int(getattr(manifest, "delayed_nesterov_n", 1) or 1),
         )
 
         # Decode & Layer-1 verify all pending submissions
@@ -239,8 +254,10 @@ def run_single_aggregation_cycle(
             max_val_ppl_regression=manifest.max_val_ppl_regression,
         )
 
-        # Load persistent outer Nesterov velocity if present (prevents stateless 1.33x overshoot!)
+        # Load persistent outer Nesterov velocity + Delayed-Nesterov buffer if present
         vel_key = f"runs/{payload['run_id']}/checkpoints/outer_velocity.safetensors"
+        buf_key = f"runs/{payload['run_id']}/checkpoints/outer_delay_buffer.safetensors"
+        meta_key = f"runs/{payload['run_id']}/checkpoints/outer_delay_meta.json"
         if store.exists(vel_key):
             try:
                 vel_sd = OuterNesterovOptimizer.load_safetensors_bytes(store.read_bytes(vel_key))
@@ -248,6 +265,20 @@ def run_single_aggregation_cycle(
                     outer_opt.velocity = vel_sd
             except Exception as exc:
                 log.warning("Could not load outer velocity buffer (starting fresh): %s", exc)
+        if outer_opt.delay_n > 1:
+            if store.exists(buf_key):
+                try:
+                    buf_sd = OuterNesterovOptimizer.load_safetensors_bytes(store.read_bytes(buf_key))
+                    if set(buf_sd.keys()) == set(outer_opt.delta_buffer.keys()):
+                        outer_opt.delta_buffer = buf_sd
+                except Exception as exc:
+                    log.warning("Could not load Delayed-Nesterov buffer: %s", exc)
+            if store.exists(meta_key):
+                try:
+                    import json as _json
+                    outer_opt.delay_step = int(_json.loads(store.read_bytes(meta_key).decode("utf-8")).get("delay_step", 0))
+                except Exception:
+                    pass
 
         # Staleness-aware outer LR damping: weighted_trimmed_mean normalizes weights to 1.0 even
         # when all submissions are stale, so we must damp lr_scale explicitly by mean staleness!
@@ -274,10 +305,11 @@ def run_single_aggregation_cycle(
                 # velocity damping on uphill steps so outer momentum never snowballs.
                 max_jump = float(os.getenv("SENECA_MAX_PPL_JUMP", "1.015"))
                 best_cap_mult = float(os.getenv("SENECA_BEST_PPL_CAP", "1.02"))
+                best_key = f"__best_seen_ppl__:{payload['run_id']}"
                 if baseline_cache is not None:
-                    prev_best = baseline_cache.get("__best_seen_ppl__")
+                    prev_best = baseline_cache.get(best_key)
                     best_seen_ppl = min(float(prev_best), float(baseline_ppl)) if prev_best is not None else float(baseline_ppl)
-                    baseline_cache["__best_seen_ppl__"] = best_seen_ppl
+                    baseline_cache[best_key] = best_seen_ppl
                 else:
                     best_seen_ppl = float(baseline_ppl)
 
@@ -323,7 +355,7 @@ def run_single_aggregation_cycle(
                             outer_opt.velocity[k].mul_(0.75)
                     val_ppl_after = chosen_ppl
                     if baseline_cache is not None and chosen_ppl < best_seen_ppl:
-                        baseline_cache["__best_seen_ppl__"] = float(chosen_ppl)
+                        baseline_cache[best_key] = float(chosen_ppl)
                     log.info(
                         "Committed outer step mult=%.3f lr_scale=%.3f (val_ppl %.2f -> %.2f, best=%.2f, staleness=%.1f)",
                         chosen_mult, chosen_scale, baseline_ppl, chosen_ppl, best_seen_ppl, mean_staleness,
@@ -348,6 +380,11 @@ def run_single_aggregation_cycle(
             from safetensors.torch import save as st_save
             vel_bytes = st_save({k: v.to(torch.bfloat16).contiguous() for k, v in outer_opt.velocity.items()})
             store.write_bytes(vel_key, vel_bytes)
+            if outer_opt.delay_n > 1:
+                import json as _json
+                buf_bytes = st_save({k: v.to(torch.bfloat16).contiguous() for k, v in outer_opt.delta_buffer.items()})
+                store.write_bytes(buf_key, buf_bytes)
+                store.write_bytes(meta_key, _json.dumps({"delay_step": outer_opt.delay_step}).encode("utf-8"))
         except Exception as exc:
             log.warning("Could not persist outer velocity buffer: %s", exc)
 

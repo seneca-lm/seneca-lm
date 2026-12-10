@@ -138,6 +138,14 @@ class FinalizeRoundReq(BaseModel):
     verdicts: list[SubmissionVerdict]
 
 
+class SwitchRunReq(BaseModel):
+    run_id: str
+
+
+class PauseRunReq(BaseModel):
+    run_id: str | None = None
+
+
 # ---------------------------------------------------------------------------
 # App Factory
 # ---------------------------------------------------------------------------
@@ -224,11 +232,13 @@ def create_app(
         if x_seneca_internal_secret != int_secret:
             raise HTTPException(status_code=403, detail="Forbidden: invalid internal aggregator secret")
 
-    def _active_run(db: Session, run_id: str | None = None) -> Run:
+    def _active_run(db: Session, run_id: str | None = None, allow_paused: bool = False) -> Run:
         if run_id:
             run = db.get(Run, run_id)
         else:
             run = db.scalar(select(Run).where(Run.status == "active").order_by(Run.created_at.desc()).limit(1))
+            if run is None and allow_paused:
+                run = db.scalar(select(Run).order_by(Run.current_round.desc(), Run.created_at.desc()).limit(1))
         if run is None:
             raise HTTPException(status_code=404, detail="No active SENECA training run found")
         return run
@@ -424,13 +434,15 @@ def create_app(
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
         presign_ttl = max(int(manifest.lease_ttl_sec), 14400)
+        manifest_out = manifest.model_dump()
+        manifest_out["inner_lr"] = round(manifest.scheduled_inner_lr(int(run.global_tokens or 0)), 8)
         return {
             "lease_id": lease.id,
             "worker_id": worker.id,
             "run_id": run.run_id,
             "base_round": lease.base_round,
             "expires_at": lease.expires_at.isoformat(),
-            "manifest": manifest.model_dump(),
+            "manifest": manifest_out,
             "checkpoint": {
                 "object_key": run.latest_checkpoint_key,
                 "sha256": run.latest_checkpoint_sha256,
@@ -503,22 +515,109 @@ def create_app(
     # ------------------------------------------------------------------
     # Public Read-Only Telemetry for Live Website (Cloudflare Pages)
     # ------------------------------------------------------------------
+    @app.get("/v1/public/runs")
+    def public_runs(db: Session = Depends(get_db)):
+        """Lists all SENECA runs (active, paused, completed) with latest metrics & benchmarks for comparison."""
+        import json as _json
+        all_runs = list(db.scalars(select(Run).order_by(Run.created_at.desc())))
+        items = []
+        for r in all_runs:
+            m = RunManifest.model_validate_json(r.manifest_json)
+            arch_cfg = MODEL_PRESETS.get(m.arch)
+            last_bench = db.scalar(
+                select(BenchmarkResult)
+                .where(BenchmarkResult.run_id == r.run_id)
+                .order_by(BenchmarkResult.round_number.desc())
+                .limit(1)
+            )
+            last_round = db.scalar(
+                select(RoundMetric)
+                .where(RoundMetric.run_id == r.run_id)
+                .order_by(RoundMetric.round_number.desc())
+                .limit(1)
+            )
+            bench_doc = None
+            if last_bench is not None:
+                try:
+                    sc = _json.loads(last_bench.scores_json or "{}")
+                except Exception:
+                    sc = {}
+                bench_doc = {
+                    "round": last_bench.round_number,
+                    "avg_score": round(float(last_bench.avg_score), 2),
+                    "scores": sc,
+                }
+            items.append(
+                {
+                    "run_id": r.run_id,
+                    "title": r.title,
+                    "status": r.status,
+                    "arch": m.arch,
+                    "dataset_name": m.dataset_name,
+                    "current_round": r.current_round,
+                    "global_tokens": r.global_tokens,
+                    "target_tokens": m.target_tokens,
+                    "progress_pct": round(100.0 * r.global_tokens / max(1, m.target_tokens), 2),
+                    "latest_val_ppl": round(float(r.latest_val_ppl), 3) if r.latest_val_ppl is not None else None,
+                    "latest_inner_loss": round(float(last_round.mean_inner_loss), 4) if last_round is not None else None,
+                    "effective_inner_lr": round(m.scheduled_inner_lr(int(r.global_tokens or 0)), 7),
+                    "lr_schedule": m.lr_schedule,
+                    "delayed_nesterov_n": m.delayed_nesterov_n,
+                    "round_quorum": m.round_quorum,
+                    "context": arch_cfg.context if arch_cfg else 4096,
+                    "latest_benchmark": bench_doc,
+                    "created_at": r.created_at.isoformat(),
+                }
+            )
+        active_id = next((it["run_id"] for it in items if it["status"] == "active"), None)
+        return {"active_run_id": active_id, "runs": items}
+
+    @app.post("/v1/internal/runs/switch", dependencies=[Depends(require_internal)])
+    def internal_switch_run(req: SwitchRunReq, db: Session = Depends(get_db)):
+        target = db.get(Run, req.run_id)
+        if target is None:
+            raise HTTPException(status_code=404, detail=f"Run '{req.run_id}' not found")
+        for other in db.scalars(select(Run).where(Run.status == "active")):
+            if other.run_id != target.run_id:
+                other.status = "paused"
+        target.status = "active"
+        db.commit()
+        return {"ok": True, "active_run_id": target.run_id, "status": target.status}
+
+    @app.post("/v1/internal/runs/pause", dependencies=[Depends(require_internal)])
+    def internal_pause_run(req: PauseRunReq, db: Session = Depends(get_db)):
+        paused_ids = []
+        if req.run_id:
+            target = db.get(Run, req.run_id)
+            if target is None:
+                raise HTTPException(status_code=404, detail=f"Run '{req.run_id}' not found")
+            target.status = "paused"
+            paused_ids.append(target.run_id)
+        else:
+            for r in db.scalars(select(Run).where(Run.status == "active")):
+                r.status = "paused"
+                paused_ids.append(r.run_id)
+        db.commit()
+        return {"ok": True, "paused_runs": paused_ids}
+
     @app.get("/v1/public/manifest")
     def public_manifest(run_id: str | None = None, db: Session = Depends(get_db)):
-        run = _active_run(db, run_id)
+        run = _active_run(db, run_id, allow_paused=True)
         manifest = RunManifest.model_validate_json(run.manifest_json)
         arch_cfg = MODEL_PRESETS.get(manifest.arch)
+        m_dict = manifest.model_dump()
+        m_dict["effective_inner_lr"] = round(manifest.scheduled_inner_lr(int(run.global_tokens or 0)), 8)
         return {
             "run_id": run.run_id,
             "title": run.title,
             "status": run.status,
-            "manifest": manifest.model_dump(),
+            "manifest": m_dict,
             "architecture": arch_cfg.to_dict() if arch_cfg else {"arch": manifest.arch},
         }
 
     @app.get("/v1/public/overview")
     def public_overview(run_id: str | None = None, db: Session = Depends(get_db)):
-        run = _active_run(db, run_id)
+        run = _active_run(db, run_id, allow_paused=True)
         manifest = RunManifest.model_validate_json(run.manifest_json)
         cutoff = utcnow() - timedelta(minutes=20)
 
@@ -569,6 +668,8 @@ def create_app(
             "community_tok_per_sec": round(live_tok_s, 1),
             "total_contributors": total_contributors,
             "round_quorum": manifest.round_quorum,
+            "inner_steps": manifest.inner_steps,
+            "effective_batch_tokens": manifest.effective_batch_tokens,
             "pending_submissions": pending_subs,
             "accepted_submissions": accepted_subs,
             "quarantined_submissions": quarantined_subs,
@@ -605,7 +706,7 @@ def create_app(
         limit: int = Query(default=200, ge=1, le=1000),
         db: Session = Depends(get_db),
     ):
-        run = _active_run(db, run_id)
+        run = _active_run(db, run_id, allow_paused=True)
         rows = list(
             db.scalars(
                 select(RoundMetric)
@@ -671,7 +772,7 @@ def create_app(
     ):
         """Returns periodic text generation checkpoints showing live Model Evolution."""
         import json as _json
-        run = _active_run(db, run_id)
+        run = _active_run(db, run_id, allow_paused=True)
         rows = list(
             db.scalars(
                 select(ModelSample)
@@ -734,7 +835,7 @@ def create_app(
     ):
         """Returns 6-suite zero-shot benchmark evolution over time/tokens."""
         import json as _json
-        run = _active_run(db, run_id)
+        run = _active_run(db, run_id, allow_paused=True)
         rows = list(
             db.scalars(
                 select(BenchmarkResult)

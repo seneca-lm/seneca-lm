@@ -61,6 +61,17 @@ class LoopedLMConfig:
     swa_full_every: int = 4  # Every Nth core block remains full global attention
     deep_supervision_weight: float = 0.0  # >0 adds auxiliary CE on penultimate loop state
     mtp_weight: float = 0.0  # >0 adds slim DeepSeek-style exit MTP head predicting t+2 (0% inference cost)
+    # SENECA-X experimental toggles (all off by default -> 100% state_dict compatibility with v3/v4!)
+    use_mor: bool = False  # Per-token Mixture-of-Recursions (adaptive 1..max_loops depth)
+    mor_keep_ratios: tuple[float, ...] = (1.0, 0.75, 0.45, 0.20)
+    mor_aux_weight: float = 0.01
+    use_deltanet: bool = False  # 3:1 Gated DeltaNet fast-weight TTT linear memory inside core blocks
+    deltanet_full_every: int = 4  # Every Nth core block stays Full Softmax Attention
+    deltanet_chunk_size: int = 64
+    engram_buckets: int = 0  # >0 adds compact gated 2+3-gram Engram lookup table (CPU-offloadable!)
+    engram_dim: int = 512
+    use_block_diffusion: bool = False  # Looped Block-Diffusion LM (BD3-LM style)
+    diffusion_block_size: int = 16
 
     @property
     def physical_layers(self) -> int:
@@ -173,6 +184,152 @@ MODEL_PRESETS: dict[str, LoopedLMConfig] = {
     ),
     "looped_v4_450m": _V4_MINI_CFG,
     "seneca_mini_preview": _V4_MINI_CFG,
+    # ------------------------------------------------------------------
+    # SENECA-X Experimental Lab Presets (~125M class, native 4k context)
+    # ------------------------------------------------------------------
+    "seneca_x_e0_dense": LoopedLMConfig(
+        arch="seneca_x_e0_dense",
+        vocab_size=49152,
+        d_model=768,
+        n_heads=12,
+        n_kv_heads=4,
+        d_ff=2048,
+        n_entry=16,
+        n_core=0,
+        n_exit=0,
+        min_loops=1,
+        n_loops=1,
+        max_loops=1,
+        context=4096,
+        max_context=16384,
+        rope_base=50000.0,
+        use_value_residual=True,
+        mtp_weight=0.2,
+    ),
+    "seneca_x_e1_looped": LoopedLMConfig(
+        arch="seneca_x_e1_looped",
+        vocab_size=49152,
+        d_model=768,
+        n_heads=12,
+        n_kv_heads=4,
+        d_ff=2048,
+        n_entry=2,
+        n_core=4,
+        n_exit=2,
+        min_loops=1,
+        n_loops=3,
+        max_loops=4,
+        context=4096,
+        max_context=16384,
+        rope_base=50000.0,
+        use_loop_film=True,
+        use_value_residual=True,
+        deep_supervision_weight=0.15,
+        mtp_weight=0.2,
+    ),
+    "seneca_x_e2_mor": LoopedLMConfig(
+        arch="seneca_x_e2_mor",
+        vocab_size=49152,
+        d_model=768,
+        n_heads=12,
+        n_kv_heads=4,
+        d_ff=2048,
+        n_entry=2,
+        n_core=4,
+        n_exit=2,
+        min_loops=1,
+        n_loops=4,
+        max_loops=4,
+        context=4096,
+        max_context=16384,
+        rope_base=50000.0,
+        use_loop_film=True,
+        use_value_residual=True,
+        deep_supervision_weight=0.15,
+        mtp_weight=0.2,
+        use_mor=True,
+        mor_keep_ratios=(1.0, 0.75, 0.45, 0.20),
+        mor_aux_weight=0.01,
+    ),
+    "seneca_x_e3_deltanet": LoopedLMConfig(
+        arch="seneca_x_e3_deltanet",
+        vocab_size=49152,
+        d_model=768,
+        n_heads=12,
+        n_kv_heads=4,
+        d_ff=2048,
+        n_entry=2,
+        n_core=4,
+        n_exit=2,
+        min_loops=1,
+        n_loops=4,
+        max_loops=4,
+        context=4096,
+        max_context=16384,
+        rope_base=50000.0,
+        use_loop_film=True,
+        use_value_residual=True,
+        deep_supervision_weight=0.15,
+        mtp_weight=0.2,
+        use_mor=True,
+        mor_keep_ratios=(1.0, 0.75, 0.45, 0.20),
+        mor_aux_weight=0.01,
+        use_deltanet=True,
+        deltanet_full_every=4,
+        deltanet_chunk_size=64,
+    ),
+    "seneca_x_e4_engram": LoopedLMConfig(
+        arch="seneca_x_e4_engram",
+        vocab_size=49152,
+        d_model=768,
+        n_heads=12,
+        n_kv_heads=4,
+        d_ff=2048,
+        n_entry=2,
+        n_core=4,
+        n_exit=2,
+        min_loops=1,
+        n_loops=4,
+        max_loops=4,
+        context=4096,
+        max_context=16384,
+        rope_base=50000.0,
+        use_loop_film=True,
+        use_value_residual=True,
+        deep_supervision_weight=0.15,
+        mtp_weight=0.2,
+        use_mor=True,
+        mor_keep_ratios=(1.0, 0.75, 0.45, 0.20),
+        mor_aux_weight=0.01,
+        use_deltanet=True,
+        deltanet_full_every=4,
+        deltanet_chunk_size=64,
+        engram_buckets=65536,
+        engram_dim=512,
+    ),
+    "seneca_x_e5_blockdiff": LoopedLMConfig(
+        arch="seneca_x_e5_blockdiff",
+        vocab_size=49152,
+        d_model=768,
+        n_heads=12,
+        n_kv_heads=4,
+        d_ff=2048,
+        n_entry=2,
+        n_core=4,
+        n_exit=2,
+        min_loops=1,
+        n_loops=4,
+        max_loops=4,
+        context=4096,
+        max_context=16384,
+        rope_base=50000.0,
+        use_loop_film=True,
+        use_value_residual=True,
+        deep_supervision_weight=0.15,
+        mtp_weight=0.0,
+        use_block_diffusion=True,
+        diffusion_block_size=16,
+    ),
     "seneca_1b": LoopedLMConfig(
         arch="seneca_1b",
         vocab_size=49152,
@@ -288,8 +445,12 @@ def build_rope_tables(
 
 def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, pos_offset: int = 0) -> torch.Tensor:
     t = x.shape[2]
-    c = cos[:, :, pos_offset : pos_offset + t, :].to(x.dtype)
-    s = sin[:, :, pos_offset : pos_offset + t, :].to(x.dtype)
+    if cos.shape[0] == x.shape[0] and cos.shape[2] == t:
+        c = cos.to(x.dtype)
+        s = sin.to(x.dtype)
+    else:
+        c = cos[:, :, pos_offset : pos_offset + t, :].to(x.dtype)
+        s = sin[:, :, pos_offset : pos_offset + t, :].to(x.dtype)
     x1, x2 = x[..., ::2], x[..., 1::2]
     out = torch.stack((x1 * c - x2 * s, x1 * s + x2 * c), dim=-1)
     return out.flatten(-2)
@@ -302,6 +463,168 @@ def build_swa_causal_mask(q_len: int, k_len: int, window: int, device: torch.dev
     return (k_idx <= q_idx) & ((q_idx - k_idx) < window)
 
 
+def build_block_diffusion_mask(seq_len: int, block_size: int, device: torch.device) -> torch.Tensor:
+    """Exact BD3-LM attention mask for concatenated [x_noisy (T), x_clean (T)] sequence (shape 2T x 2T).
+
+    - Clean tokens x_clean[block b] attend causally to x_clean[blocks 0..b] (standard causal KV-cache).
+    - Noisy tokens x_noisy[block b] attend bidirectionally to x_noisy[block b] AND to x_clean[blocks 0..b-1].
+    """
+    idx = torch.arange(seq_len, device=device)
+    blk = idx // block_size
+    # Quadrants of (2T, 2T) boolean mask
+    q_blk = blk[:, None]
+    k_blk = blk[None, :]
+    # Noisy queries (0..T-1): bidir within same noisy block + all strictly earlier clean blocks
+    noisy_to_noisy = (q_blk == k_blk)
+    noisy_to_clean = (k_blk < q_blk)
+    # Clean queries (T..2T-1): standard causal over clean prefix (never see noisy)
+    clean_to_noisy = torch.zeros((seq_len, seq_len), dtype=torch.bool, device=device)
+    clean_to_clean = (idx[None, :] <= idx[:, None])
+    top = torch.cat((noisy_to_noisy, noisy_to_clean), dim=1)
+    bot = torch.cat((clean_to_noisy, clean_to_clean), dim=1)
+    return torch.cat((top, bot), dim=0)
+
+
+class GatedDeltaNetAttention(nn.Module):
+    """Exact Chunkwise-Parallel Gated DeltaNet (Fast-Weight Online TTT Memory, Yang et al. / Qwen3.5).
+
+    Per-head online delta-rule state update:
+        S_t = alpha_t * S_{t-1} + beta_t * (v_t - S_{t-1} k_t) k_t^T
+        o_t = S_t^T q_t
+
+    Uses exact chunkwise WY triangular solve (`torch.linalg.solve_triangular`) over chunks of C=64
+    so it runs natively at high speed on ROCm, CUDA, MPS, and CPU with zero custom Triton kernels.
+    """
+
+    def __init__(self, cfg: LoopedLMConfig):
+        super().__init__()
+        self.n_heads = cfg.n_heads
+        self.head_dim = cfg.d_model // cfg.n_heads
+        self.chunk_size = max(16, int(cfg.deltanet_chunk_size))
+        self.q_proj = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
+        self.k_proj = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
+        self.v_proj = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
+        self.g_proj = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
+        self.alpha_proj = nn.Linear(cfg.d_model, cfg.n_heads, bias=True)
+        self.beta_proj = nn.Linear(cfg.d_model, cfg.n_heads, bias=True)
+        self.o_norm = RMSNorm(self.head_dim)
+        self.proj = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
+        # Init forget gate near ~0.95 (long 4k memory retention) and online step beta near ~0.15
+        nn.init.constant_(self.alpha_proj.bias, 2.8)
+        nn.init.constant_(self.beta_proj.bias, -1.6)
+
+    def forward(self, h: torch.Tensor) -> torch.Tensor:
+        b, t, c = h.shape
+        nh, hd = self.n_heads, self.head_dim
+        orig_dtype = h.dtype
+
+        q = F.normalize(self.q_proj(h).view(b, t, nh, hd).transpose(1, 2).float(), p=2, dim=-1, eps=1e-6)
+        k = F.normalize(self.k_proj(h).view(b, t, nh, hd).transpose(1, 2).float(), p=2, dim=-1, eps=1e-6)
+        v = self.v_proj(h).view(b, t, nh, hd).transpose(1, 2).float()
+        g_out = F.silu(self.g_proj(h).view(b, t, nh, hd).transpose(1, 2))
+
+        # Log-decay log(alpha_t) in (-inf, 0) and delta-rule learning rate beta_t in (0, 1)
+        log_alpha = F.logsigmoid(self.alpha_proj(h).transpose(1, 2).float()).clamp_min(-8.0)  # (B, H, T)
+        beta = torch.sigmoid(self.beta_proj(h).transpose(1, 2).float())  # (B, H, T)
+
+        cs = min(self.chunk_size, t)
+        pad = (cs - (t % cs)) % cs
+        if pad > 0:
+            q = F.pad(q, (0, 0, 0, pad))
+            k = F.pad(k, (0, 0, 0, pad))
+            v = F.pad(v, (0, 0, 0, pad))
+            log_alpha = F.pad(log_alpha, (0, pad))
+            beta = F.pad(beta, (0, pad))
+
+        t_pad = q.shape[2]
+        n_chunks = t_pad // cs
+        q = q.view(b, nh, n_chunks, cs, hd)
+        k = k.view(b, nh, n_chunks, cs, hd)
+        v = v.view(b, nh, n_chunks, cs, hd)
+        la = log_alpha.view(b, nh, n_chunks, cs)
+        bt = beta.view(b, nh, n_chunks, cs)
+
+        # Cumulative log-decay within each chunk: g_i = sum_{j=0..i} log(alpha_j)
+        g_cum = la.cumsum(dim=-1)  # (B, H, N, C)
+        g_diff = (g_cum.unsqueeze(-1) - g_cum.unsqueeze(-2)).clamp(-20.0, 20.0)
+        strict_lower = torch.tril(torch.ones((cs, cs), dtype=torch.bool, device=h.device), diagonal=-1)
+        causal_mask = torch.tril(torch.ones((cs, cs), dtype=torch.bool, device=h.device), diagonal=0)
+        decay_strict = torch.where(strict_lower, g_diff.exp(), torch.zeros_like(g_diff))
+        decay_causal = torch.where(causal_mask, g_diff.exp(), torch.zeros_like(g_diff))
+
+        # Exact WY system per chunk: (I + M) W = (beta * exp(g)) K,  (I + M) U = beta * V
+        kk = torch.matmul(k, k.transpose(-1, -2))  # (B, H, N, C, C)
+        eye = torch.eye(cs, device=h.device, dtype=torch.float32)
+        a_mat = eye + bt.unsqueeze(-1) * decay_strict * kk
+
+        rhs_w = (bt * g_cum.exp()).unsqueeze(-1) * k
+        rhs_u = bt.unsqueeze(-1) * v
+        # Batched unit-lower-triangular solve across all chunks simultaneously!
+        w_all = torch.linalg.solve_triangular(a_mat, rhs_w, upper=False, unitriangular=True)
+        u_all = torch.linalg.solve_triangular(a_mat, rhs_u, upper=False, unitriangular=True)
+
+        # Intra-chunk QK^T attention matrix weighted by causal decay
+        qk_causal = torch.matmul(q, k.transpose(-1, -2)) * decay_causal
+        q_scaled = q * g_cum.exp().unsqueeze(-1)
+        g_end = g_cum[..., -1:]  # (B, H, N, 1)
+        k_decay_end = k * (g_end - g_cum).clamp(-20.0, 20.0).exp().unsqueeze(-1)
+        chunk_decay = g_end.squeeze(-1).exp()  # (B, H, N)
+
+        # Sequential recurrence across ONLY n_chunks (e.g. 64 chunks for 4k context!)
+        state = torch.zeros((b, nh, hd, hd), device=h.device, dtype=torch.float32)
+        outs = []
+        for idx in range(n_chunks):
+            u_adj = u_all[:, :, idx] - torch.matmul(w_all[:, :, idx], state)
+            o_chunk = torch.matmul(q_scaled[:, :, idx], state) + torch.matmul(qk_causal[:, :, idx], u_adj)
+            outs.append(o_chunk)
+            state = state * chunk_decay[:, :, idx, None, None] + torch.matmul(
+                k_decay_end[:, :, idx].transpose(-1, -2), u_adj
+            )
+
+        out = torch.cat(outs, dim=2)[:, :, :t, :]
+        out = self.o_norm(out.to(orig_dtype)) * g_out.to(orig_dtype)
+        return self.proj(out.transpose(1, 2).contiguous().view(b, t, c))
+
+
+class CompactEngramTable(nn.Module):
+    """Lightweight gated 2-gram + 3-gram N-gram Engram lookup table (CPU-offloadable for 8GB VRAM!)."""
+
+    def __init__(self, buckets: int, engram_dim: int, d_model: int):
+        super().__init__()
+        self.buckets = int(buckets)
+        self.engram_dim = int(engram_dim)
+        self.cpu_offload = False
+        self.table = nn.Embedding(self.buckets, self.engram_dim)
+        self.norm = RMSNorm(self.engram_dim)
+        self.proj = nn.Linear(self.engram_dim, d_model, bias=False)
+        self.gate = nn.Parameter(torch.zeros(1))
+        nn.init.normal_(self.table.weight, mean=0.0, std=0.01)
+        nn.init.zeros_(self.proj.weight)
+
+    def set_cpu_offload(self, enabled: bool) -> None:
+        self.cpu_offload = bool(enabled)
+        if self.cpu_offload:
+            self.table.to("cpu")
+
+    def forward(self, ids: torch.Tensor, target_dtype: torch.dtype) -> torch.Tensor:
+        # Causal 2-gram and 3-gram rolling hashes (zero future leakage!)
+        ids_i64 = ids.to(torch.int64)
+        prev1 = F.pad(ids_i64[:, :-1], (1, 0), value=0)
+        prev2 = F.pad(ids_i64[:, :-2], (2, 0), value=0)
+        h2 = ((ids_i64 * 1000003) ^ (prev1 * 2654435761)) % self.buckets
+        h3 = ((ids_i64 * 1000003) ^ (prev1 * 2654435761) ^ (prev2 * 1597334677)) % self.buckets
+
+        if self.cpu_offload and self.table.weight.device.type == "cpu" and ids.device.type != "cpu":
+            e = 0.5 * (self.table(h2.cpu()) + self.table(h3.cpu()))
+            e = e.to(device=ids.device, dtype=target_dtype, non_blocking=True)
+        else:
+            if self.table.weight.device != ids.device:
+                self.table.to(ids.device)
+            e = 0.5 * (self.table(h2) + self.table(h3))
+            e = e.to(target_dtype)
+        return torch.tanh(self.gate).to(target_dtype) * self.proj(self.norm(e))
+
+
 class TransformerBlock(nn.Module):
     def __init__(
         self,
@@ -309,6 +632,7 @@ class TransformerBlock(nn.Module):
         is_core: bool = False,
         use_swa: bool = False,
         accept_value_residual: bool = False,
+        use_deltanet: bool = False,
     ):
         super().__init__()
         self.n_heads = cfg.n_heads
@@ -316,14 +640,25 @@ class TransformerBlock(nn.Module):
         self.head_dim = cfg.d_model // cfg.n_heads
         self.n_rep = cfg.n_heads // cfg.n_kv_heads
         self.swa_window = cfg.swa_window if use_swa else 0
+        self.use_deltanet = bool(use_deltanet)
 
         self.norm1 = RMSNorm(cfg.d_model)
-        self.q_proj = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
-        self.k_proj = nn.Linear(cfg.d_model, cfg.n_kv_heads * self.head_dim, bias=False)
-        self.v_proj = nn.Linear(cfg.d_model, cfg.n_kv_heads * self.head_dim, bias=False)
-        self.proj = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
-        self.q_norm = RMSNorm(self.head_dim)
-        self.k_norm = RMSNorm(self.head_dim)
+        if self.use_deltanet:
+            self.deltanet = GatedDeltaNetAttention(cfg)
+            self.q_proj = None
+            self.k_proj = None
+            self.v_proj = None
+            self.proj = None
+            self.q_norm = None
+            self.k_norm = None
+        else:
+            self.deltanet = None
+            self.q_proj = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
+            self.k_proj = nn.Linear(cfg.d_model, cfg.n_kv_heads * self.head_dim, bias=False)
+            self.v_proj = nn.Linear(cfg.d_model, cfg.n_kv_heads * self.head_dim, bias=False)
+            self.proj = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
+            self.q_norm = RMSNorm(self.head_dim)
+            self.k_norm = RMSNorm(self.head_dim)
 
         self.norm2 = RMSNorm(cfg.d_model)
         self.gate = nn.Linear(cfg.d_model, cfg.d_ff, bias=False)
@@ -339,7 +674,7 @@ class TransformerBlock(nn.Module):
             self.register_parameter("loop_film_mlp", None)
 
         # V4 Feature 2: Value-Residual gate (ResFormer) bounded in [-0.5, 0.5], zero-init -> identity at Step 0
-        if accept_value_residual and cfg.use_value_residual:
+        if accept_value_residual and cfg.use_value_residual and not self.use_deltanet:
             self.v_res_weight = nn.Parameter(torch.zeros(1))
         else:
             self.register_parameter("v_res_weight", None)
@@ -358,37 +693,47 @@ class TransformerBlock(nn.Module):
         s1 = self.loop_film_attn[loop_idx] if (self.loop_film_attn is not None and loop_idx >= 0) else None
         h = self.norm1(x, scale_mod=s1)
 
-        q = self.q_norm(self.q_proj(h).view(b, t, self.n_heads, self.head_dim)).transpose(1, 2)
-        k = self.k_norm(self.k_proj(h).view(b, t, self.n_kv_heads, self.head_dim)).transpose(1, 2)
-        v_raw = self.v_proj(h).view(b, t, self.n_kv_heads, self.head_dim).transpose(1, 2)
-
-        v = v_raw
-        if self.v_res_weight is not None and v0 is not None:
-            g = (0.5 * torch.tanh(self.v_res_weight)).to(v.dtype)
-            v = (1.0 - g) * v + g * v0.to(v.dtype)
-
-        q = apply_rope(q, cos, sin)
-        k = apply_rope(k, cos, sin)
-        use_native_gqa = _SDPA_HAS_GQA and self.n_rep > 1
-        if self.n_rep > 1 and not use_native_gqa:
-            k = k.repeat_interleave(self.n_rep, dim=1)
-            v_attn = v.repeat_interleave(self.n_rep, dim=1)
+        if self.deltanet is not None:
+            x = x + self.deltanet(h)
+            v_raw = None
         else:
-            v_attn = v
+            q = self.q_norm(self.q_proj(h).view(b, t, self.n_heads, self.head_dim)).transpose(1, 2)
+            k = self.k_norm(self.k_proj(h).view(b, t, self.n_kv_heads, self.head_dim)).transpose(1, 2)
+            v_raw = self.v_proj(h).view(b, t, self.n_kv_heads, self.head_dim).transpose(1, 2)
 
-        if self.swa_window > 0 and t > self.swa_window:
-            mask = swa_mask if swa_mask is not None else build_swa_causal_mask(t, t, self.swa_window, x.device)
-            if use_native_gqa:
-                attn = F.scaled_dot_product_attention(q, k, v_attn, attn_mask=mask, is_causal=False, enable_gqa=True)
-            else:
-                attn = F.scaled_dot_product_attention(q, k, v_attn, attn_mask=mask, is_causal=False)
-        else:
-            if use_native_gqa:
-                attn = F.scaled_dot_product_attention(q, k, v_attn, is_causal=True, enable_gqa=True)
-            else:
-                attn = F.scaled_dot_product_attention(q, k, v_attn, is_causal=True)
+            v = v_raw
+            if self.v_res_weight is not None and v0 is not None:
+                g = (0.5 * torch.tanh(self.v_res_weight)).to(v.dtype)
+                v = (1.0 - g) * v + g * v0.to(v.dtype)
 
-        x = x + self.proj(attn.transpose(1, 2).contiguous().view(b, t, c))
+            q = apply_rope(q, cos, sin)
+            k = apply_rope(k, cos, sin)
+            use_native_gqa = _SDPA_HAS_GQA and self.n_rep > 1
+            if self.n_rep > 1 and not use_native_gqa:
+                k = k.repeat_interleave(self.n_rep, dim=1)
+                v_attn = v.repeat_interleave(self.n_rep, dim=1)
+            else:
+                v_attn = v
+
+            if swa_mask is not None:
+                mask = swa_mask
+                if use_native_gqa:
+                    attn = F.scaled_dot_product_attention(q, k, v_attn, attn_mask=mask, is_causal=False, enable_gqa=True)
+                else:
+                    attn = F.scaled_dot_product_attention(q, k, v_attn, attn_mask=mask, is_causal=False)
+            elif self.swa_window > 0 and t > self.swa_window:
+                mask = build_swa_causal_mask(t, t, self.swa_window, x.device)
+                if use_native_gqa:
+                    attn = F.scaled_dot_product_attention(q, k, v_attn, attn_mask=mask, is_causal=False, enable_gqa=True)
+                else:
+                    attn = F.scaled_dot_product_attention(q, k, v_attn, attn_mask=mask, is_causal=False)
+            else:
+                if use_native_gqa:
+                    attn = F.scaled_dot_product_attention(q, k, v_attn, is_causal=True, enable_gqa=True)
+                else:
+                    attn = F.scaled_dot_product_attention(q, k, v_attn, is_causal=True)
+
+            x = x + self.proj(attn.transpose(1, 2).contiguous().view(b, t, c))
 
         s2 = self.loop_film_mlp[loop_idx] if (self.loop_film_mlp is not None and loop_idx >= 0) else None
         h2 = self.norm2(x, scale_mod=s2)
@@ -415,8 +760,9 @@ class SenecaLoopedLM(nn.Module):
             TransformerBlock(
                 cfg,
                 is_core=True,
-                use_swa=(cfg.swa_window > 0 and ((i + 1) % max(1, cfg.swa_full_every) != 0)),
+                use_swa=(cfg.swa_window > 0 and not cfg.use_deltanet and ((i + 1) % max(1, cfg.swa_full_every) != 0)),
                 accept_value_residual=True,
+                use_deltanet=(cfg.use_deltanet and ((i + 1) % max(1, cfg.deltanet_full_every) != 0)),
             )
             for i in range(cfg.n_core)
         )
@@ -431,6 +777,19 @@ class SenecaLoopedLM(nn.Module):
         self.norm = RMSNorm(cfg.d_model)
         self.mtp_head = ExitMTPHead(cfg.d_model) if cfg.mtp_weight > 0.0 else None
 
+        # SENECA-X optional modules (strictly None when disabled -> 100% v3/v4 state_dict parity!)
+        self.engram = (
+            CompactEngramTable(cfg.engram_buckets, cfg.engram_dim, cfg.d_model)
+            if cfg.engram_buckets > 0
+            else None
+        )
+        self.mor_routers = (
+            nn.ModuleList([nn.Linear(cfg.d_model, 1, bias=True) for _ in range(max(0, cfg.max_loops - 1))])
+            if cfg.use_mor and cfg.max_loops > 1
+            else None
+        )
+        self.last_mor_avg_loops: float = float(cfg.n_loops)
+
         self._rope_len = 0
         self._rope_cos: torch.Tensor | None = None
         self._rope_sin: torch.Tensor | None = None
@@ -441,7 +800,12 @@ class SenecaLoopedLM(nn.Module):
         res_scale = 1.0 / math.sqrt(2.0 * max(1, cfg.effective_layers))
         with torch.no_grad():
             for blk in list(self.entry_blocks) + list(self.core_blocks) + list(self.exit_blocks):
-                blk.proj.weight.mul_(res_scale)
+                if blk.proj is not None:
+                    blk.proj.weight.mul_(res_scale)
+                elif blk.deltanet is not None:
+                    blk.deltanet.proj.weight.mul_(res_scale)
+                    nn.init.constant_(blk.deltanet.alpha_proj.bias, 2.8)
+                    nn.init.constant_(blk.deltanet.beta_proj.bias, -1.6)
                 blk.down.weight.mul_(res_scale)
                 if blk.loop_film_attn is not None:
                     blk.loop_film_attn.zero_()
@@ -449,6 +813,18 @@ class SenecaLoopedLM(nn.Module):
                 if blk.v_res_weight is not None:
                     blk.v_res_weight.zero_()
             nn.init.normal_(self.loop_emb, mean=0.0, std=0.01)
+            if self.engram is not None:
+                nn.init.normal_(self.engram.table.weight, mean=0.0, std=0.01)
+                nn.init.zeros_(self.engram.proj.weight)
+                self.engram.gate.zero_()
+            if self.mor_routers is not None:
+                for rt in self.mor_routers:
+                    nn.init.zeros_(rt.weight)
+                    nn.init.zeros_(rt.bias)
+
+    def set_engram_cpu_offload(self, enabled: bool) -> None:
+        if self.engram is not None:
+            self.engram.set_cpu_offload(enabled)
 
     @staticmethod
     def _init_weights(m: nn.Module):
@@ -539,6 +915,124 @@ class SenecaLoopedLM(nn.Module):
             )
         return blk(x, cos, sin, loop_idx=loop_idx, v0=v0, swa_mask=swa_mask, return_v=False)
 
+    def _forward_block_diffusion(
+        self,
+        ids: torch.Tensor,
+        targets: torch.Tensor | None,
+        loops: int,
+        use_ds: bool,
+        return_logits: bool,
+    ):
+        """Looped Block-Diffusion LM (BD3-LM) forward pass: causal across blocks, bidirectional inside active block,
+        where each core loop pass acts as an iterative denoising step."""
+        b, t = ids.shape
+        dev = ids.device
+        blk_sz = max(4, int(self.cfg.diffusion_block_size))
+        mask_id = self.cfg.vocab_size - 1
+
+        if targets is None:
+            # Standard forward (used by greedy/sampling callers) on clean sequence
+            cos, sin = self._get_rope(t, dev)
+            x = self.emb(ids)
+            v0 = None
+            lp_pos = 0
+            for idx, blk in enumerate(self.entry_blocks):
+                if idx == 0 and self.cfg.use_value_residual:
+                    x, v0 = blk(x, cos, sin, loop_idx=-1, v0=None, swa_mask=None, return_v=True)
+                else:
+                    x = self._run_block(blk, x, cos, sin, loop_idx=-1, v0=v0, swa_mask=None, layer_idx=lp_pos)
+                lp_pos += 1
+            entry_anchor = x
+            for lp in range(loops):
+                step_in = self.loop_norm(x) + self.loop_emb[lp].to(x.dtype) + (0.15 * entry_anchor if lp > 0 else 0.0)
+                y = step_in
+                for blk in self.core_blocks:
+                    y = self._run_block(blk, y, cos, sin, loop_idx=lp, v0=v0, swa_mask=None, layer_idx=lp_pos)
+                    lp_pos += 1
+                x = x + torch.sigmoid(self.loop_alpha[lp]).to(x.dtype) * (y - step_in)
+            for blk in self.exit_blocks:
+                x = self._run_block(blk, x, cos, sin, loop_idx=-1, v0=v0, swa_mask=None, layer_idx=lp_pos)
+                lp_pos += 1
+            return F.linear(self.norm(x), self.emb.weight), None
+
+        # Trim to exact multiple of blk_sz (always >= blk_sz)
+        t_eff = (t // blk_sz) * blk_sz
+        if t_eff < blk_sz:
+            t_eff = t
+        x0_ids = ids[:, :t_eff]
+        n_blks = max(1, t_eff // blk_sz)
+
+        # Sample per-block corruption rate t_blk in [0.15, 0.95] (deterministic in eval for stable val_ppl!)
+        if self.training:
+            t_blk = torch.empty((b, n_blks), device=dev).uniform_(0.15, 0.95)
+            u_rand = torch.rand((b, t_eff), device=dev)
+        else:
+            gen = torch.Generator(device="cpu").manual_seed(1337)
+            t_blk = torch.full((b, n_blks), 0.50, device=dev)
+            u_rand = torch.rand((b, t_eff), generator=gen).to(dev)
+
+        t_tok = t_blk.repeat_interleave(blk_sz, dim=1)[:, :t_eff]
+        masked = u_rand < t_tok
+        # Guarantee at least 1 masked token per sequence
+        no_mask = ~masked.any(dim=1)
+        if no_mask.any():
+            masked[no_mask, -1] = True
+
+        xt_ids = torch.where(masked, torch.full_like(x0_ids, mask_id), x0_ids)
+        # Concatenate [x_noisy | x_clean] -> (B, 2*t_eff) with shared per-stream RoPE positions 0..t_eff-1
+        cat_ids = torch.cat((xt_ids, x0_ids), dim=1)
+        cos_1, sin_1 = self._get_rope(t_eff, dev)
+        cos = torch.cat((cos_1[:, :, :t_eff, :], cos_1[:, :, :t_eff, :]), dim=2)
+        sin = torch.cat((sin_1[:, :, :t_eff, :], sin_1[:, :, :t_eff, :]), dim=2)
+        bd_mask = build_block_diffusion_mask(t_eff, blk_sz, dev)
+
+        x = self.emb(cat_ids)
+        v0 = None
+        layer_pos = 0
+        for idx, blk in enumerate(self.entry_blocks):
+            if idx == 0 and self.cfg.use_value_residual:
+                x, v0 = blk(x, cos, sin, loop_idx=-1, v0=None, swa_mask=bd_mask, return_v=True)
+            else:
+                x = self._run_block(blk, x, cos, sin, loop_idx=-1, v0=v0, swa_mask=bd_mask, layer_idx=layer_pos)
+            layer_pos += 1
+
+        entry_anchor = x
+        prev_loop_state: torch.Tensor | None = None
+        for lp in range(loops):
+            step_in = self.loop_norm(x) + self.loop_emb[lp].to(x.dtype)
+            if lp > 0:
+                step_in = step_in + 0.15 * entry_anchor
+            y = step_in
+            for blk in self.core_blocks:
+                y = self._run_block(blk, y, cos, sin, loop_idx=lp, v0=v0, swa_mask=bd_mask, layer_idx=layer_pos)
+                layer_pos += 1
+            x = x + torch.sigmoid(self.loop_alpha[lp]).to(x.dtype) * (y - step_in)
+            if lp == loops - 2:
+                prev_loop_state = x
+
+        for blk in self.exit_blocks:
+            x = self._run_block(blk, x, cos, sin, loop_idx=-1, v0=v0, swa_mask=bd_mask, layer_idx=layer_pos)
+            layer_pos += 1
+
+        h_noisy = self.norm(x[:, :t_eff, :])
+        diff_targets = torch.where(masked, x0_ids, torch.full_like(x0_ids, -100))
+        # Exact masked diffusion CE on noisy stream + small 0.1x causal AR grounding on clean stream
+        loss = chunked_cross_entropy(
+            h_noisy, self.emb.weight, diff_targets, z_weight=self.cfg.z_loss_weight, use_checkpoint=self.training
+        )
+        if self.training:
+            h_clean = self.norm(x[:, t_eff : 2 * t_eff - 1, :])
+            ar_ce = chunked_cross_entropy(h_clean, self.emb.weight, x0_ids[:, 1:], z_weight=0.0, use_checkpoint=True)
+            loss = loss + 0.1 * ar_ce
+            if use_ds and prev_loop_state is not None and self.cfg.deep_supervision_weight > 0.0:
+                aux_ce = chunked_cross_entropy(
+                    self.norm(prev_loop_state[:, :t_eff, :]), self.emb.weight, diff_targets, z_weight=0.0, use_checkpoint=True
+                )
+                loss = loss + self.cfg.deep_supervision_weight * aux_ce
+
+        logits = F.linear(h_noisy, self.emb.weight) if return_logits else None
+        return logits, loss
+
     def forward(
         self,
         ids: torch.Tensor,
@@ -550,8 +1044,12 @@ class SenecaLoopedLM(nn.Module):
     ):
         loops = self.cfg.n_loops if n_loops is None else max(1, min(self.cfg.max_loops, int(n_loops)))
         use_ds = (self.cfg.deep_supervision_weight > 0.0) if deep_supervision is None else bool(deep_supervision)
-        cos, sin = self._get_rope(ids.shape[1], ids.device)
-        swa_mask = self._get_swa_mask(ids.shape[1], ids.device)
+        if self.cfg.use_block_diffusion:
+            return self._forward_block_diffusion(ids, targets, loops=loops, use_ds=use_ds, return_logits=return_logits)
+
+        b, t = ids.shape
+        cos, sin = self._get_rope(t, ids.device)
+        swa_mask = self._get_swa_mask(t, ids.device)
 
         x = self.emb(ids)
         v0: torch.Tensor | None = None
@@ -563,20 +1061,70 @@ class SenecaLoopedLM(nn.Module):
                 x = self._run_block(blk, x, cos, sin, loop_idx=-1, v0=v0, swa_mask=None, layer_idx=layer_pos)
             layer_pos += 1
 
+        if self.engram is not None:
+            x = x + self.engram(ids, x.dtype)
+
         entry_anchor = x
         prev_loop_state: torch.Tensor | None = None
-        for lp in range(loops):
-            step_in = self.loop_norm(x) + self.loop_emb[lp].to(x.dtype)
-            if lp > 0:
-                step_in = step_in + 0.15 * entry_anchor
-            y = step_in
-            for blk in self.core_blocks:
-                y = self._run_block(blk, y, cos, sin, loop_idx=lp, v0=v0, swa_mask=swa_mask, layer_idx=layer_pos)
-                layer_pos += 1
-            alpha = torch.sigmoid(self.loop_alpha[lp]).to(x.dtype)
-            x = x + alpha * (y - step_in)
-            if lp == loops - 2:
-                prev_loop_state = x
+        mor_aux_loss = torch.zeros((), device=ids.device, dtype=torch.float32)
+        total_tok_loops = float(t)  # Loop 0 always runs on 100% of tokens when n_core > 0
+
+        if len(self.core_blocks) > 0:
+            for lp in range(loops):
+                if self.cfg.use_mor and self.mor_routers is not None and lp >= 1 and (lp - 1) < len(self.mor_routers):
+                    ratios = self.cfg.mor_keep_ratios
+                    keep_ratio = float(ratios[lp]) if lp < len(ratios) else float(ratios[-1])
+                    k_keep = max(1, min(t, int(round(t * keep_ratio))))
+                    router_logits = self.mor_routers[lp - 1](self.loop_norm(x)).squeeze(-1)  # (B, T)
+                    probs = torch.sigmoid(router_logits)
+                    # Mild load-balance regularizer keeping router probabilities calibrated to keep_ratio
+                    if self.training and self.cfg.mor_aux_weight > 0.0:
+                        mor_aux_loss = mor_aux_loss + (probs.float().mean() - keep_ratio).pow(2)
+
+                    # Top-K per sequence, sorted ascending to preserve exact causal order!
+                    _, top_idx = torch.topk(probs, k=k_keep, dim=1, sorted=False)
+                    pos_idx, _ = torch.sort(top_idx, dim=1)  # (B, K)
+                    total_tok_loops += float(k_keep)
+
+                    idx_exp = pos_idx.unsqueeze(-1).expand(-1, -1, x.shape[-1])
+                    x_sub = torch.gather(x, dim=1, index=idx_exp)
+                    anc_sub = torch.gather(entry_anchor, dim=1, index=idx_exp)
+                    p_sub = torch.gather(probs, dim=1, index=pos_idx).unsqueeze(-1).to(x.dtype)
+
+                    # Gather exact original RoPE cos/sin & v0 for the active tokens
+                    hd2 = cos.shape[-1]
+                    cos_sub = cos[0, 0, pos_idx, :].unsqueeze(1)  # (B, 1, K, hd/2)
+                    sin_sub = sin[0, 0, pos_idx, :].unsqueeze(1)
+                    v0_sub = None
+                    if v0 is not None:
+                        v_idx = pos_idx.unsqueeze(1).unsqueeze(-1).expand(-1, v0.shape[1], -1, v0.shape[-1])
+                        v0_sub = torch.gather(v0, dim=2, index=v_idx)
+
+                    step_in = self.loop_norm(x_sub) + self.loop_emb[lp].to(x.dtype) + 0.15 * anc_sub
+                    y_sub = step_in
+                    for blk in self.core_blocks:
+                        y_sub = self._run_block(
+                            blk, y_sub, cos_sub, sin_sub, loop_idx=lp, v0=v0_sub, swa_mask=None, layer_idx=layer_pos
+                        )
+                        layer_pos += 1
+                    alpha = torch.sigmoid(self.loop_alpha[lp]).to(x.dtype)
+                    delta_sub = (alpha * p_sub) * (y_sub - step_in)
+                    x = x.scatter_add(dim=1, index=idx_exp, src=delta_sub)
+                else:
+                    step_in = self.loop_norm(x) + self.loop_emb[lp].to(x.dtype)
+                    if lp > 0:
+                        step_in = step_in + 0.15 * entry_anchor
+                        total_tok_loops += float(t)
+                    y = step_in
+                    for blk in self.core_blocks:
+                        y = self._run_block(blk, y, cos, sin, loop_idx=lp, v0=v0, swa_mask=swa_mask, layer_idx=layer_pos)
+                        layer_pos += 1
+                    alpha = torch.sigmoid(self.loop_alpha[lp]).to(x.dtype)
+                    x = x + alpha * (y - step_in)
+                if lp == loops - 2:
+                    prev_loop_state = x
+
+        self.last_mor_avg_loops = round(total_tok_loops / max(1, t), 3) if len(self.core_blocks) > 0 else 1.0
 
         for blk in self.exit_blocks:
             x = self._run_block(blk, x, cos, sin, loop_idx=-1, v0=v0, swa_mask=None, layer_idx=layer_pos)
@@ -602,6 +1150,8 @@ class SenecaLoopedLM(nn.Module):
                     mtp_h, self.emb.weight, targets[:, 1:], z_weight=0.0, use_checkpoint=self.training
                 )
                 total_loss = total_loss + self.cfg.mtp_weight * mtp_ce
+            if self.training and self.cfg.use_mor and self.cfg.mor_aux_weight > 0.0:
+                total_loss = total_loss + self.cfg.mor_aux_weight * mor_aux_loss
             return None, total_loss
 
         logits = F.linear(h, self.emb.weight)
@@ -630,6 +1180,8 @@ class SenecaLoopedLM(nn.Module):
             )
             mtp_ce = torch.nan_to_num(mtp_ce, nan=0.0)
             total_loss = total_loss + self.cfg.mtp_weight * mtp_ce
+        if self.training and self.cfg.use_mor and self.cfg.mor_aux_weight > 0.0:
+            total_loss = total_loss + self.cfg.mor_aux_weight * mor_aux_loss
 
         return logits, total_loss
 

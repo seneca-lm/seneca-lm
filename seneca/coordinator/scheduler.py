@@ -4,7 +4,10 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import json
 import os
+import threading
 import uuid
+
+_SQLITE_LEASE_LOCK = threading.Lock()
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -28,16 +31,24 @@ def subshard_tokens_for_worker(
     worker: Worker,
     manifest: RunManifest,
     target_round_sec: float = 1400.0,
+    max_fleet_tok_s: float = 0.0,
 ) -> int:
-    """Sizes local inner steps using measured GPU tok/s so slow GPUs (e.g. RTX 3060 / 9070 XT)
-    finish within ~23 min while fast GPUs (3090 / R9700 / 4090 / A100) run the full inner_steps."""
+    """Sizes local inner steps using DyLU (arXiv:2401.09135 Eq. 6) + target wall-clock cap.
+
+    Slower GPUs run proportionally fewer inner steps (`v(w) / v_max * H`) so heterogeneous
+    clusters (e.g. A100 + RTX 4090 + RTX 3090 + R9700 + 8GB GPU) finish synchronously with minimal staleness!
+    """
     eff_batch = max(1, int(manifest.effective_batch_tokens))
     max_steps = max(1, int(manifest.inner_steps))
     tok_s = float(worker.tok_per_sec or 0.0)
     if tok_s > 0.0:
-        min_steps = min(max_steps, 20)
-        est_steps = int(round((tok_s * target_round_sec) / eff_batch))
-        steps = max(min_steps, min(max_steps, est_steps))
+        min_steps = min(max_steps, max(16, max_steps // 4))
+        est_wall = int(round((tok_s * target_round_sec) / eff_batch))
+        steps = min(max_steps, est_wall)
+        if getattr(manifest, "dylu_enabled", True) and max_fleet_tok_s > tok_s * 1.15:
+            dylu_steps = int(round((tok_s / max_fleet_tok_s) * max_steps))
+            steps = min(steps, dylu_steps)
+        steps = max(min_steps, min(max_steps, steps))
         return steps * eff_batch
     return subshard_tokens_for_vram(float(worker.gpu_vram_gb or 8.0), manifest)
 
@@ -125,52 +136,63 @@ def allocate_lease(
                 "Anonymous sandbox allows max 1 active GPU per IP. Link GitHub or Discord for up to 16 GPUs."
             )
 
-    stmt = (
-        select(DatasetShard)
-        .where(DatasetShard.run_id == run.run_id, DatasetShard.status == "pending")
-        .order_by(DatasetShard.shard_index.asc())
-        .limit(1)
-    )
-    # Use row-level non-blocking locks on PostgreSQL so 50+ concurrent requests never collide
-    if db.bind is not None and db.bind.dialect.name == "postgresql":
-        stmt = stmt.with_for_update(skip_locked=True)
+    is_pg = db.bind is not None and db.bind.dialect.name == "postgresql"
+    lock_ctx = threading.Lock() if is_pg else _SQLITE_LEASE_LOCK
+    with lock_ctx:
+        stmt = (
+            select(DatasetShard)
+            .where(DatasetShard.run_id == run.run_id, DatasetShard.status == "pending")
+            .order_by(DatasetShard.shard_index.asc())
+            .limit(1)
+        )
+        # Use row-level non-blocking locks on PostgreSQL so 50+ concurrent requests never collide
+        if is_pg:
+            stmt = stmt.with_for_update(skip_locked=True)
 
-    shard = db.scalar(stmt)
-    if shard is None:
-        raise LookupError("No pending dataset shards available right now")
+        shard = db.scalar(stmt)
+        if shard is None:
+            raise LookupError("No pending dataset shards available right now")
 
-    now = utcnow()
-    lease_id = f"lse_{uuid.uuid4().hex[:16]}"
-    delta_key = f"runs/{run.run_id}/deltas/r{run.current_round:05d}/{lease_id}.snk"
-    subshard_tokens = min(shard.num_tokens, subshard_tokens_for_worker(worker, manifest))
+        now = utcnow()
+        # Query fastest active worker in last 20m for DyLU proportional step scaling
+        fleet_cutoff = now - timedelta(minutes=20)
+        max_fleet_tps = float(
+            db.scalar(select(func.max(Worker.tok_per_sec)).where(Worker.last_heartbeat_at >= fleet_cutoff)) or 0.0
+        )
+        lease_id = f"lse_{uuid.uuid4().hex[:16]}"
+        delta_key = f"runs/{run.run_id}/deltas/r{run.current_round:05d}/{lease_id}.snk"
+        subshard_tokens = min(
+            shard.num_tokens,
+            subshard_tokens_for_worker(worker, manifest, max_fleet_tok_s=max_fleet_tps),
+        )
 
-    shard.status = "leased"
-    shard.lease_count += 1
+        shard.status = "leased"
+        shard.lease_count += 1
 
-    lease = Lease(
-        id=lease_id,
-        run_id=run.run_id,
-        shard_id=shard.id,
-        worker_id=worker.id,
-        user_id=user.id,
-        base_round=run.current_round,
-        subshard_offset_tokens=0,
-        subshard_tokens=subshard_tokens,
-        delta_object_key=delta_key,
-        max_upload_bytes=max_upload_bytes,
-        status="active",
-        created_at=now,
-        last_heartbeat_at=now,
-        expires_at=now + timedelta(seconds=manifest.lease_ttl_sec),
-    )
-    worker.last_heartbeat_at = now
-    user.last_seen_at = now
+        lease = Lease(
+            id=lease_id,
+            run_id=run.run_id,
+            shard_id=shard.id,
+            worker_id=worker.id,
+            user_id=user.id,
+            base_round=run.current_round,
+            subshard_offset_tokens=0,
+            subshard_tokens=subshard_tokens,
+            delta_object_key=delta_key,
+            max_upload_bytes=max_upload_bytes,
+            status="active",
+            created_at=now,
+            last_heartbeat_at=now,
+            expires_at=now + timedelta(seconds=manifest.lease_ttl_sec),
+        )
+        worker.last_heartbeat_at = now
+        user.last_seen_at = now
 
-    db.add(lease)
-    db.commit()
-    db.refresh(lease)
-    db.refresh(shard)
-    return lease, shard, manifest
+        db.add(lease)
+        db.commit()
+        db.refresh(lease)
+        db.refresh(shard)
+        return lease, shard, manifest
 
 
 def record_heartbeat(

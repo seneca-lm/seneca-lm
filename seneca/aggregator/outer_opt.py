@@ -11,11 +11,20 @@ import torch
 
 
 class OuterNesterovOptimizer:
-    """Maintains FP32 master weights + Nesterov momentum buffers across DiLoCo rounds.
+    """Maintains FP32 master weights + Nesterov / Delayed-Nesterov (arXiv:2401.09135) momentum buffers.
 
-    DiLoCo outer step for pseudo-gradient g = theta_old - theta_worker:
-        v_{t+1} = mu * v_t + g
-        theta_{t+1} = theta_t - lr_outer * (mu * v_{t+1} + g)
+    Standard Nesterov (delay_n == 1):
+        v_{t+1} = mu * v_t + lr_scale * g
+        theta_{t+1} = theta_t - lr * (mu * v_{t+1} + g)
+
+    Delayed Nesterov (delay_n = N > 1, c = 0, DeepMind Async Local-SGD Alg. 3):
+        Accumulates Delta += lr_scale * g across N rounds.
+        On intermediate rounds ((t+1) % N != 0): pure SGD step without stale momentum overshoot:
+            theta_{t+1} = theta_t - lr * g
+        On every N-th round ((t+1) % N == 0): refreshes Nesterov momentum from buffered Delta/N:
+            v_{t+1} = mu * v_t + Delta / N
+            theta_{t+1} = theta_t - lr * (mu * v_{t+1} + g)
+            Delta = 0
     """
 
     def __init__(
@@ -23,13 +32,19 @@ class OuterNesterovOptimizer:
         state_dict: Mapping[str, torch.Tensor],
         lr_outer: float = 0.7,
         momentum: float = 0.9,
+        delay_n: int = 1,
     ):
         self.lr_outer = float(lr_outer)
         self.momentum = float(momentum)
+        self.delay_n = max(1, int(delay_n))
+        self.delay_step: int = 0
         self.master_weights: dict[str, torch.Tensor] = {
             k: v.detach().float().cpu().clone() for k, v in state_dict.items()
         }
         self.velocity: dict[str, torch.Tensor] = {
+            k: torch.zeros_like(v) for k, v in self.master_weights.items()
+        }
+        self.delta_buffer: dict[str, torch.Tensor] = {
             k: torch.zeros_like(v) for k, v in self.master_weights.items()
         }
 
@@ -38,14 +53,22 @@ class OuterNesterovOptimizer:
         pseudo_grad: Mapping[str, torch.Tensor],
         lr_scale: float = 1.0,
     ) -> dict[str, torch.Tensor]:
-        """Returns candidate weights WITHOUT mutating master weights or velocity (used for Layer 4 Holdout Canary)."""
+        """Returns candidate weights WITHOUT mutating master weights, velocity, or delay buffer."""
         lr = self.lr_outer * lr_scale
         mu = self.momentum
         out: dict[str, torch.Tensor] = {}
+        is_mom_round = (self.delay_n <= 1) or (((self.delay_step + 1) % self.delay_n) == 0)
         for k, w in self.master_weights.items():
             g = pseudo_grad[k].detach().float().cpu()
-            v_next = mu * self.velocity[k] + lr_scale * g
-            out[k] = w - lr * (mu * v_next + g)
+            if self.delay_n <= 1:
+                v_next = mu * self.velocity[k] + lr_scale * g
+                out[k] = w - lr * (mu * v_next + g)
+            elif is_mom_round:
+                avg_buf = (self.delta_buffer[k] + lr_scale * g) / float(self.delay_n)
+                v_next = mu * self.velocity[k] + avg_buf
+                out[k] = w - lr * (mu * v_next + g)
+            else:
+                out[k] = w - lr * g
         return out
 
     def step(
@@ -53,18 +76,26 @@ class OuterNesterovOptimizer:
         pseudo_grad: Mapping[str, torch.Tensor],
         lr_scale: float = 1.0,
     ) -> dict[str, torch.Tensor]:
-        """Commits the Nesterov outer update to FP32 master weights & momentum state.
-
-        Scales the velocity accumulation by `lr_scale` so damped line-search rounds
-        never snowball stale momentum faster than master weights actually move.
-        """
+        """Commits the Nesterov / Delayed-Nesterov outer update to FP32 master weights & momentum state."""
         lr = self.lr_outer * lr_scale
         mu = self.momentum
+        self.delay_step += 1
+        is_mom_round = (self.delay_n <= 1) or ((self.delay_step % self.delay_n) == 0)
         for k, w in self.master_weights.items():
             g = pseudo_grad[k].detach().float().cpu()
-            v_next = mu * self.velocity[k] + lr_scale * g
-            self.velocity[k] = v_next
-            self.master_weights[k] = w - lr * (mu * v_next + g)
+            if self.delay_n <= 1:
+                v_next = mu * self.velocity[k] + lr_scale * g
+                self.velocity[k] = v_next
+                self.master_weights[k] = w - lr * (mu * v_next + g)
+            elif is_mom_round:
+                avg_buf = (self.delta_buffer[k] + lr_scale * g) / float(self.delay_n)
+                v_next = mu * self.velocity[k] + avg_buf
+                self.velocity[k] = v_next
+                self.delta_buffer[k].zero_()
+                self.master_weights[k] = w - lr * (mu * v_next + g)
+            else:
+                self.delta_buffer[k].add_(g, alpha=lr_scale)
+                self.master_weights[k] = w - lr * g
         return self.master_weights
 
     def export_safetensors_bytes(self, dtype: torch.dtype = torch.bfloat16) -> tuple[bytes, str]:

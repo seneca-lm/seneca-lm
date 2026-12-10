@@ -145,6 +145,8 @@ def build_muon_adamw(
             p.ndim < 2
             or "emb" in name
             or "lm_head" in name
+            or "engram" in name
+            or "mor_router" in name
             or "loop_film" in name
             or "norm" in name
         )

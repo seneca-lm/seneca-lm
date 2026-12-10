@@ -49,6 +49,18 @@
 
   let lastData = null;
   let selectedSampleRound = null;
+  let selectedRunId = new URLSearchParams(window.location.search).get("run") || null;
+  let allRunsCache = [];
+
+  const ARCH_LABELS = {
+    looped_v4_450m: "LOOPED_V4_450M · 1–5× ADAPTIVE LOOPS (22–78L)",
+    seneca_x_e0_dense: "SENECA-X E0 · 139.6M 16L DENSE 4K BASELINE",
+    seneca_x_e1_looped: "SENECA-X E1 · 89.3M LOOPED 3× UNIFORM (2+4×3+2 = 16L)",
+    seneca_x_e2_mor: "SENECA-X E2 · 89.3M PER-TOKEN MoR (1–4× ADAPTIVE LOOPS)",
+    seneca_x_e3_deltanet: "SENECA-X E3 · 93.5M 3:1 GATED DELTANET + SOFTMAX + MoR",
+    seneca_x_e4_engram: "SENECA-X E4 · 127.4M DELTANET + MoR + COMPACT ENGRAM TABLE",
+    seneca_x_e5_blockdiff: "SENECA-X E5 · 88.1M LOOPED BLOCK-DIFFUSION (B=16, 4×)",
+  };
 
   function fmtTokens(n) {
     n = Number(n || 0);
@@ -332,16 +344,95 @@
     });
   }
 
-  function renderDashboard(ov, rounds, leaderboard, fleetData, samplesData, benchData, isLive) {
-    lastData = { ov, rounds, leaderboard, fleetData, samplesData, benchData, isLive };
+  function renderRunsComparison(runsList, currentRunId) {
+    const switcher = document.getElementById("runSwitcher");
+    const card = document.getElementById("senecaXCompareCard");
+    const body = document.getElementById("compareBody");
+    const list = Array.isArray(runsList) ? runsList : [];
+
+    if (switcher) {
+      if (list.length > 1) {
+        switcher.style.display = "inline-block";
+        switcher.innerHTML = list
+          .map((r) => {
+            const st = r.status === "active" ? "● LIVE" : "❚❚ PAUSED";
+            return `<option value="${escHtml(r.run_id)}" ${r.run_id === currentRunId ? "selected" : ""}>${st} · ${escHtml(r.title || r.run_id)}</option>`;
+          })
+          .join("");
+      } else {
+        switcher.style.display = "none";
+      }
+    }
+
+    if (!card || !body) return;
+    if (list.length <= 1) {
+      card.style.display = "none";
+      return;
+    }
+    card.style.display = "block";
+    body.innerHTML = list
+      .map((r) => {
+        const isSel = r.run_id === currentRunId;
+        const isAct = r.status === "active";
+        const tagCls = isAct ? "ok" : "paused";
+        const tagTxt = isAct ? "LIVE" : String(r.status || "paused").toUpperCase();
+        return `<tr class="compare-row ${isSel ? "selected" : ""}" data-pick-run="${escHtml(r.run_id)}">
+          <td><strong>${escHtml(r.title || r.run_id)}</strong><br><span class="meta">${escHtml(r.run_id)}</span></td>
+          <td><span class="tag ${tagCls}">${tagTxt}</span></td>
+          <td><code>${escHtml(r.arch || "—")}</code></td>
+          <td>#${r.current_round ?? 0}</td>
+          <td>${fmtTokens(r.global_tokens || 0)} / ${fmtTokens(r.target_tokens || 0)} <span class="meta">(${Number(r.progress_pct || 0).toFixed(1)}%)</span></td>
+          <td><strong>${r.latest_val_ppl != null ? Number(r.latest_val_ppl).toFixed(2) : "—"}</strong></td>
+          <td>${r.latest_inner_loss != null ? Number(r.latest_inner_loss).toFixed(3) : "—"}</td>
+          <td class="meta">${r.effective_inner_lr != null ? Number(r.effective_inner_lr).toExponential(2) : "—"}</td>
+          <td>${(r.latest_benchmark?.avg_score ?? r.latest_bench_avg) != null ? Number(r.latest_benchmark?.avg_score ?? r.latest_bench_avg).toFixed(1) + "%" : "—"}</td>
+        </tr>`;
+      })
+      .join("");
+
+    body.querySelectorAll("[data-pick-run]").forEach((tr) => {
+      tr.addEventListener("click", () => {
+        const rid = tr.dataset.pickRun;
+        if (rid && rid !== selectedRunId) {
+          selectedRunId = rid;
+          selectedSampleRound = null;
+          const u = new URL(window.location.href);
+          u.searchParams.set("run", rid);
+          window.history.replaceState({}, "", u.toString());
+          refreshTelemetry();
+        }
+      });
+    });
+  }
+
+  function renderDashboard(ov, rounds, leaderboard, fleetData, samplesData, benchData, runsList, isLive) {
+    lastData = { ov, rounds, leaderboard, fleetData, samplesData, benchData, runsList, isLive };
 
     const pill = document.getElementById("connPill");
     const txt = document.getElementById("connText");
     pill.classList.toggle("live", isLive);
-    txt.textContent = isLive ? "live" : "preview";
+    txt.textContent = isLive ? (ov.status === "paused" ? "paused" : "live") : "preview";
 
-    document.getElementById("runArchBadge").textContent = `${String(ov.arch || "LOOPED_V4_450M").toUpperCase()} · 1–5× ADAPTIVE LOOPS (22–78L)`;
+    const stBadge = document.getElementById("runStatusBadge");
+    if (stBadge) {
+      if (isLive && ov.status && ov.status !== "active") {
+        stBadge.style.display = "inline-block";
+        stBadge.className = "tag paused";
+        stBadge.textContent = String(ov.status).toUpperCase();
+      } else if (isLive && ov.status === "active") {
+        stBadge.style.display = "inline-block";
+        stBadge.className = "tag ok";
+        stBadge.textContent = "LIVE";
+      } else {
+        stBadge.style.display = "none";
+      }
+    }
+
+    const archKey = String(ov.arch || "looped_v4_450m");
+    document.getElementById("runArchBadge").textContent =
+      ARCH_LABELS[archKey] || `${archKey.toUpperCase()} · SENECA DILOCO`;
     document.getElementById("runTitle").textContent = ov.title || "SENECA LoopedLM v4 · 450M";
+    renderRunsComparison(runsList, ov.run_id);
     document.getElementById("progressPct").textContent = `${Number(ov.progress_pct || 0).toFixed(2)}%`;
     document.getElementById("progressBar").style.width = `${Math.min(100, Math.max(0, Number(ov.progress_pct || 0)))}%`;
     document.getElementById("globalTokens").textContent = `${fmtTokens(ov.global_tokens || 0)} / ${fmtTokens(ov.target_tokens || 25e9)} tok`;
@@ -432,13 +523,25 @@
 
   async function refreshTelemetry() {
     try {
+      const runsR = await fetch(`${API_BASE}/v1/public/runs`);
+      if (runsR.ok) {
+        const runsJson = await runsR.json();
+        allRunsCache = runsJson.runs || [];
+        if (selectedRunId && !allRunsCache.some((r) => r.run_id === selectedRunId)) {
+          selectedRunId = null;
+        }
+      }
+      const qRun = selectedRunId ? `run_id=${encodeURIComponent(selectedRunId)}` : "";
+      const qJoin = (extra) => (qRun ? `?${qRun}&${extra}` : `?${extra}`);
+      const qOnly = qRun ? `?${qRun}` : "";
+
       const [ovR, rdR, lbR, flR, spR, bnR] = await Promise.all([
-        fetch(`${API_BASE}/v1/public/overview`),
-        fetch(`${API_BASE}/v1/public/rounds?limit=500`),
-        fetch(`${API_BASE}/v1/public/leaderboard?limit=15`),
-        fetch(`${API_BASE}/v1/public/fleet`),
-        fetch(`${API_BASE}/v1/public/samples?limit=12`),
-        fetch(`${API_BASE}/v1/public/benchmarks?limit=100`),
+        fetch(`${API_BASE}/v1/public/overview${qOnly}`),
+        fetch(`${API_BASE}/v1/public/rounds${qJoin("limit=500")}`),
+        fetch(`${API_BASE}/v1/public/leaderboard${qJoin("limit=15")}`),
+        fetch(`${API_BASE}/v1/public/fleet${qOnly}`),
+        fetch(`${API_BASE}/v1/public/samples${qJoin("limit=12")}`),
+        fetch(`${API_BASE}/v1/public/benchmarks${qJoin("limit=100")}`),
       ]);
       if (!ovR.ok) throw new Error("unreachable");
       const ov = await ovR.json();
@@ -447,10 +550,23 @@
       const fl = flR.ok ? await flR.json() : { fleet: [] };
       const sp = spR.ok ? await spR.json() : { snapshots: [] };
       const bn = bnR.ok ? await bnR.json() : { benchmarks: [] };
-      renderDashboard(ov, rd, lb, fl, sp, bn, true);
+      renderDashboard(ov, rd, lb, fl, sp, bn, allRunsCache, true);
     } catch (_err) {
-      renderDashboard(PREVIEW_OVERVIEW, PREVIEW_ROUNDS, PREVIEW_LEADERBOARD, { fleet: [] }, { snapshots: [] }, { benchmarks: [] }, false);
+      renderDashboard(PREVIEW_OVERVIEW, PREVIEW_ROUNDS, PREVIEW_LEADERBOARD, { fleet: [] }, { snapshots: [] }, { benchmarks: [] }, [], false);
     }
+  }
+
+  const runSwitcherEl = document.getElementById("runSwitcher");
+  if (runSwitcherEl) {
+    runSwitcherEl.addEventListener("change", () => {
+      selectedRunId = runSwitcherEl.value || null;
+      selectedSampleRound = null;
+      const u = new URL(window.location.href);
+      if (selectedRunId) u.searchParams.set("run", selectedRunId);
+      else u.searchParams.delete("run");
+      window.history.replaceState({}, "", u.toString());
+      refreshTelemetry();
+    });
   }
 
   // Chart Toolbar Bindings

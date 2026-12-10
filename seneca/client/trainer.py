@@ -134,7 +134,7 @@ def train_inner_diloco_round(
         for pname, param in model.named_parameters():
             if not param.requires_grad:
                 continue
-            if param.ndim < 2 or "emb" in pname or "lm_head" in pname or "loop_film" in pname or "norm" in pname:
+            if param.ndim < 2 or "emb" in pname or "lm_head" in pname or "engram" in pname or "mor_router" in pname or "loop_film" in pname or "norm" in pname:
                 nodecay_p.append(param)
             else:
                 decay_p.append(param)

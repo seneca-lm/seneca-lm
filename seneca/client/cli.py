@@ -314,9 +314,10 @@ def _upload_delta_bytes(
     data: bytes,
     shared_cache: Path,
     headless: bool = False,
+    heartbeat_fn=None,
 ) -> bool:
-    """Uploads delta bytes with a single-flight host lock and 24 MB chunking for /v1/storage/
-    so Cloudflare Quick Tunnels (100 MB body limit) and multi-GPU pods never stall or collide."""
+    """Uploads delta bytes with a single-flight host lock, 8 MB chunking (resilient on slow Vast/RunPod links),
+    and periodic heartbeats so leases never expire during slow uploads."""
     lock_path = shared_cache / "_upload_singleflight.lock"
     lock_fh = None
     try:
@@ -328,7 +329,7 @@ def _upload_delta_bytes(
         except Exception:
             lock_fh = None
 
-        chunk_size = 24 * 1024 * 1024  # 24 MB (< Cloudflare 100 MB proxy cap)
+        chunk_size = 8 * 1024 * 1024  # 8 MB (survives slow uplinks down to ~65 KB/s without 120s timeout)
         total = len(data)
         use_chunked = (total > chunk_size) and ("/v1/storage/" in upload_url)
         t0 = time.perf_counter()
@@ -338,6 +339,7 @@ def _upload_delta_bytes(
             sep = "&" if "?" in upload_url else "?"
             sent = 0
             last_log = t0
+            last_hb = t0
             chunk_timeout = httpx.Timeout(connect=30.0, read=120.0, write=120.0, pool=30.0)
             for idx in range(total_chunks):
                 part = data[idx * chunk_size : (idx + 1) * chunk_size]
@@ -366,6 +368,12 @@ def _upload_delta_bytes(
                     return False
                 sent += len(part)
                 now = time.perf_counter()
+                if heartbeat_fn is not None and (now - last_hb) >= 45.0:
+                    try:
+                        heartbeat_fn()
+                    except Exception:
+                        pass
+                    last_hb = now
                 if (now - last_log) >= 5.0 or idx == total_chunks - 1:
                     spd = (sent / (1024**2)) / max(0.1, now - t0)
                     _emit(
@@ -580,9 +588,13 @@ def cmd_join(args: argparse.Namespace) -> int:
                     pass
                 tokens = load_token_shard(shard_path, vocab_size=model.cfg.vocab_size)
 
+                low_vram = bool(getattr(args, "low_vram", False)) or (hw.vram_gb > 0 and hw.vram_gb <= 10.5)
+                if hasattr(model, "set_engram_cpu_offload"):
+                    model.set_engram_cpu_offload(low_vram)
+                max_seq = 4096 if (hw.vram_gb >= 18.0 and not low_vram) else 2048
                 plan = calibrate_for_vram(
                     vram_gb=hw.vram_gb,
-                    seq_len=min(model.cfg.context, 2048),
+                    seq_len=min(model.cfg.context, max_seq),
                     target_effective_tokens=manifest["effective_batch_tokens"],
                     supports_bf16=hw.supports_bf16,
                     backend=hw.backend,
@@ -630,7 +642,7 @@ def cmd_join(args: argparse.Namespace) -> int:
                     _emit("[SENECA] Cleanly paused and saved local resume snapshot.", {"state": "paused"}, args.headless)
                     break
 
-                # Direct upload to Presigned R2 / Storage URL (single-flight + 24 MB chunking for /v1/storage/)
+                # Direct upload to Presigned R2 / Storage URL (8 MB chunks + upload heartbeats)
                 upload_url = _resolve_storage_url(lease["upload"]["upload_url"], url)
                 uploaded_ok = _upload_delta_bytes(
                     client=client,
@@ -638,6 +650,9 @@ def cmd_join(args: argparse.Namespace) -> int:
                     data=res.delta_bytes,
                     shared_cache=shared_cache,
                     headless=args.headless,
+                    heartbeat_fn=lambda: client.post(
+                        "/v1/heartbeat", headers=headers, json={"lease_id": lease["lease_id"], "tok_per_sec": res.tok_per_sec}
+                    ),
                 )
                 if not uploaded_ok:
                     _emit("[SENECA] Skipping submission after upload failures; continuing to next round.", {"warning": "upload_failed"}, args.headless)
@@ -814,6 +829,7 @@ def build_parser() -> argparse.ArgumentParser:
     pj.add_argument("--max-rounds", type=int, default=0, help="Stop cleanly after N rounds (0 = continuous)")
     pj.add_argument("--inner-steps-override", type=int, default=0, help="Override inner steps (for local testing)")
     pj.add_argument("--precision", choices=["auto", "bf16", "fp16", "fp32"], default="auto", help="Training precision override")
+    pj.add_argument("--low-vram", action="store_true", help="8GB VRAM mode: CPU-offload Engram table, 2k seq cap & full checkpointing")
     pj.add_argument("--cpu", action="store_true", help="Force CPU mode")
     pj.add_argument("--auto-report", action="store_true", help="Opt-in: auto-submit scrubbed anonymous crash reports on unexpected failure")
 

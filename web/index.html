@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>SENECA — Decentralized LoopedLM</title>
   <link rel="icon" href="logo.jpg" type="image/jpeg" />
-  <link rel="stylesheet" href="style.css?v=3" />
+  <link rel="stylesheet" href="style.css?v=4" />
 </head>
 <body>
   <header class="topbar">
@@ -32,9 +32,13 @@
     <section id="tab-live" class="tab-panel active">
       <div class="header-row">
         <div>
-          <div class="mono-label" id="runArchBadge">LOOPED_V4_450M · 1–5× ADAPTIVE LOOPS (22–78L)</div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <div class="mono-label" id="runArchBadge">LOOPED_V4_450M · 1–5× ADAPTIVE LOOPS (22–78L)</div>
+            <span class="tag" id="runStatusBadge" style="display:none">PAUSED</span>
+          </div>
           <h1 id="runTitle">SENECA LoopedLM v4 · 450M</h1>
-          <div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap">
+          <div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <select id="runSwitcher" class="run-switcher" aria-label="Select Run" style="display:none"></select>
             <a class="hf-cta" href="https://huggingface.co/seneca-lm/SENECA-mini-preview" target="_blank" rel="noopener">Open Weights on Hugging Face ↗</a>
             <a class="hf-cta secondary" href="https://github.com/seneca-lm/seneca-lm" target="_blank" rel="noopener">GitHub Source ↗</a>
           </div>
@@ -80,6 +84,21 @@
         <span id="fleetChips" style="display:inline-flex;gap:8px;flex-wrap:wrap;align-items:center">
           <span class="muted" style="font-size:12px">Detecting active GPUs …</span>
         </span>
+      </div>
+
+      <div class="card" id="senecaXCompareCard" style="display:none;margin-bottom:14px">
+        <div class="card-head">
+          <span>SENECA-X Lab — Controlled Architecture Comparison</span>
+          <span class="meta" id="compareMeta">Click any run to inspect its live curves &amp; samples</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Run</th><th>Status</th><th>Architecture</th><th>Round</th><th>Tokens</th><th>Val-PPL</th><th>Inner Loss</th><th>WSD LR</th><th>6-Suite</th></tr>
+            </thead>
+            <tbody id="compareBody"></tbody>
+          </table>
+        </div>
       </div>
 
       <div class="chart-toolbar">
@@ -280,6 +299,12 @@
             <tbody>
               <tr><td><code>looped_v3_455m</code></td><td>452M</td><td>22L (4+14+4)</td><td>2× fixed</td><td>36L</td><td>2k</td><td>~320 MB</td></tr>
               <tr><td><code>looped_v4_450m</code></td><td>~450M</td><td>22L (4+14+4)</td><td>1×–5× adaptive</td><td><strong>22L – 78L</strong></td><td>4k → 16k SWA</td><td>~320 MB</td></tr>
+              <tr><td><code>seneca_x_e0_dense</code></td><td>139.6M</td><td>16L Dense</td><td>1×</td><td>16L</td><td>4k native</td><td>~135 MB</td></tr>
+              <tr><td><code>seneca_x_e1_looped</code></td><td>89.3M</td><td>8L (2+4+2)</td><td>3× uniform</td><td>16L</td><td>4k native</td><td>~86 MB</td></tr>
+              <tr><td><code>seneca_x_e2_mor</code></td><td>89.3M</td><td>8L + Per-Token MoR</td><td>1×–4× adaptive</td><td>8L – 20L</td><td>4k native</td><td>~86 MB</td></tr>
+              <tr><td><code>seneca_x_e3_deltanet</code></td><td>93.5M</td><td>3:1 Gated DeltaNet + MoR</td><td>1×–4× adaptive</td><td>8L – 20L</td><td>4k native</td><td>~90 MB</td></tr>
+              <tr><td><code>seneca_x_e4_engram</code></td><td>127.4M (93.5M + 33.9M Engram)</td><td>DeltaNet + MoR + Engram</td><td>1×–4× adaptive</td><td>8L – 20L</td><td>4k native</td><td>~123 MB</td></tr>
+              <tr><td><code>seneca_x_e5_blockdiff</code></td><td>88.1M</td><td>Looped Block-Diffusion (B=16)</td><td>4× denoising</td><td>20L</td><td>4k native</td><td>~85 MB</td></tr>
               <tr><td><code>seneca_1b</code></td><td>~1.1B</td><td>28L (4+18+6)</td><td>1×–5× adaptive</td><td><strong>28L – 100L</strong></td><td>4k → 16k SWA</td><td>~720 MB</td></tr>
             </tbody>
           </table>
@@ -426,6 +451,6 @@
   </footer>
 
   <script src="charts.js?v=3"></script>
-  <script src="app.js?v=3"></script>
+  <script src="app.js?v=4"></script>
 </body>
 </html>
