@@ -397,7 +397,7 @@
         const val = usePpl ? s.latest_val_ppl : (lastR ? lastR.mean_inner_loss : null);
         const valStr = val != null ? (usePpl ? Number(val).toFixed(2) : Number(val).toFixed(3)) : "—";
         const liveDot = s.status === "active" ? " ●" : "";
-        return `<button type="button" class="bench-chip" data-toggle-run="${escHtml(s.run_id)}" style="cursor:pointer;opacity:${isOff ? 0.35 : 1};border-color:${isOff ? "var(--border)" : col + "66"}"><span class="bench-dot" style="background:${col}"></span><span>${escHtml(lbl)}${liveDot}</span><strong>${valStr}</strong></button>`;
+        return `<button type="button" class="bench-chip" data-toggle-run="${escHtml(s.run_id)}" style="cursor:pointer;color:#ededef;background:#111113;opacity:${isOff ? 0.35 : 1};border-color:${isOff ? "var(--border)" : col + "88"}"><span class="bench-dot" style="background:${col}"></span><span style="color:#d4d4d8">${escHtml(lbl)}${liveDot}</span><strong style="color:#ffffff">${valStr}</strong></button>`;
       })
       .join("");
 
