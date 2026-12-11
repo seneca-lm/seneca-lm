@@ -222,7 +222,11 @@ def train_inner_diloco_round(
             print("[SENECA] Compiling transformer blocks in-place (one-time ~15-25s warmup)...", flush=True)
             torch._dynamo.config.cache_size_limit = 32
             for blk in list(model.entry_blocks) + list(model.core_blocks) + list(model.exit_blocks):
-                blk.compile()
+                if getattr(blk, "is_deltanet", False):
+                    if hasattr(blk, "mlp") and hasattr(blk.mlp, "compile"):
+                        blk.mlp.compile()
+                else:
+                    blk.compile()
             setattr(model, "_seneca_blocks_compiled", True)
             compiled_fresh = True
         except Exception as exc:
