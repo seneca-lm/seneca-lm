@@ -177,31 +177,39 @@ def _read_hf_mirror_config() -> tuple[str, str]:
 
 
 def _try_hf_checkpoint_pull(dest: Path, label: str = "") -> int:
-    """Attempts 10 Gbps pull of `<dest.name>.zst` from a private Hugging Face checkpoint mirror.
-    Returns decompressed byte count (>0) on hit, or 0 on miss/error for seamless HTTP fallback."""
+    """Attempts 10 Gbps pull of `<dest.name>.zst` from a private Hugging Face checkpoint mirror
+    using direct streaming HTTP with strict connect/read timeouts (never hangs in hf-xet futex!).
+    Returns decompressed byte count (>0) on hit, or 0 on miss/error for seamless Coordinator fallback."""
     repo, tok = _read_hf_mirror_config()
     if not repo or dest.suffix != ".safetensors":
         return 0
     try:
-        from huggingface_hub import hf_hub_download
         import zstandard as zstd
     except Exception:
         return 0
     remote_name = f"{dest.name}.zst"
+    url = f"https://huggingface.co/{repo}/resolve/main/{remote_name}"
+    headers = {"Authorization": f"Bearer {tok}"} if tok else {}
     t0 = time.perf_counter()
+    tmp = dest.with_suffix(dest.suffix + f".hf.tmp.{os.getpid()}")
     try:
-        local_zst = Path(
-            hf_hub_download(
-                repo_id=repo,
-                filename=remote_name,
-                repo_type="model",
-                token=tok or None,
-            )
-        )
-        tmp = dest.with_suffix(dest.suffix + f".hf.tmp.{os.getpid()}")
-        dctx = zstd.ZstdDecompressor()
-        with open(local_zst, "rb") as fin, open(tmp, "wb") as fout:
-            dctx.copy_stream(fin, fout)
+        hf_timeout = httpx.Timeout(connect=12.0, read=25.0, write=15.0, pool=15.0)
+        with httpx.Client(timeout=hf_timeout, follow_redirects=True) as hf_client:
+            with hf_client.stream("GET", url, headers=headers) as resp:
+                if resp.status_code != 200:
+                    print(
+                        f"[SENECA] HF mirror miss for {remote_name} (HTTP {resp.status_code}) — falling back to Coordinator HTTPS.",
+                        flush=True,
+                    )
+                    return 0
+                dctx = zstd.ZstdDecompressor()
+                with open(tmp, "wb") as fout:
+                    with dctx.stream_writer(fout, closefd=False) as writer:
+                        for chunk in resp.iter_bytes(chunk_size=1024 * 1024):
+                            if chunk:
+                                writer.write(chunk)
+                            if time.perf_counter() - t0 > 90.0:
+                                raise TimeoutError("HF mirror pull exceeded 90s ceiling")
         total = tmp.stat().st_size if tmp.is_file() else 0
         if total > 32:
             tmp.replace(dest)
@@ -215,6 +223,7 @@ def _try_hf_checkpoint_pull(dest: Path, label: str = "") -> int:
         tmp.unlink(missing_ok=True)
         return 0
     except Exception as exc:
+        tmp.unlink(missing_ok=True)
         short = str(exc).splitlines()[0][:120]
         print(f"[SENECA] HF mirror miss for {remote_name} ({short}) — falling back to Coordinator HTTPS.", flush=True)
         return 0
