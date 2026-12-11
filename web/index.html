@@ -88,8 +88,19 @@
 
       <div class="card" id="senecaXCompareCard" style="display:none;margin-bottom:14px">
         <div class="card-head">
-          <span>SENECA-X Lab — Controlled Architecture Comparison</span>
-          <span class="meta" id="compareMeta">Click any run to inspect its live curves &amp; samples</span>
+          <span>SENECA-X Lab — Live Multi-Model Comparison (2.0B · 4k Native)</span>
+          <div class="ctrl-group" style="gap:6px">
+            <button class="pill-btn active" data-cmp-metric="ppl">Val-PPL</button>
+            <button class="pill-btn" data-cmp-metric="loss">Inner Loss</button>
+            <span class="ctrl-lbl" style="margin-left:4px">Scale</span>
+            <button class="pill-btn active" data-cmp-scale="log">Log</button>
+            <button class="pill-btn" data-cmp-scale="lin">Linear</button>
+            <button class="pill-btn active" id="btnCmpSkipEarly" title="Skip first 100M warmup tokens to zoom into convergence">Zoom &gt;100M</button>
+          </div>
+        </div>
+        <div id="compareLegend" class="bench-chips" style="margin-bottom:10px"></div>
+        <div class="chart-wrap" style="margin-bottom:14px">
+          <canvas id="chartCompare" class="chart-canvas" style="height:260px"></canvas>
         </div>
         <div class="table-wrap">
           <table>
@@ -450,7 +461,7 @@
     </span>
   </footer>
 
-  <script src="charts.js?v=3"></script>
-  <script src="app.js?v=4"></script>
+  <script src="charts.js?v=5"></script>
+  <script src="app.js?v=5"></script>
 </body>
 </html>

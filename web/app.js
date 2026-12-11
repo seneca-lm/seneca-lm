@@ -344,6 +344,120 @@
     });
   }
 
+  const comparePrefs = {
+    metric: "ppl",    // ppl | loss
+    scale: "log",     // log | lin
+    skipEarly: true,  // zoom >100M tokens for crisp convergence view
+    hidden: new Set(),
+  };
+
+  const RUN_COLORS = {
+    "seneca-x-e0-dense": "#94a3b8",
+    "seneca-x-e1-looped": "#34d399",
+    "seneca-x-e2-mor": "#60a5fa",
+    "seneca-x-e3-deltanet": "#f59e0b",
+    "seneca-x-e4-engram": "#c084fc",
+    "seneca-x-e5-blockdiff": "#f472b6",
+  };
+
+  const RUN_SHORT = {
+    "seneca-x-e0-dense": "E0 Dense (140M)",
+    "seneca-x-e1-looped": "E1 Looped 3× (89M)",
+    "seneca-x-e2-mor": "E2 MoR 1–4× (89M)",
+    "seneca-x-e3-deltanet": "E3 DeltaNet+MoR (93M)",
+    "seneca-x-e4-engram": "E4 +Engram (127M)",
+    "seneca-x-e5-blockdiff": "E5 BlockDiff (88M)",
+  };
+
+  let compareDataCache = null;
+
+  function renderCompareChart(compareData) {
+    const canvas = document.getElementById("chartCompare");
+    const legEl = document.getElementById("compareLegend");
+    if (!canvas || !legEl) return;
+    const rawList = (compareData && Array.isArray(compareData.series)) ? compareData.series : [];
+    const activeSeries = rawList.filter((s) => Array.isArray(s.rounds) && s.rounds.length > 0);
+
+    if (!activeSeries.length) {
+      legEl.innerHTML = `<span class="muted" style="font-size:12px">Waiting for SENECA-X rounds …</span>`;
+      window.SenecaCharts.drawLineChart(canvas, [], { emptyText: "Waiting for SENECA-X rounds …" });
+      return;
+    }
+
+    const usePpl = comparePrefs.metric === "ppl";
+    const useTok = chartPrefs.xaxis === "tokens";
+    const minTok = comparePrefs.skipEarly ? 100_000_000 : 0;
+
+    legEl.innerHTML = activeSeries
+      .map((s) => {
+        const col = RUN_COLORS[s.run_id] || "#d4af5f";
+        const lbl = RUN_SHORT[s.run_id] || s.run_id;
+        const isOff = comparePrefs.hidden.has(s.run_id);
+        const lastR = s.rounds[s.rounds.length - 1];
+        const val = usePpl ? s.latest_val_ppl : (lastR ? lastR.mean_inner_loss : null);
+        const valStr = val != null ? (usePpl ? Number(val).toFixed(2) : Number(val).toFixed(3)) : "—";
+        const liveDot = s.status === "active" ? " ●" : "";
+        return `<button type="button" class="bench-chip" data-toggle-run="${escHtml(s.run_id)}" style="cursor:pointer;opacity:${isOff ? 0.35 : 1};border-color:${isOff ? "var(--border)" : col + "66"}"><span class="bench-dot" style="background:${col}"></span><span>${escHtml(lbl)}${liveDot}</span><strong>${valStr}</strong></button>`;
+      })
+      .join("");
+
+    legEl.querySelectorAll("[data-toggle-run]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const rid = btn.dataset.toggleRun;
+        if (comparePrefs.hidden.has(rid)) comparePrefs.hidden.delete(rid);
+        else comparePrefs.hidden.add(rid);
+        renderCompareChart(compareDataCache);
+      });
+    });
+
+    const chartSeries = activeSeries
+      .filter((s) => !comparePrefs.hidden.has(s.run_id))
+      .map((s) => {
+        const pts = s.rounds
+          .filter((r) => {
+            const y = usePpl ? r.val_ppl_after : r.mean_inner_loss;
+            if (y == null || y <= 0) return false;
+            if (minTok > 0 && Number(r.global_tokens || 0) < minTok) return false;
+            return true;
+          })
+          .map((r) => ({
+            x: useTok ? Number(r.global_tokens || 0) : Number(r.round || 0),
+            y: Number(usePpl ? r.val_ppl_after : r.mean_inner_loss),
+            meta: r,
+          }));
+        return {
+          run_id: s.run_id,
+          label: RUN_SHORT[s.run_id] || s.run_id,
+          color: RUN_COLORS[s.run_id] || "#d4af5f",
+          width: s.status === "active" ? 2.6 : 2.0,
+          noArea: true,
+          points: pts,
+        };
+      })
+      .filter((s) => s.points.length > 0);
+
+    window.SenecaCharts.drawLineChart(canvas, chartSeries, {
+      logScale: usePpl && comparePrefs.scale === "log",
+      showEma: false,
+      multiHover: true,
+      xFormat: useTok ? fmtTokensShort : (v) => "R" + Math.round(v),
+      decimals: usePpl ? 1 : 2,
+      emptyText: "Toggle a model above or disable Zoom >100M",
+      multiTooltipHtml: (targetX, matches) => {
+        const hdr = useTok ? `@ ${fmtTokens(targetX)} tok` : `@ Round #${Math.round(targetX)}`;
+        const sorted = matches.slice().sort((a, b) => a.point.y - b.point.y);
+        const rows = sorted
+          .map((m) => {
+            const vStr = usePpl ? m.point.y.toFixed(2) : m.point.y.toFixed(4);
+            const rNum = m.point.meta?.round ?? "?";
+            return `<div><span class="bench-dot" style="background:${m.series.color};margin-right:5px"></span>${escHtml(m.series.label)}: <strong>${vStr}</strong> <span class="muted">(R#${rNum})</span></div>`;
+          })
+          .join("");
+        return `<strong>${hdr}</strong>${rows}`;
+      },
+    });
+  }
+
   function renderRunsComparison(runsList, currentRunId) {
     const switcher = document.getElementById("runSwitcher");
     const card = document.getElementById("senecaXCompareCard");
@@ -535,13 +649,14 @@
       const qJoin = (extra) => (qRun ? `?${qRun}&${extra}` : `?${extra}`);
       const qOnly = qRun ? `?${qRun}` : "";
 
-      const [ovR, rdR, lbR, flR, spR, bnR] = await Promise.all([
+      const [ovR, rdR, lbR, flR, spR, bnR, cmpR] = await Promise.all([
         fetch(`${API_BASE}/v1/public/overview${qOnly}`),
         fetch(`${API_BASE}/v1/public/rounds${qJoin("limit=500")}`),
         fetch(`${API_BASE}/v1/public/leaderboard${qJoin("limit=15")}`),
         fetch(`${API_BASE}/v1/public/fleet${qOnly}`),
         fetch(`${API_BASE}/v1/public/samples${qJoin("limit=12")}`),
         fetch(`${API_BASE}/v1/public/benchmarks${qJoin("limit=100")}`),
+        fetch(`${API_BASE}/v1/public/compare?prefix=seneca-x-`),
       ]);
       if (!ovR.ok) throw new Error("unreachable");
       const ov = await ovR.json();
@@ -550,7 +665,9 @@
       const fl = flR.ok ? await flR.json() : { fleet: [] };
       const sp = spR.ok ? await spR.json() : { snapshots: [] };
       const bn = bnR.ok ? await bnR.json() : { benchmarks: [] };
+      compareDataCache = cmpR.ok ? await cmpR.json() : null;
       renderDashboard(ov, rd, lb, fl, sp, bn, allRunsCache, true);
+      renderCompareChart(compareDataCache);
     } catch (_err) {
       renderDashboard(PREVIEW_OVERVIEW, PREVIEW_ROUNDS, PREVIEW_LEADERBOARD, { fleet: [] }, { snapshots: [] }, { benchmarks: [] }, [], false);
     }
@@ -569,6 +686,30 @@
     });
   }
 
+  // Compare Chart Controls
+  document.querySelectorAll("[data-cmp-metric]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      comparePrefs.metric = btn.dataset.cmpMetric;
+      document.querySelectorAll("[data-cmp-metric]").forEach((b) => b.classList.toggle("active", b === btn));
+      renderCompareChart(compareDataCache);
+    });
+  });
+  document.querySelectorAll("[data-cmp-scale]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      comparePrefs.scale = btn.dataset.cmpScale;
+      document.querySelectorAll("[data-cmp-scale]").forEach((b) => b.classList.toggle("active", b === btn));
+      renderCompareChart(compareDataCache);
+    });
+  });
+  const cmpSkipBtn = document.getElementById("btnCmpSkipEarly");
+  if (cmpSkipBtn) {
+    cmpSkipBtn.addEventListener("click", () => {
+      comparePrefs.skipEarly = !comparePrefs.skipEarly;
+      cmpSkipBtn.classList.toggle("active", comparePrefs.skipEarly);
+      renderCompareChart(compareDataCache);
+    });
+  }
+
   // Chart Toolbar Bindings
   document.querySelectorAll("[data-scale]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -584,6 +725,7 @@
       if (lastData) {
         renderCharts(lastData.ov, lastData.rounds);
         renderBenchmarks((lastData.benchData && lastData.benchData.benchmarks) || []);
+        renderCompareChart(compareDataCache);
       }
     });
   });
@@ -673,6 +815,7 @@
   window.addEventListener("resize", () => {
     if (lastData && document.getElementById("tab-live").classList.contains("active")) {
       renderCharts(lastData.ov, lastData.rounds);
+      renderCompareChart(compareDataCache);
     }
   });
 })();

@@ -572,6 +572,46 @@ def create_app(
         active_id = next((it["run_id"] for it in items if it["status"] == "active"), None)
         return {"active_run_id": active_id, "runs": items}
 
+    @app.get("/v1/public/compare")
+    def public_compare(prefix: str = Query(default="seneca-x-"), db: Session = Depends(get_db)):
+        """Returns compact per-round learning curves for all runs matching `prefix` for live overlay comparison."""
+        q = select(Run).order_by(Run.run_id.asc())
+        if prefix:
+            q = q.where(Run.run_id.like(f"{prefix}%"))
+        runs = list(db.scalars(q))
+        series = []
+        for r in runs:
+            m = RunManifest.model_validate_json(r.manifest_json)
+            rms = list(
+                db.scalars(
+                    select(RoundMetric)
+                    .where(RoundMetric.run_id == r.run_id)
+                    .order_by(RoundMetric.round_number.asc())
+                )
+            )
+            series.append(
+                {
+                    "run_id": r.run_id,
+                    "title": r.title,
+                    "arch": m.arch,
+                    "status": r.status,
+                    "current_round": r.current_round,
+                    "global_tokens": r.global_tokens,
+                    "target_tokens": m.target_tokens,
+                    "latest_val_ppl": round(float(r.latest_val_ppl), 3) if r.latest_val_ppl is not None else None,
+                    "rounds": [
+                        {
+                            "round": rm.round_number,
+                            "global_tokens": rm.global_tokens,
+                            "val_ppl_after": round(float(rm.val_ppl_after), 3) if rm.val_ppl_after is not None else None,
+                            "mean_inner_loss": round(float(rm.mean_inner_loss), 4) if rm.mean_inner_loss is not None else None,
+                        }
+                        for rm in rms
+                    ],
+                }
+            )
+        return {"prefix": prefix, "series": series}
+
     @app.post("/v1/internal/runs/switch", dependencies=[Depends(require_internal)])
     def internal_switch_run(req: SwitchRunReq, db: Session = Depends(get_db)):
         target = db.get(Run, req.run_id)

@@ -177,8 +177,39 @@
 
     // Hover crosshair if active
     const hoverIdx = opts._hoverIdx;
+    const hoverX = opts._hoverX;
     const primaryPts = rawSeries[0].points.filter((p) => !useLog || p.y > 0);
-    if (hoverIdx != null && primaryPts[hoverIdx]) {
+    if (opts.multiHover && hoverX != null) {
+      const hx = toX(hoverX);
+      ctx.save();
+      ctx.strokeStyle = "rgba(255,255,255,0.22)";
+      ctx.setLineDash([3, 3]);
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(hx, pad.top);
+      ctx.lineTo(hx, pad.top + ch);
+      ctx.stroke();
+      ctx.restore();
+
+      for (const s of rawSeries) {
+        const pts = s.points.filter((p) => !useLog || p.y > 0);
+        if (!pts.length) continue;
+        let best = null, bestD = Infinity;
+        for (const p of pts) {
+          const d = Math.abs(p.x - hoverX);
+          if (d < bestD) { bestD = d; best = p; }
+        }
+        if (best && Math.abs(toX(best.x) - hx) <= 28) {
+          ctx.beginPath();
+          ctx.arc(toX(best.x), toY(best.y), 4.5, 0, Math.PI * 2);
+          ctx.fillStyle = s.color || "#d4af5f";
+          ctx.fill();
+          ctx.lineWidth = 2;
+          ctx.strokeStyle = "#09090b";
+          ctx.stroke();
+        }
+      }
+    } else if (hoverIdx != null && primaryPts[hoverIdx]) {
       const hp = primaryPts[hoverIdx];
       const hx = toX(hp.x);
       const hy = toY(hp.y);
@@ -202,16 +233,52 @@
     }
 
     // Save state for hover interaction
-    canvas._senecaState = { seriesList, opts, primaryPts, toX, toY, pad, w, h };
+    canvas._senecaState = { seriesList, rawSeries, opts, primaryPts, toX, toY, minX, maxX, cw, pad, w, h, useLog };
 
     if (!canvas._senecaBound) {
       canvas._senecaBound = true;
       const onMove = (ev) => {
         const st = canvas._senecaState;
-        if (!st || !st.primaryPts.length) return;
+        if (!st || !st.rawSeries.length) return;
         const r = canvas.getBoundingClientRect();
         const clientX = ev.touches ? ev.touches[0].clientX : ev.clientX;
         const mx = clientX - r.left;
+
+        if (st.opts.multiHover) {
+          const frac = Math.max(0, Math.min(1, (mx - st.pad.left) / Math.max(1, st.cw)));
+          const targetX = st.minX + frac * (st.maxX - st.minX);
+          drawLineChart(canvas, st.seriesList, Object.assign({}, st.opts, { _hoverX: targetX }));
+          const tip = ensureTip(canvas);
+          if (tip && st.opts.multiTooltipHtml) {
+            const matches = [];
+            for (const s of st.rawSeries) {
+              const pts = s.points.filter((p) => !st.useLog || p.y > 0);
+              if (!pts.length) continue;
+              let best = null, bestD = Infinity;
+              for (const p of pts) {
+                const d = Math.abs(p.x - targetX);
+                if (d < bestD) { bestD = d; best = p; }
+              }
+              if (best && Math.abs(st.toX(best.x) - mx) <= 36) {
+                matches.push({ series: s, point: best });
+              }
+            }
+            if (matches.length) {
+              tip.innerHTML = st.opts.multiTooltipHtml(targetX, matches);
+              tip.hidden = false;
+              const px = st.toX(targetX);
+              const tipW = tip.offsetWidth || 210;
+              const left = px + 14 + tipW > st.w ? Math.max(8, px - tipW - 14) : px + 14;
+              tip.style.left = left + "px";
+              tip.style.top = "14px";
+            } else {
+              tip.hidden = true;
+            }
+          }
+          return;
+        }
+
+        if (!st.primaryPts.length) return;
         let bestIdx = 0;
         let bestDist = Infinity;
         for (let i = 0; i < st.primaryPts.length; i++) {
@@ -242,8 +309,8 @@
         const st = canvas._senecaState;
         const tip = ensureTip(canvas);
         if (tip) tip.hidden = true;
-        if (st && st.opts._hoverIdx != null) {
-          drawLineChart(canvas, st.seriesList, Object.assign({}, st.opts, { _hoverIdx: null }));
+        if (st && (st.opts._hoverIdx != null || st.opts._hoverX != null)) {
+          drawLineChart(canvas, st.seriesList, Object.assign({}, st.opts, { _hoverIdx: null, _hoverX: null }));
         }
       };
       canvas.addEventListener("mousemove", onMove);
