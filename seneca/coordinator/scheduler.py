@@ -95,10 +95,11 @@ def recover_expired_leases(db: Session, run: Run, manifest: RunManifest) -> int:
     return reclaimed
 
 
-def count_active_leases_for_user(db: Session, user_id: str) -> int:
-    return int(
-        db.scalar(select(func.count(Lease.id)).where(Lease.user_id == user_id, Lease.status == "active")) or 0
-    )
+def count_active_leases_for_user(db: Session, user_id: str, run_id: str | None = None) -> int:
+    q = select(func.count(Lease.id)).where(Lease.user_id == user_id, Lease.status == "active")
+    if run_id is not None:
+        q = q.where(Lease.run_id == run_id)
+    return int(db.scalar(q) or 0)
 
 
 def count_active_anon_leases_for_ip(db: Session, ip_hash: str) -> int:
@@ -123,7 +124,7 @@ def allocate_lease(
     recover_expired_leases(db, run, manifest)
 
     tier = tier_for_score(user.trust_score)
-    active_user_leases = count_active_leases_for_user(db, user.id)
+    active_user_leases = count_active_leases_for_user(db, user.id, run_id=run.run_id)
     if active_user_leases >= tier.max_gpus:
         raise RuntimeError(
             f"Concurrency cap reached ({active_user_leases}/{tier.max_gpus} active GPUs for tier '{tier.name}')"
