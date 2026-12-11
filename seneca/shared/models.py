@@ -513,7 +513,6 @@ class GatedDeltaNetAttention(nn.Module):
         nn.init.constant_(self.alpha_proj.bias, 2.8)
         nn.init.constant_(self.beta_proj.bias, -1.6)
 
-    @(getattr(getattr(torch, "compiler", None), "disable", None) or getattr(getattr(torch, "_dynamo", None), "disable", lambda fn: fn))
     def forward(self, h: torch.Tensor) -> torch.Tensor:
         b, t, c = h.shape
         nh, hd = self.n_heads, self.head_dim

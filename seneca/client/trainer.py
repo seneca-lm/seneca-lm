@@ -221,8 +221,17 @@ def train_inner_diloco_round(
             # Per-block in-place compile: fuses RMSNorm/RoPE/SwiGLU/QK-Norm in ~15s (avoids 36-layer v0-checkpoint compile explosion!)
             print("[SENECA] Compiling transformer blocks in-place (one-time ~15-25s warmup)...", flush=True)
             torch._dynamo.config.cache_size_limit = 32
+            cc_major = 0
+            if device.type == "cuda" and torch.cuda.is_available():
+                try:
+                    cc_major = int(torch.cuda.get_device_capability(device)[0])
+                except Exception:
+                    cc_major = 0
             for blk in list(model.entry_blocks) + list(model.core_blocks) + list(model.exit_blocks):
-                if getattr(blk, "is_deltanet", False):
+                # Only skip full DeltaNet block compile on Blackwell (sm_100+/sm_120+ on PyTorch 2.7),
+                # where Inductor hangs unrolling the 64-chunk loop. Ampere/Ada/Hopper (3090/4090/A100/H100)
+                # compile GatedDeltaNetAttention cleanly for ~2x speedup (~9.5k vs ~5k tok/s)!
+                if getattr(blk, "is_deltanet", False) and cc_major >= 10:
                     if hasattr(blk, "mlp") and hasattr(blk.mlp, "compile"):
                         blk.mlp.compile()
                 else:
