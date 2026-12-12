@@ -21,6 +21,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
 import math
+import os
 import random
 import torch
 import torch.nn as nn
@@ -33,6 +34,18 @@ try:
 except Exception:
     _TORCH_VER = (2, 0)
 _SDPA_HAS_GQA = _TORCH_VER >= (2, 5)
+try:
+    from torch.nn.attention.flex_attention import (
+        create_block_mask as _create_block_mask,
+        flex_attention as _raw_flex_attention,
+    )
+    _HAS_FLEX_ATTN = True
+except Exception:
+    _create_block_mask = None
+    _raw_flex_attention = None
+    _HAS_FLEX_ATTN = False
+_COMPILED_FLEX_ATTN = None
+_FLEX_ATTN_FAILED = False
 
 
 @dataclass
@@ -485,6 +498,109 @@ def build_block_diffusion_mask(seq_len: int, block_size: int, device: torch.devi
     return torch.cat((top, bot), dim=0)
 
 
+def build_block_diffusion_noisy_mask(
+    seq_len: int, block_size: int, device: torch.device, dtype: torch.dtype
+) -> torch.Tensor:
+    """Memory-efficient float additive bias mask (1, 1, T, 2T) for the noisy stream only.
+
+    Passing a float additive mask with expanded KV (enable_gqa=False) lets PyTorch dispatch to
+    Memory-Efficient Attention (xFormers / AOTriton) in O(T) VRAM instead of falling back to
+    O(T^2) MATH SDPA (which tries to allocate 12 GiB at T=4096).
+    """
+    idx = torch.arange(seq_len, device=device)
+    blk = idx // block_size
+    q_blk = blk[:, None]
+    k_blk = blk[None, :]
+    allow = torch.cat((q_blk == k_blk, k_blk < q_blk), dim=1)
+    zero = torch.zeros((), device=device, dtype=dtype)
+    neg_inf = torch.full((), float("-inf"), device=device, dtype=dtype)
+    return torch.where(allow, zero, neg_inf)[None, None, :, :]
+
+
+def build_block_diffusion_flex_mask(seq_len: int, block_size: int, device: torch.device):
+    """Builds a sparse Triton FlexAttention BlockMask for the noisy stream (T x 2T).
+
+    Returns None on CPU/MPS, older PyTorch, non-128-aligned lengths, or if disabled via env.
+    """
+    if (
+        not _HAS_FLEX_ATTN
+        or _FLEX_ATTN_FAILED
+        or device.type != "cuda"
+        or (seq_len % 128) != 0
+        or os.getenv("SENECA_DISABLE_FLEX_ATTN", "0").strip().lower() in ("1", "true", "yes")
+    ):
+        return None
+    t_len = int(seq_len)
+    bsz = int(block_size)
+
+    def _bd_noisy_mod(_b, _h, q_idx, kv_idx):
+        q_blk = q_idx // bsz
+        in_noisy = kv_idx < t_len
+        same_noisy_blk = in_noisy & (q_blk == (kv_idx // bsz))
+        earlier_clean_blk = (~in_noisy) & (((kv_idx - t_len) // bsz) < q_blk)
+        return same_noisy_blk | earlier_clean_blk
+
+    return _create_block_mask(_bd_noisy_mod, B=None, H=None, Q_LEN=t_len, KV_LEN=2 * t_len, device=device)
+
+
+def _block_diffusion_sdpa(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    n_rep: int,
+    use_native_gqa: bool,
+    bd_block_mask=None,
+    bd_noisy_mask: torch.Tensor | None = None,
+    bd_block_size: int = 16,
+) -> torch.Tensor:
+    """Exact split BD3-LM attention for concatenated [noisy (T) | clean (T)] streams.
+
+    1) Clean queries attend ONLY causally to clean keys -> pure FlashAttention-2 (0 mask, 50% FLOPs).
+    2) Noisy queries attend to [same noisy block | earlier clean blocks] -> FlexAttention (O(T) VRAM,
+       skips masked tiles) with automatic Memory-Efficient Attention float-mask fallback.
+    """
+    global _COMPILED_FLEX_ATTN, _FLEX_ATTN_FAILED
+    t_eff = q.shape[2] // 2
+    q_noisy = q[:, :, :t_eff, :].contiguous()
+    q_clean = q[:, :, t_eff:, :].contiguous()
+    k_clean = k[:, :, t_eff:, :].contiguous()
+    v_clean = v[:, :, t_eff:, :].contiguous()
+
+    # 1. Clean stream: pure causal FlashAttention-2 (zero mask overhead!)
+    if use_native_gqa:
+        attn_c = F.scaled_dot_product_attention(q_clean, k_clean, v_clean, is_causal=True, enable_gqa=True)
+    else:
+        kc = k_clean.repeat_interleave(n_rep, dim=1) if n_rep > 1 else k_clean
+        vc = v_clean.repeat_interleave(n_rep, dim=1) if n_rep > 1 else v_clean
+        attn_c = F.scaled_dot_product_attention(q_clean, kc, vc, is_causal=True)
+
+    # 2. Noisy stream: expand KV once so both FlexAttention & Efficient-SDPA avoid GQA-with-mask bugs
+    k_full = k.repeat_interleave(n_rep, dim=1) if n_rep > 1 else k
+    v_full = v.repeat_interleave(n_rep, dim=1) if n_rep > 1 else v
+
+    attn_n = None
+    if bd_block_mask is not None and _HAS_FLEX_ATTN and not _FLEX_ATTN_FAILED:
+        try:
+            is_compiling = hasattr(torch, "compiler") and torch.compiler.is_compiling()
+            if is_compiling:
+                attn_n = _raw_flex_attention(q_noisy, k_full, v_full, block_mask=bd_block_mask)
+            else:
+                if _COMPILED_FLEX_ATTN is None:
+                    _COMPILED_FLEX_ATTN = torch.compile(_raw_flex_attention)
+                attn_n = _COMPILED_FLEX_ATTN(q_noisy, k_full, v_full, block_mask=bd_block_mask)
+        except Exception:
+            _FLEX_ATTN_FAILED = True
+            attn_n = None
+
+    if attn_n is None:
+        n_mask = bd_noisy_mask
+        if n_mask is None or n_mask.dtype != q_noisy.dtype or n_mask.device != q_noisy.device:
+            n_mask = build_block_diffusion_noisy_mask(t_eff, bd_block_size, q_noisy.device, q_noisy.dtype)
+        attn_n = F.scaled_dot_product_attention(q_noisy, k_full, v_full, attn_mask=n_mask, is_causal=False)
+
+    return torch.cat((attn_n, attn_c), dim=2)
+
+
 class GatedDeltaNetAttention(nn.Module):
     """Exact Chunkwise-Parallel Gated DeltaNet (Fast-Weight Online TTT Memory, Yang et al. / Qwen3.5).
 
@@ -688,6 +804,9 @@ class TransformerBlock(nn.Module):
         v0: torch.Tensor | None = None,
         swa_mask: torch.Tensor | None = None,
         return_v: bool = False,
+        bd_block_mask=None,
+        bd_noisy_mask: torch.Tensor | None = None,
+        bd_block_size: int = 0,
     ):
         b, t, c = x.shape
         s1 = self.loop_film_attn[loop_idx] if (self.loop_film_attn is not None and loop_idx >= 0) else None
@@ -709,29 +828,41 @@ class TransformerBlock(nn.Module):
             q = apply_rope(q, cos, sin)
             k = apply_rope(k, cos, sin)
             use_native_gqa = _SDPA_HAS_GQA and self.n_rep > 1
-            if self.n_rep > 1 and not use_native_gqa:
-                k = k.repeat_interleave(self.n_rep, dim=1)
-                v_attn = v.repeat_interleave(self.n_rep, dim=1)
+            if bd_block_size > 0:
+                attn = _block_diffusion_sdpa(
+                    q,
+                    k,
+                    v,
+                    n_rep=self.n_rep,
+                    use_native_gqa=use_native_gqa,
+                    bd_block_mask=bd_block_mask,
+                    bd_noisy_mask=bd_noisy_mask,
+                    bd_block_size=bd_block_size,
+                )
             else:
-                v_attn = v
+                if self.n_rep > 1 and not use_native_gqa:
+                    k = k.repeat_interleave(self.n_rep, dim=1)
+                    v_attn = v.repeat_interleave(self.n_rep, dim=1)
+                else:
+                    v_attn = v
 
-            if swa_mask is not None:
-                mask = swa_mask
-                if use_native_gqa:
-                    attn = F.scaled_dot_product_attention(q, k, v_attn, attn_mask=mask, is_causal=False, enable_gqa=True)
+                if swa_mask is not None:
+                    mask = swa_mask
+                    if use_native_gqa:
+                        attn = F.scaled_dot_product_attention(q, k, v_attn, attn_mask=mask, is_causal=False, enable_gqa=True)
+                    else:
+                        attn = F.scaled_dot_product_attention(q, k, v_attn, attn_mask=mask, is_causal=False)
+                elif self.swa_window > 0 and t > self.swa_window:
+                    mask = build_swa_causal_mask(t, t, self.swa_window, x.device)
+                    if use_native_gqa:
+                        attn = F.scaled_dot_product_attention(q, k, v_attn, attn_mask=mask, is_causal=False, enable_gqa=True)
+                    else:
+                        attn = F.scaled_dot_product_attention(q, k, v_attn, attn_mask=mask, is_causal=False)
                 else:
-                    attn = F.scaled_dot_product_attention(q, k, v_attn, attn_mask=mask, is_causal=False)
-            elif self.swa_window > 0 and t > self.swa_window:
-                mask = build_swa_causal_mask(t, t, self.swa_window, x.device)
-                if use_native_gqa:
-                    attn = F.scaled_dot_product_attention(q, k, v_attn, attn_mask=mask, is_causal=False, enable_gqa=True)
-                else:
-                    attn = F.scaled_dot_product_attention(q, k, v_attn, attn_mask=mask, is_causal=False)
-            else:
-                if use_native_gqa:
-                    attn = F.scaled_dot_product_attention(q, k, v_attn, is_causal=True, enable_gqa=True)
-                else:
-                    attn = F.scaled_dot_product_attention(q, k, v_attn, is_causal=True)
+                    if use_native_gqa:
+                        attn = F.scaled_dot_product_attention(q, k, v_attn, is_causal=True, enable_gqa=True)
+                    else:
+                        attn = F.scaled_dot_product_attention(q, k, v_attn, is_causal=True)
 
             x = x + self.proj(attn.transpose(1, 2).contiguous().view(b, t, c))
 
@@ -794,6 +925,8 @@ class SenecaLoopedLM(nn.Module):
         self._rope_cos: torch.Tensor | None = None
         self._rope_sin: torch.Tensor | None = None
         self._swa_mask_cache: dict[tuple[int, str], torch.Tensor] = {}
+        self._bd_flex_cache: dict[tuple[int, int, str], object] = {}
+        self._bd_noisy_mask_cache: dict[tuple[int, int, str, str], torch.Tensor] = {}
 
         self.apply(self._init_weights)
 
@@ -868,6 +1001,29 @@ class SenecaLoopedLM(nn.Module):
         self._rope_sin = None
         self._rope_len = 0
         self._swa_mask_cache.clear()
+        self._bd_flex_cache.clear()
+        self._bd_noisy_mask_cache.clear()
+
+    def _get_bd_masks(
+        self, seq_len: int, block_size: int, device: torch.device, dtype: torch.dtype
+    ) -> tuple[object | None, torch.Tensor | None]:
+        """Returns cached (flex_block_mask, fallback_float_noisy_mask) for Block-Diffusion attention."""
+        flex_key = (seq_len, block_size, str(device))
+        if flex_key not in self._bd_flex_cache:
+            if len(self._bd_flex_cache) >= 4:
+                self._bd_flex_cache.clear()
+            self._bd_flex_cache[flex_key] = build_block_diffusion_flex_mask(seq_len, block_size, device)
+        bd_flex = None if _FLEX_ATTN_FAILED else self._bd_flex_cache[flex_key]
+        if bd_flex is not None:
+            return bd_flex, None
+        m_key = (seq_len, block_size, str(device), str(dtype))
+        bd_noisy = self._bd_noisy_mask_cache.get(m_key)
+        if bd_noisy is None:
+            if len(self._bd_noisy_mask_cache) >= 4:
+                self._bd_noisy_mask_cache.clear()
+            bd_noisy = build_block_diffusion_noisy_mask(seq_len, block_size, device, dtype)
+            self._bd_noisy_mask_cache[m_key] = bd_noisy
+        return None, bd_noisy
 
     def sample_train_loops(self, rng: random.Random | None = None, max_loops_cap: int | None = None) -> int:
         """Samples variable loop depth for adaptive 1x-5x training (optionally capped in early pretraining)."""
@@ -893,6 +1049,9 @@ class SenecaLoopedLM(nn.Module):
         v0: torch.Tensor | None = None,
         swa_mask: torch.Tensor | None = None,
         layer_idx: int = 0,
+        bd_block_mask=None,
+        bd_noisy_mask: torch.Tensor | None = None,
+        bd_block_size: int = 0,
     ) -> torch.Tensor:
         gc = self.grad_checkpointing
         do_ckpt = False
@@ -902,6 +1061,21 @@ class SenecaLoopedLM(nn.Module):
             else:
                 do_ckpt = True
         if do_ckpt:
+            if bd_block_size > 0:
+                return checkpoint(
+                    blk,
+                    x,
+                    cos,
+                    sin,
+                    loop_idx,
+                    v0,
+                    swa_mask,
+                    False,
+                    bd_block_mask,
+                    bd_noisy_mask,
+                    bd_block_size,
+                    use_reentrant=False,
+                )
             return checkpoint(
                 blk,
                 x,
@@ -912,6 +1086,19 @@ class SenecaLoopedLM(nn.Module):
                 swa_mask,
                 False,
                 use_reentrant=False,
+            )
+        if bd_block_size > 0:
+            return blk(
+                x,
+                cos,
+                sin,
+                loop_idx=loop_idx,
+                v0=v0,
+                swa_mask=swa_mask,
+                return_v=False,
+                bd_block_mask=bd_block_mask,
+                bd_noisy_mask=bd_noisy_mask,
+                bd_block_size=bd_block_size,
             )
         return blk(x, cos, sin, loop_idx=loop_idx, v0=v0, swa_mask=swa_mask, return_v=False)
 
@@ -984,16 +1171,40 @@ class SenecaLoopedLM(nn.Module):
         cos_1, sin_1 = self._get_rope(t_eff, dev)
         cos = torch.cat((cos_1[:, :, :t_eff, :], cos_1[:, :, :t_eff, :]), dim=2)
         sin = torch.cat((sin_1[:, :, :t_eff, :], sin_1[:, :, :t_eff, :]), dim=2)
-        bd_mask = build_block_diffusion_mask(t_eff, blk_sz, dev)
 
         x = self.emb(cat_ids)
+        attn_dtype = torch.get_autocast_dtype("cuda") if (dev.type == "cuda" and torch.is_autocast_enabled("cuda")) else x.dtype
+        bd_flex, bd_noisy = self._get_bd_masks(t_eff, blk_sz, dev, attn_dtype)
         v0 = None
         layer_pos = 0
         for idx, blk in enumerate(self.entry_blocks):
             if idx == 0 and self.cfg.use_value_residual:
-                x, v0 = blk(x, cos, sin, loop_idx=-1, v0=None, swa_mask=bd_mask, return_v=True)
+                x, v0 = blk(
+                    x,
+                    cos,
+                    sin,
+                    loop_idx=-1,
+                    v0=None,
+                    swa_mask=None,
+                    return_v=True,
+                    bd_block_mask=bd_flex,
+                    bd_noisy_mask=bd_noisy,
+                    bd_block_size=blk_sz,
+                )
             else:
-                x = self._run_block(blk, x, cos, sin, loop_idx=-1, v0=v0, swa_mask=bd_mask, layer_idx=layer_pos)
+                x = self._run_block(
+                    blk,
+                    x,
+                    cos,
+                    sin,
+                    loop_idx=-1,
+                    v0=v0,
+                    swa_mask=None,
+                    layer_idx=layer_pos,
+                    bd_block_mask=bd_flex,
+                    bd_noisy_mask=bd_noisy,
+                    bd_block_size=blk_sz,
+                )
             layer_pos += 1
 
         entry_anchor = x
@@ -1004,14 +1215,38 @@ class SenecaLoopedLM(nn.Module):
                 step_in = step_in + 0.15 * entry_anchor
             y = step_in
             for blk in self.core_blocks:
-                y = self._run_block(blk, y, cos, sin, loop_idx=lp, v0=v0, swa_mask=bd_mask, layer_idx=layer_pos)
+                y = self._run_block(
+                    blk,
+                    y,
+                    cos,
+                    sin,
+                    loop_idx=lp,
+                    v0=v0,
+                    swa_mask=None,
+                    layer_idx=layer_pos,
+                    bd_block_mask=bd_flex,
+                    bd_noisy_mask=bd_noisy,
+                    bd_block_size=blk_sz,
+                )
                 layer_pos += 1
             x = x + torch.sigmoid(self.loop_alpha[lp]).to(x.dtype) * (y - step_in)
             if lp == loops - 2:
                 prev_loop_state = x
 
         for blk in self.exit_blocks:
-            x = self._run_block(blk, x, cos, sin, loop_idx=-1, v0=v0, swa_mask=bd_mask, layer_idx=layer_pos)
+            x = self._run_block(
+                blk,
+                x,
+                cos,
+                sin,
+                loop_idx=-1,
+                v0=v0,
+                swa_mask=None,
+                layer_idx=layer_pos,
+                bd_block_mask=bd_flex,
+                bd_noisy_mask=bd_noisy,
+                bd_block_size=blk_sz,
+            )
             layer_pos += 1
 
         h_noisy = self.norm(x[:, :t_eff, :])

@@ -51,7 +51,14 @@ def benchmark_gpu_tok_per_sec(
     """
     device = torch.device(hw.device_str)
     model = model.to(device)
-    if plan.grad_checkpointing and hw.vram_gb >= 28.0 and hw.backend in ("cuda", "rocm") and plan.dtype_name != "float32":
+    is_bd = bool(getattr(model.cfg, "use_block_diffusion", False))
+    if (
+        plan.grad_checkpointing
+        and not is_bd
+        and hw.vram_gb >= 28.0
+        and hw.backend in ("cuda", "rocm")
+        and plan.dtype_name != "float32"
+    ):
         model.grad_checkpointing = "half"
     else:
         model.grad_checkpointing = plan.grad_checkpointing
@@ -60,6 +67,7 @@ def benchmark_gpu_tok_per_sec(
     amp_dtype = {"bfloat16": torch.bfloat16, "float16": torch.float16}.get(plan.dtype_name, torch.float32)
     use_amp = hw.backend in ("cuda", "rocm") and amp_dtype != torch.float32
     seq_len = min(plan.seq_len, model.cfg.context)
+    eff_micro = max(1, plan.micro_batch // 2) if (is_bd and plan.micro_batch >= 2) else plan.micro_batch
 
     model._get_rope(seq_len, device)
     model._get_swa_mask(seq_len, device)
@@ -70,8 +78,8 @@ def benchmark_gpu_tok_per_sec(
         elif hw.backend == "mps" and hasattr(torch, "mps"):
             torch.mps.synchronize()
 
-    x = torch.randint(0, model.cfg.vocab_size, (plan.micro_batch, seq_len), dtype=torch.long, device=device)
-    y = torch.randint(0, model.cfg.vocab_size, (plan.micro_batch, seq_len), dtype=torch.long, device=device)
+    x = torch.randint(0, model.cfg.vocab_size, (eff_micro, seq_len), dtype=torch.long, device=device)
+    y = torch.randint(0, model.cfg.vocab_size, (eff_micro, seq_len), dtype=torch.long, device=device)
 
     def _run_one():
         model.zero_grad(set_to_none=True)
@@ -92,7 +100,7 @@ def benchmark_gpu_tok_per_sec(
             _run_one()
         _sync()
         elapsed = max(1e-3, time.perf_counter() - t0)
-        tokens_total = n_timed * plan.micro_batch * seq_len
+        tokens_total = n_timed * eff_micro * seq_len
         # Discount ~8% for optimizer step + dataloader overhead in real inner rounds
         return round((tokens_total / elapsed) * 0.92, 1)
     finally:
@@ -118,12 +126,23 @@ def train_inner_diloco_round(
     """Executes H local inner steps (Muon+AdamW for v4 / AdamW for legacy) and returns Int8+Zstd delta."""
     device = torch.device(hw.device_str)
     model = model.to(device)
+    is_bd = bool(getattr(model.cfg, "use_block_diffusion", False))
     # With Chunked CE saving ~6 GB VRAM, 32 GB GPUs use selective ("half") checkpointing -> ~25% faster backward!
-    if plan.grad_checkpointing and hw.vram_gb >= 28.0 and hw.backend in ("cuda", "rocm") and plan.dtype_name != "float32":
+    # Block-Diffusion runs 2*T concatenated [noisy | clean] streams, so keep full checkpointing + halved micro_batch.
+    if (
+        plan.grad_checkpointing
+        and not is_bd
+        and hw.vram_gb >= 28.0
+        and hw.backend in ("cuda", "rocm")
+        and plan.dtype_name != "float32"
+    ):
         model.grad_checkpointing = "half"
     else:
         model.grad_checkpointing = plan.grad_checkpointing
     model.train()
+
+    eff_micro_batch = max(1, plan.micro_batch // 2) if (is_bd and plan.micro_batch >= 2) else plan.micro_batch
+    eff_grad_accum = plan.grad_accum * max(1, plan.micro_batch // eff_micro_batch)
 
     start_state = {k: v.detach().float().cpu().clone() for k, v in model.state_dict().items()}
     use_muon = (optimizer_name == "muon") or (optimizer_name == "auto" and bool(model.cfg.use_loop_film))
@@ -200,16 +219,19 @@ def train_inner_diloco_round(
 
     seq_len = min(plan.seq_len, model.cfg.context)
     n_tok = len(tokens)
-    cursor = (start_step * plan.grad_accum * plan.micro_batch * seq_len) % max(1, n_tok - seq_len - 2)
+    cursor = (start_step * eff_grad_accum * eff_micro_batch * seq_len) % max(1, n_tok - seq_len - 2)
 
     # Pre-warm RoPE & SWA caches on device before optional torch.compile (prevents graph breaks)
     model._get_rope(seq_len, device)
     model._get_swa_mask(seq_len, device)
 
     compile_env = os.getenv("SENECA_COMPILE", "auto").strip().lower()
+    # Block-Diffusion already compiles its own Triton FlexAttention kernel inside models.py;
+    # wrapping full blocks in blk.compile() + checkpoint(BlockMask) causes multi-minute Inductor hangs.
     use_compile = (
         hasattr(torch, "compile")
         and os.name != "nt"
+        and not is_bd
         and (
             (compile_env in ("1", "true", "yes") and hw.backend in ("cuda", "rocm"))
             or (compile_env == "auto" and hw.backend == "cuda")
@@ -265,9 +287,9 @@ def train_inner_diloco_round(
         step_loss = 0.0
         step_loops = model.sample_train_loops(loop_rng, max_loops_cap=max_loops_cap) if use_var_loops else model.cfg.n_loops
         step_tokens = 0
-        for _micro_idx in range(plan.grad_accum):
+        for _micro_idx in range(eff_grad_accum):
             xs, ys = [], []
-            for _b in range(plan.micro_batch):
+            for _b in range(eff_micro_batch):
                 if cursor + seq_len + 1 >= n_tok:
                     cursor = 0
                 chunk = tokens[cursor : cursor + seq_len + 1].astype(np.int64)
@@ -283,19 +305,19 @@ def train_inner_diloco_round(
                     _, loss = forward_model(
                         x_t, y_t, n_loops=step_loops, deep_supervision=False, run_mtp=True, return_logits=False
                     )
-                    loss_scaled = loss / plan.grad_accum
+                    loss_scaled = loss / eff_grad_accum
             else:
                 _, loss = forward_model(
                     x_t, y_t, n_loops=step_loops, deep_supervision=False, run_mtp=True, return_logits=False
                 )
-                loss_scaled = loss / plan.grad_accum
+                loss_scaled = loss / eff_grad_accum
 
             if scaler.is_enabled():
                 scaler.scale(loss_scaled).backward()
             else:
                 loss_scaled.backward()
 
-            step_loss += float(loss.detach().item()) / plan.grad_accum
+            step_loss += float(loss.detach().item()) / eff_grad_accum
             step_tokens += int(x_t.numel())
 
         # Short cold-start linear inner warmup prevents uncalibrated AdamW/Muon variance spikes on Steps 1..10
