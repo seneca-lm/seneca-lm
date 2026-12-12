@@ -39,7 +39,6 @@ POLL_SEC = 15
 
 SENECA_X_QUEUE = [
     "seneca-x-e6-deltanet",
-    "seneca-x-e7-engram",
     "seneca-x-e8-deltanet-engram",
     "seneca-x-e9-causal-mor",
 ]
