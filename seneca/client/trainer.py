@@ -231,7 +231,7 @@ def train_inner_diloco_round(
                 # Only skip full DeltaNet block compile on Blackwell (sm_100+/sm_120+ on PyTorch 2.7),
                 # where Inductor hangs unrolling the 64-chunk loop. Ampere/Ada/Hopper (3090/4090/A100/H100)
                 # compile GatedDeltaNetAttention cleanly for ~2x speedup (~9.5k vs ~5k tok/s)!
-                if getattr(blk, "is_deltanet", False) and cc_major >= 10:
+                if (getattr(blk, "use_deltanet", False) or hasattr(blk, "deltanet")) and cc_major >= 10:
                     if hasattr(blk, "mlp") and hasattr(blk.mlp, "compile"):
                         blk.mlp.compile()
                 else:
