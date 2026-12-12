@@ -53,6 +53,36 @@ except Exception:
     _fla_chunk_gated_delta_rule = None
     _HAS_FLA_DELTANET = False
 _FLA_DELTANET_FAILED = False
+_FLA_DELTANET_CHECKED = False
+
+
+def _fla_device_supported(device: torch.device) -> bool:
+    """Guard against C++ MLIR aborts in older Triton on NVIDIA Blackwell (sm_100/sm_120)."""
+    global _FLA_DELTANET_CHECKED, _FLA_DELTANET_FAILED
+    if _FLA_DELTANET_CHECKED:
+        return not _FLA_DELTANET_FAILED
+    _FLA_DELTANET_CHECKED = True
+    try:
+        if device.type != "cuda":
+            _FLA_DELTANET_FAILED = True
+            return False
+        if getattr(torch.version, "hip", None) is None:
+            major, _ = torch.cuda.get_device_capability(device)
+            if major >= 10:
+                import triton
+                parts = []
+                for p in triton.__version__.split("+")[0].split(".")[:3]:
+                    digits = "".join(ch for ch in p if ch.isdigit())
+                    parts.append(int(digits) if digits else 0)
+                while len(parts) < 3:
+                    parts.append(0)
+                if tuple(parts) < (3, 7, 1):
+                    _FLA_DELTANET_FAILED = True
+                    return False
+    except Exception:
+        _FLA_DELTANET_FAILED = True
+        return False
+    return True
 
 
 @torch.compiler.disable
@@ -63,9 +93,9 @@ def _run_fla_gated_delta_rule(
     g: torch.Tensor,
     beta: torch.Tensor,
 ) -> torch.Tensor | None:
-    """Fused Triton Gated DeltaNet kernel (cosine=0.999979 parity with WY solve; ~34x faster on ROCm/CUDA)."""
+    """Fused Triton Gated DeltaNet kernel (cosine=0.99998 parity with WY solve; ~2.5-3x full-model speedup on ROCm/CUDA)."""
     global _FLA_DELTANET_FAILED
-    if not _HAS_FLA_DELTANET or _FLA_DELTANET_FAILED:
+    if not _HAS_FLA_DELTANET or _FLA_DELTANET_FAILED or not _fla_device_supported(q.device):
         return None
     try:
         out, _ = _fla_chunk_gated_delta_rule(q, k, v, g=g, beta=beta, scale=1.0)
