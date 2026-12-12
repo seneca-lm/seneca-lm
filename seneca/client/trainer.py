@@ -14,7 +14,7 @@ import torch
 from seneca.client.autocalib import CalibrationPlan, HardwareProfile
 from seneca.shared.codec import compute_delta, encode_delta_bytes
 from seneca.shared.models import SenecaLoopedLM
-from seneca.shared.optim import build_muon_adamw
+from seneca.shared.optim import CPUOffloadMuonAdamW, build_muon_adamw, prepare_model_for_low_vram
 
 
 @dataclass
@@ -125,28 +125,44 @@ def train_inner_diloco_round(
 ) -> InnerTrainResult:
     """Executes H local inner steps (Muon+AdamW for v4 / AdamW for legacy) and returns Int8+Zstd delta."""
     device = torch.device(hw.device_str)
-    model = model.to(device)
+    low_vram_env = os.getenv("SENECA_LOW_VRAM", "0").strip().lower()
+    use_low_vram = (
+        hw.backend in ("cuda", "rocm")
+        and plan.dtype_name == "bfloat16"
+        and (low_vram_env in ("1", "true", "yes") or (low_vram_env == "auto" and hw.vram_gb <= 10.0))
+    )
     is_bd = bool(getattr(model.cfg, "use_block_diffusion", False))
-    # With Chunked CE saving ~6 GB VRAM, 32 GB GPUs use selective ("half") checkpointing -> ~25% faster backward!
-    # Block-Diffusion runs 2*T concatenated [noisy | clean] streams, so keep full checkpointing + halved micro_batch.
-    if (
-        plan.grad_checkpointing
-        and not is_bd
-        and hw.vram_gb >= 28.0
-        and hw.backend in ("cuda", "rocm")
-        and plan.dtype_name != "float32"
-    ):
-        model.grad_checkpointing = "half"
-    else:
-        model.grad_checkpointing = plan.grad_checkpointing
-    model.train()
-
-    eff_micro_batch = max(1, plan.micro_batch // 2) if (is_bd and plan.micro_batch >= 2) else plan.micro_batch
-    eff_grad_accum = plan.grad_accum * max(1, plan.micro_batch // eff_micro_batch)
 
     start_state = {k: v.detach().float().cpu().clone() for k, v in model.state_dict().items()}
+    if use_low_vram:
+        prepare_model_for_low_vram(model, device, weight_dtype=torch.bfloat16)
+        model.grad_checkpointing = True
+        eff_micro_batch = 1
+        eff_grad_accum = max(1, plan.grad_accum * plan.micro_batch)
+    else:
+        model = model.to(device)
+        # With Chunked CE saving ~6 GB VRAM, 32 GB GPUs use selective ("half") checkpointing -> ~25% faster backward!
+        # Block-Diffusion runs 2*T concatenated [noisy | clean] streams, so keep full checkpointing + halved micro_batch.
+        if (
+            plan.grad_checkpointing
+            and not is_bd
+            and hw.vram_gb >= 28.0
+            and hw.backend in ("cuda", "rocm")
+            and plan.dtype_name != "float32"
+        ):
+            model.grad_checkpointing = "half"
+        else:
+            model.grad_checkpointing = plan.grad_checkpointing
+        eff_micro_batch = max(1, plan.micro_batch // 2) if (is_bd and plan.micro_batch >= 2) else plan.micro_batch
+        eff_grad_accum = plan.grad_accum * max(1, plan.micro_batch // eff_micro_batch)
+    model.train()
+
     use_muon = (optimizer_name == "muon") or (optimizer_name == "auto" and bool(model.cfg.use_loop_film))
-    if use_muon:
+    if use_low_vram:
+        optimizer = CPUOffloadMuonAdamW(
+            model, adamw_lr=inner_lr, weight_decay=weight_decay, compute_device=device
+        )
+    elif use_muon:
         optimizer = build_muon_adamw(model, adamw_lr=inner_lr, weight_decay=weight_decay)
     else:
         decay_p, nodecay_p = [], []
@@ -185,10 +201,12 @@ def train_inner_diloco_round(
             for p in group["params"]:
                 pname = param_by_id.get(id(p))
                 if pname and pname in warm_cache and tuple(warm_cache[pname].shape) == tuple(p.shape):
-                    st = optimizer.state[p]
-                    st["step"] = warm_step if use_muon else torch.tensor(float(warm_step))
-                    st["exp_avg"] = torch.zeros_like(p)
-                    st["exp_avg_sq"] = (warm_cache[pname].to(device=p.device, dtype=p.dtype) * corr).clone()
+                    st = optimizer.state.setdefault(p, {}) if isinstance(optimizer, CPUOffloadMuonAdamW) else optimizer.state[p]
+                    target_dev = torch.device("cpu") if use_low_vram else p.device
+                    target_dt = torch.float32 if use_low_vram else p.dtype
+                    st["step"] = warm_step if (use_muon or use_low_vram) else torch.tensor(float(warm_step))
+                    st["exp_avg"] = torch.zeros(p.shape, device=target_dev, dtype=target_dt)
+                    st["exp_avg_sq"] = (warm_cache[pname].to(device=target_dev, dtype=target_dt) * corr).clone()
                     restored += 1
         warm_started = restored > 0
 
@@ -326,7 +344,10 @@ def train_inner_diloco_round(
             for pg, blr in zip(optimizer.param_groups, base_lrs):
                 pg["lr"] = blr * lr_mult
 
-        if scaler.is_enabled():
+        if use_low_vram:
+            optimizer.clip_grad_norm_(1.0)
+            optimizer.step()
+        elif scaler.is_enabled():
             scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             scaler.step(optimizer)
@@ -384,7 +405,12 @@ def train_inner_diloco_round(
     mean_loss = loss_sum / max(1, steps_done - start_step)
     tok_s = tokens_done / elapsed
 
-    delta = compute_delta(start_state, model.state_dict())
+    if isinstance(optimizer, CPUOffloadMuonAdamW):
+        end_state = optimizer.export_fp32_state_dict()
+        optimizer.remove_hooks()
+    else:
+        end_state = model.state_dict()
+    delta = compute_delta(start_state, end_state)
     blob, sha256 = encode_delta_bytes(delta)
     return InnerTrainResult(
         delta_bytes=blob,
