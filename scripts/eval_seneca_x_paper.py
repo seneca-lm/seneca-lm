@@ -97,7 +97,7 @@ def eval_per_domain_ppl(model: torch.nn.Module, is_block_diff: bool = False) -> 
                 if L < 16:
                     continue
                 x, y = x[:, :L], y[:, :L]
-            _, loss = model(x, y)
+            _, loss = model(x, y, deep_supervision=False, run_mtp=False, return_logits=False)
             lv = float(loss.item())
             if math.isfinite(lv):
                 total_loss += lv * x.size(1)
@@ -107,7 +107,7 @@ def eval_per_domain_ppl(model: torch.nn.Module, is_block_diff: bool = False) -> 
         return round(math.exp(min(20.0, total_loss / total_n)), 3)
 
     res: dict[str, Any] = {
-        "objective": "block_diffusion_nll" if is_block_diff else "autoregressive_ce",
+        "objective": "block_diffusion_nll" if is_block_diff else "autoregressive_pure_ce",
         "ctx_512": {},
         "ctx_2048": {},
         "ctx_4096": {},
@@ -118,16 +118,16 @@ def eval_per_domain_ppl(model: torch.nn.Module, is_block_diff: bool = False) -> 
         seqs = [_domain_block(d_idx, c)[:513] for c in range(16)]
         res["ctx_512"][dom] = _eval_seqs(seqs)
 
-    # 2. 2048 ctx (8 full 2048-token blocks per domain = 16,384 tokens/domain)
+    # 2. 2048 ctx (16 full 2048-token blocks per domain = 32,768 tokens/domain -> 163,840 tokens total)
     for d_idx, dom in enumerate(domains):
-        seqs = [_domain_block(d_idx, c) for c in range(8)]
+        seqs = [_domain_block(d_idx, c) for c in range(16)]
         res["ctx_2048"][dom] = _eval_seqs(seqs)
 
-    # 3. 4096 ctx on long4k (4 pairs of consecutive 2048-token long4k blocks = 16,384 tokens)
+    # 3. 4096 ctx on long4k (12 pairs of consecutive 2048-token long4k blocks = 49,152 tokens)
     long_idx = domains.index("long4k") if "long4k" in domains else 0
     long_seqs = [
         np.concatenate([_domain_block(long_idx, c * 2), _domain_block(long_idx, c * 2 + 1)])[:4096]
-        for c in range(4)
+        for c in range(12)
     ]
     t0 = time.perf_counter()
     res["ctx_4096"]["long4k"] = _eval_seqs(long_seqs)
@@ -334,7 +334,7 @@ def main() -> int:
     model.eval()
 
     total_p = sum(p.numel() for p in model.parameters())
-    emb_p = sum(p.numel() for n, p in model.named_parameters() if "tok_emb" in n)
+    emb_p = sum(p.numel() for n, p in model.named_parameters() if n.startswith("emb.") or "tok_emb" in n or "embed" in n)
     engram_p = sum(p.numel() for n, p in model.named_parameters() if "engram" in n)
     param_breakdown = {
         "total": total_p,
@@ -345,17 +345,45 @@ def main() -> int:
         "non_embedding_m": round((total_p - emb_p) / 1e6, 2),
     }
 
+    is_bd = bool(getattr(cfg, "use_block_diffusion", False))
     print(f"[PaperEval] Params: {param_breakdown}", flush=True)
-    print("[PaperEval] Evaluating 5-domain holdout PPL (512 / 2048 / 4096 ctx) ...", flush=True)
-    domain_ppl = eval_per_domain_ppl(model, is_block_diff=cfg.is_block_diffusion)
+
+    # Mandatory Architecture Integrity Checks (Causality + Engram Gradient/Activation Health)
+    integrity_checks: dict[str, Any] = {}
+    with torch.no_grad():
+        gen = torch.Generator(device="cpu").manual_seed(2026)
+        prefix = torch.randint(10, cfg.vocab_size - 10, (1, 128), generator=gen)
+        s1 = torch.cat([prefix, torch.randint(10, cfg.vocab_size - 10, (1, 128), generator=gen)], dim=1)
+        s2 = torch.cat([prefix, torch.randint(10, cfg.vocab_size - 10, (1, 128), generator=gen)], dim=1)
+        l1, _ = model(s1, targets=None)
+        l2, _ = model(s2, targets=None)
+        leak = float((l1[:, :128, :] - l2[:, :128, :]).abs().max().item())
+        integrity_checks["prefix_invariance_max_diff"] = round(leak, 6)
+        integrity_checks["strictly_causal"] = bool(leak < 1e-4)
+        if model.engram is not None:
+            g_abs = float(model.engram.gate.detach().abs().max().item())
+            p_abs = float(model.engram.proj.weight.detach().abs().max().item())
+            saved_gate = model.engram.gate.detach().clone()
+            model.engram.gate.zero_()
+            l1_no_eng, _ = model(s1, targets=None)
+            model.engram.gate.copy_(saved_gate)
+            abl_diff = float((l1 - l1_no_eng).abs().max().item())
+            integrity_checks["engram_gate_abs"] = round(g_abs, 6)
+            integrity_checks["engram_proj_max_abs"] = round(p_abs, 6)
+            integrity_checks["engram_ablation_max_logit_diff"] = round(abl_diff, 6)
+            integrity_checks["engram_active"] = bool(g_abs > 1e-6 and abl_diff > 1e-5)
+    print(f"[PaperEval] Integrity checks: {integrity_checks}", flush=True)
+
+    print("[PaperEval] Evaluating 5-domain holdout PPL (512 / 2048 / 4096 ctx, pure exp(CE)) ...", flush=True)
+    domain_ppl = eval_per_domain_ppl(model, is_block_diff=is_bd)
     print(f"[PaperEval] Domain PPL done: 512={domain_ppl.get('ctx_512_geom_mean')} | 2048={domain_ppl.get('ctx_2048_geom_mean')} | 4096_long={domain_ppl.get('ctx_4096')}", flush=True)
 
-    samples = generate_paper_samples(model, is_block_diff=cfg.is_block_diffusion)
+    samples = generate_paper_samples(model, is_block_diff=is_bd)
     del model, sd
     gc.collect()
 
     bench_res = None
-    if not args.skip_benchmarks and not cfg.is_block_diffusion:
+    if not args.skip_benchmarks and not is_bd:
         print(f"[PaperEval] Running 6-suite zero-shot benchmarks (n={args.n_samples}) ...", flush=True)
         try:
             from seneca.tools.eval_benchmarks import evaluate_checkpoint_benchmarks
@@ -405,6 +433,7 @@ def main() -> int:
         "latest_val_ppl": run["latest_val_ppl"],
         "wall_clock_sec": db_info["wall_clock_sec"],
         "round_count": db_info["round_count"],
+        "integrity_checks": integrity_checks,
         "domain_ppl": domain_ppl,
         "benchmarks": bench_res,
         "heterogeneous_gpu_stats": db_info["heterogeneous_gpu_stats"],

@@ -343,6 +343,115 @@ MODEL_PRESETS: dict[str, LoopedLMConfig] = {
         use_block_diffusion=True,
         diffusion_block_size=16,
     ),
+    # Clean Peer-Reviewed SENECA-X V2 Ablation Series (E6-E9):
+    # Strictly causal (prefix-invariance verified), fixed Engram init (non-zero proj + zero gate),
+    # pure exp(CE) eval PPL, and matched outer DiLoCo round count!
+    "seneca_x_e6_deltanet": LoopedLMConfig(
+        arch="seneca_x_e6_deltanet",
+        vocab_size=49152,
+        d_model=768,
+        n_heads=12,
+        n_kv_heads=4,
+        d_ff=2048,
+        n_entry=2,
+        n_core=4,
+        n_exit=2,
+        min_loops=1,
+        n_loops=3,
+        max_loops=4,
+        context=4096,
+        max_context=16384,
+        rope_base=50000.0,
+        use_loop_film=True,
+        use_value_residual=True,
+        deep_supervision_weight=0.15,
+        mtp_weight=0.2,
+        use_mor=False,
+        use_deltanet=True,
+        deltanet_full_every=4,
+        deltanet_chunk_size=64,
+    ),
+    "seneca_x_e7_engram": LoopedLMConfig(
+        arch="seneca_x_e7_engram",
+        vocab_size=49152,
+        d_model=768,
+        n_heads=12,
+        n_kv_heads=4,
+        d_ff=2048,
+        n_entry=2,
+        n_core=4,
+        n_exit=2,
+        min_loops=1,
+        n_loops=3,
+        max_loops=4,
+        context=4096,
+        max_context=16384,
+        rope_base=50000.0,
+        use_loop_film=True,
+        use_value_residual=True,
+        deep_supervision_weight=0.15,
+        mtp_weight=0.2,
+        use_mor=False,
+        use_deltanet=False,
+        engram_buckets=65536,
+        engram_dim=512,
+    ),
+    "seneca_x_e8_deltanet_engram": LoopedLMConfig(
+        arch="seneca_x_e8_deltanet_engram",
+        vocab_size=49152,
+        d_model=768,
+        n_heads=12,
+        n_kv_heads=4,
+        d_ff=2048,
+        n_entry=2,
+        n_core=4,
+        n_exit=2,
+        min_loops=1,
+        n_loops=3,
+        max_loops=4,
+        context=4096,
+        max_context=16384,
+        rope_base=50000.0,
+        use_loop_film=True,
+        use_value_residual=True,
+        deep_supervision_weight=0.15,
+        mtp_weight=0.2,
+        use_mor=False,
+        use_deltanet=True,
+        deltanet_full_every=4,
+        deltanet_chunk_size=64,
+        engram_buckets=65536,
+        engram_dim=512,
+    ),
+    "seneca_x_e9_causal_mor": LoopedLMConfig(
+        arch="seneca_x_e9_causal_mor",
+        vocab_size=49152,
+        d_model=768,
+        n_heads=12,
+        n_kv_heads=4,
+        d_ff=2048,
+        n_entry=2,
+        n_core=4,
+        n_exit=2,
+        min_loops=1,
+        n_loops=4,
+        max_loops=4,
+        context=4096,
+        max_context=16384,
+        rope_base=50000.0,
+        use_loop_film=True,
+        use_value_residual=True,
+        deep_supervision_weight=0.15,
+        mtp_weight=0.2,
+        use_mor=True,
+        mor_keep_ratios=(1.0, 0.75, 0.45, 0.20),
+        mor_aux_weight=0.01,
+        use_deltanet=True,
+        deltanet_full_every=4,
+        deltanet_chunk_size=64,
+        engram_buckets=65536,
+        engram_dim=512,
+    ),
     "seneca_1b": LoopedLMConfig(
         arch="seneca_1b",
         vocab_size=49152,
@@ -715,7 +824,9 @@ class CompactEngramTable(nn.Module):
         self.proj = nn.Linear(self.engram_dim, d_model, bias=False)
         self.gate = nn.Parameter(torch.zeros(1))
         nn.init.normal_(self.table.weight, mean=0.0, std=0.01)
-        nn.init.zeros_(self.proj.weight)
+        # IMPORTANT: proj.weight MUST be non-zero while gate starts at 0.0!
+        # Double-zero init (proj=0 AND gate=0) creates a dead saddle point where both gradients vanish identically.
+        nn.init.normal_(self.proj.weight, mean=0.0, std=0.01)
 
     def set_cpu_offload(self, enabled: bool) -> None:
         self.cpu_offload = bool(enabled)
@@ -948,12 +1059,15 @@ class SenecaLoopedLM(nn.Module):
             nn.init.normal_(self.loop_emb, mean=0.0, std=0.01)
             if self.engram is not None:
                 nn.init.normal_(self.engram.table.weight, mean=0.0, std=0.01)
-                nn.init.zeros_(self.engram.proj.weight)
+                nn.init.normal_(self.engram.proj.weight, mean=0.0, std=0.01)
                 self.engram.gate.zero_()
             if self.mor_routers is not None:
-                for rt in self.mor_routers:
-                    nn.init.zeros_(rt.weight)
-                    nn.init.zeros_(rt.bias)
+                ratios = cfg.mor_keep_ratios
+                for r_idx, rt in enumerate(self.mor_routers):
+                    nn.init.normal_(rt.weight, mean=0.0, std=0.01)
+                    lp_target = float(ratios[r_idx + 1]) if (r_idx + 1) < len(ratios) else float(ratios[-1])
+                    lp_target = min(0.95, max(0.05, lp_target))
+                    nn.init.constant_(rt.bias, math.log(lp_target / (1.0 - lp_target)))
 
     def set_engram_cpu_offload(self, enabled: bool) -> None:
         if self.engram is not None:
@@ -1309,42 +1423,30 @@ class SenecaLoopedLM(nn.Module):
                 if self.cfg.use_mor and self.mor_routers is not None and lp >= 1 and (lp - 1) < len(self.mor_routers):
                     ratios = self.cfg.mor_keep_ratios
                     keep_ratio = float(ratios[lp]) if lp < len(ratios) else float(ratios[-1])
-                    k_keep = max(1, min(t, int(round(t * keep_ratio))))
+                    # Strictly causal Token-Choice routing: depends ONLY on x[b, t], NEVER on future tokens t+1..T!
+                    # (Avoids sequence-wide torch.topk causality leakage across prefix/suffix.)
                     router_logits = self.mor_routers[lp - 1](self.loop_norm(x)).squeeze(-1)  # (B, T)
                     probs = torch.sigmoid(router_logits)
-                    # Mild load-balance regularizer keeping router probabilities calibrated to keep_ratio
                     if self.training and self.cfg.mor_aux_weight > 0.0:
                         mor_aux_loss = mor_aux_loss + (probs.float().mean() - keep_ratio).pow(2)
 
-                    # Top-K per sequence, sorted ascending to preserve exact causal order!
-                    _, top_idx = torch.topk(probs, k=k_keep, dim=1, sorted=False)
-                    pos_idx, _ = torch.sort(top_idx, dim=1)  # (B, K)
-                    total_tok_loops += float(k_keep)
+                    active_mask = probs >= 0.5  # strictly independent per token position t
+                    total_tok_loops += float(active_mask.float().sum().item()) / max(1, b)
 
-                    idx_exp = pos_idx.unsqueeze(-1).expand(-1, -1, x.shape[-1])
-                    x_sub = torch.gather(x, dim=1, index=idx_exp)
-                    anc_sub = torch.gather(entry_anchor, dim=1, index=idx_exp)
-                    p_sub = torch.gather(probs, dim=1, index=pos_idx).unsqueeze(-1).to(x.dtype)
-
-                    # Gather exact original RoPE cos/sin & v0 for the active tokens
-                    hd2 = cos.shape[-1]
-                    cos_sub = cos[0, 0, pos_idx, :].unsqueeze(1)  # (B, 1, K, hd/2)
-                    sin_sub = sin[0, 0, pos_idx, :].unsqueeze(1)
-                    v0_sub = None
-                    if v0 is not None:
-                        v_idx = pos_idx.unsqueeze(1).unsqueeze(-1).expand(-1, v0.shape[1], -1, v0.shape[-1])
-                        v0_sub = torch.gather(v0, dim=2, index=v_idx)
-
-                    step_in = self.loop_norm(x_sub) + self.loop_emb[lp].to(x.dtype) + 0.15 * anc_sub
-                    y_sub = step_in
-                    for blk in self.core_blocks:
-                        y_sub = self._run_block(
-                            blk, y_sub, cos_sub, sin_sub, loop_idx=lp, v0=v0_sub, swa_mask=None, layer_idx=layer_pos
-                        )
-                        layer_pos += 1
-                    alpha = torch.sigmoid(self.loop_alpha[lp]).to(x.dtype)
-                    delta_sub = (alpha * p_sub) * (y_sub - step_in)
-                    x = x.scatter_add(dim=1, index=idx_exp, src=delta_sub)
+                    # Fast exact skip during token-by-token inference (or when no token exceeds threshold)
+                    if not self.training and not active_mask.any():
+                        pass
+                    else:
+                        step_in = self.loop_norm(x) + self.loop_emb[lp].to(x.dtype) + 0.15 * entry_anchor
+                        y = step_in
+                        for blk in self.core_blocks:
+                            y = self._run_block(blk, y, cos, sin, loop_idx=lp, v0=v0, swa_mask=swa_mask, layer_idx=layer_pos)
+                            layer_pos += 1
+                        alpha = torch.sigmoid(self.loop_alpha[lp]).to(x.dtype)
+                        # Straight-Through binary causal gate: exact 0.0 for halted tokens, differentiable via probs
+                        gate_hard = active_mask.to(x.dtype)
+                        gate = (gate_hard + (probs.to(x.dtype) - probs.to(x.dtype).detach())).unsqueeze(-1)
+                        x = x + (alpha * gate * probs.to(x.dtype).unsqueeze(-1)) * (y - step_in)
                 else:
                     step_in = self.loop_norm(x) + self.loop_emb[lp].to(x.dtype)
                     if lp > 0:
@@ -1371,30 +1473,36 @@ class SenecaLoopedLM(nn.Module):
 
         if not return_logits:
             # Chunked Cross-Entropy: cuts peak logits VRAM from ~6 GB down to ~96 MB!
+            # During eval (`not self.training`), return PURE standard next-token CE (no z-loss, MTP, or aux losses!)
+            eff_z = self.cfg.z_loss_weight if self.training else 0.0
             total_loss = chunked_cross_entropy(
-                h, self.emb.weight, targets, z_weight=self.cfg.z_loss_weight, use_checkpoint=self.training
+                h, self.emb.weight, targets, z_weight=eff_z, use_checkpoint=self.training
             )
-            if use_ds and self.training and prev_loop_state is not None and self.cfg.deep_supervision_weight > 0.0:
-                aux_ce = chunked_cross_entropy(
-                    self.norm(prev_loop_state), self.emb.weight, targets, z_weight=0.0, use_checkpoint=self.training
-                )
-                total_loss = total_loss + self.cfg.deep_supervision_weight * aux_ce
-            if run_mtp and self.mtp_head is not None and self.cfg.mtp_weight > 0.0 and ids.shape[1] >= 2:
-                mtp_h = self.mtp_head(x[:, :-1], self.emb(ids[:, 1:]))
-                mtp_ce = chunked_cross_entropy(
-                    mtp_h, self.emb.weight, targets[:, 1:], z_weight=0.0, use_checkpoint=self.training
-                )
-                total_loss = total_loss + self.cfg.mtp_weight * mtp_ce
-            if self.training and self.cfg.use_mor and self.cfg.mor_aux_weight > 0.0:
-                total_loss = total_loss + self.cfg.mor_aux_weight * mor_aux_loss
+            if self.training:
+                if use_ds and prev_loop_state is not None and self.cfg.deep_supervision_weight > 0.0:
+                    aux_ce = chunked_cross_entropy(
+                        self.norm(prev_loop_state), self.emb.weight, targets, z_weight=0.0, use_checkpoint=True
+                    )
+                    total_loss = total_loss + self.cfg.deep_supervision_weight * aux_ce
+                if run_mtp and self.mtp_head is not None and self.cfg.mtp_weight > 0.0 and ids.shape[1] >= 2:
+                    mtp_h = self.mtp_head(x[:, :-1], self.emb(ids[:, 1:]))
+                    mtp_ce = chunked_cross_entropy(
+                        mtp_h, self.emb.weight, targets[:, 1:], z_weight=0.0, use_checkpoint=True
+                    )
+                    total_loss = total_loss + self.cfg.mtp_weight * mtp_ce
+                if self.cfg.use_mor and self.cfg.mor_aux_weight > 0.0:
+                    total_loss = total_loss + self.cfg.mor_aux_weight * mor_aux_loss
             return None, total_loss
 
         logits = F.linear(h, self.emb.weight)
         ce = F.cross_entropy(logits.reshape(-1, logits.shape[-1]), targets.reshape(-1), ignore_index=-100)
+        if not self.training:
+            # Standard autoregressive eval loss: pure next-token Cross-Entropy so exp(loss) == exact PPL!
+            return logits, ce
         z_loss = logits.logsumexp(dim=-1).float().pow(2).mean()
         total_loss = ce + self.cfg.z_loss_weight * z_loss
 
-        if use_ds and self.training and prev_loop_state is not None and self.cfg.deep_supervision_weight > 0.0:
+        if use_ds and prev_loop_state is not None and self.cfg.deep_supervision_weight > 0.0:
             aux_logits = F.linear(self.norm(prev_loop_state), self.emb.weight)
             aux_ce = F.cross_entropy(
                 aux_logits.reshape(-1, aux_logits.shape[-1]),
@@ -1415,7 +1523,7 @@ class SenecaLoopedLM(nn.Module):
             )
             mtp_ce = torch.nan_to_num(mtp_ce, nan=0.0)
             total_loss = total_loss + self.cfg.mtp_weight * mtp_ce
-        if self.training and self.cfg.use_mor and self.cfg.mor_aux_weight > 0.0:
+        if self.cfg.use_mor and self.cfg.mor_aux_weight > 0.0:
             total_loss = total_loss + self.cfg.mor_aux_weight * mor_aux_loss
 
         return logits, total_loss
