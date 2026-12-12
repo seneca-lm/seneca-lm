@@ -348,25 +348,38 @@
     metric: "ppl",    // ppl | loss
     scale: "log",     // log | lin
     skipEarly: true,  // zoom >100M tokens for crisp convergence view
-    hidden: new Set(),
+    hidden: new Set([
+      "seneca-x-e2-mor",
+      "seneca-x-e3-deltanet",
+      "seneca-x-e4-engram",
+      "seneca-x-e5-blockdiff",
+    ]),
   };
 
   const RUN_COLORS = {
     "seneca-x-e0-dense": "#94a3b8",
     "seneca-x-e1-looped": "#34d399",
+    "seneca-x-e6-deltanet": "#f59e0b",
+    "seneca-x-e7-engram": "#38bdf8",
+    "seneca-x-e8-deltanet-engram": "#c084fc",
+    "seneca-x-e9-causal-mor": "#fb7185",
     "seneca-x-e2-mor": "#60a5fa",
-    "seneca-x-e3-deltanet": "#f59e0b",
-    "seneca-x-e4-engram": "#c084fc",
+    "seneca-x-e3-deltanet": "#d97706",
+    "seneca-x-e4-engram": "#a855f7",
     "seneca-x-e5-blockdiff": "#f472b6",
   };
 
   const RUN_SHORT = {
     "seneca-x-e0-dense": "E0 Dense (140M)",
     "seneca-x-e1-looped": "E1 Looped 3× (89M)",
-    "seneca-x-e2-mor": "E2 MoR 1–4× (89M)",
-    "seneca-x-e3-deltanet": "E3 DeltaNet+MoR (93M)",
-    "seneca-x-e4-engram": "E4 +Engram (127M)",
-    "seneca-x-e5-blockdiff": "E5 BlockDiff (88M)",
+    "seneca-x-e6-deltanet": "E6 DeltaNet (93M)",
+    "seneca-x-e7-engram": "E7 +Engram (123M)",
+    "seneca-x-e8-deltanet-engram": "E8 DeltaNet+Engram (127M)",
+    "seneca-x-e9-causal-mor": "E9 +Causal MoR (127M)",
+    "seneca-x-e2-mor": "E2 MoR V1 (89M)",
+    "seneca-x-e3-deltanet": "E3 DeltaNet V1 (93M)",
+    "seneca-x-e4-engram": "E4 Engram V1 (127M)",
+    "seneca-x-e5-blockdiff": "E5 BlockDiff V1 (88M)",
   };
 
   let compareDataCache = null;
