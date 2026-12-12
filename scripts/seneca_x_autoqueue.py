@@ -38,12 +38,10 @@ EVAL_SCRIPT = Path(__file__).resolve().with_name("eval_seneca_x_paper.py")
 POLL_SEC = 15
 
 SENECA_X_QUEUE = [
-    "seneca-x-e0-dense",
-    "seneca-x-e1-looped",
-    "seneca-x-e2-mor",
-    "seneca-x-e3-deltanet",
-    "seneca-x-e4-engram",
-    "seneca-x-e5-blockdiff",
+    "seneca-x-e6-deltanet",
+    "seneca-x-e7-engram",
+    "seneca-x-e8-deltanet-engram",
+    "seneca-x-e9-causal-mor",
 ]
 
 
