@@ -15,6 +15,7 @@ class RunManifest(BaseModel):
     dataset_name: str = "seneca-open-corpus-v1"
     target_tokens: int = 50_000_000_000
     # DiLoCo inner/outer hyperparameters
+    optimizer: Literal["muon", "adamw", "auto"] = "muon"
     inner_steps: int = 250
     inner_lr: float = 3e-4
     inner_weight_decay: float = 0.05

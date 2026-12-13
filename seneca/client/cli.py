@@ -9,6 +9,7 @@ Commands:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -24,7 +25,7 @@ import numpy as np
 import torch
 
 from seneca.aggregator.outer_opt import OuterNesterovOptimizer
-from seneca.client.autocalib import calibrate_for_vram, detect_hardware
+from seneca.client.autocalib import calibrate_for_vram, detect_hardware, resolve_dtype_name
 from seneca.client.idle_watch import is_machine_idle
 from seneca.client.telemetry import (
     build_github_issue_url,
@@ -34,7 +35,12 @@ from seneca.client.telemetry import (
     save_crash_report,
     submit_report,
 )
-from seneca.client.trainer import benchmark_gpu_tok_per_sec, load_token_shard, train_inner_diloco_round
+from seneca.client.trainer import (
+    benchmark_gpu_tok_per_sec,
+    load_token_shard,
+    resolve_low_vram,
+    train_inner_diloco_round,
+)
 from seneca.shared.models import build_model
 
 
@@ -229,17 +235,40 @@ def _try_hf_checkpoint_pull(dest: Path, label: str = "") -> int:
         return 0
 
 
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(4 * 1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def _download_cached_file(
     client: httpx.Client,
     url: str,
     dest: Path,
     min_bytes: int = 33,
     label: str = "",
+    expected_sha256: str = "",
+    max_retries: int = 3,
 ) -> tuple[bool, int]:
-    """Downloads `url` into `dest` atomically with a global single-flight lock so multi-GPU pods
-    only transfer one file at a time (trying HF 10 Gbps mirror first, then Coordinator HTTPS)."""
+    """Downloads `url` into `dest` atomically with a global single-flight lock, retries with backoff,
+    and mandatory SHA-256 verification whenever `expected_sha256` is provided."""
+    exp_sha = (expected_sha256 or "").strip().lower()
+
+    def _valid(p: Path) -> bool:
+        if not p.is_file() or p.stat().st_size < min_bytes:
+            return False
+        if exp_sha and _file_sha256(p) != exp_sha:
+            p.unlink(missing_ok=True)
+            return False
+        return True
+
     dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.is_file() and dest.stat().st_size >= min_bytes:
+    if _valid(dest):
         return True, dest.stat().st_size
     lock_path = dest.parent / "_download_singleflight.lock"
     lock_fh = None
@@ -250,64 +279,80 @@ def _download_cached_file(
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
         except Exception:
             lock_fh = None
-        if dest.is_file() and dest.stat().st_size >= min_bytes:
+        if _valid(dest):
             return True, dest.stat().st_size
         hf_bytes = _try_hf_checkpoint_pull(dest, label=label)
-        if hf_bytes >= min_bytes:
-            return False, hf_bytes
-        tmp = dest.with_suffix(dest.suffix + f".tmp.{os.getpid()}")
-        t0 = time.perf_counter()
-        last_log = t0
+        if hf_bytes >= min_bytes and _valid(dest):
+            return False, dest.stat().st_size
+        elif hf_bytes > 0 and exp_sha:
+            print(f"[SENECA] HF mirror SHA-256 mismatch for {label or dest.name} — falling back to Coordinator HTTPS.", flush=True)
+
         req_headers = {"X-Accept-Zstd": "1"} if dest.suffix == ".safetensors" else {}
-        with client.stream("GET", url, headers=req_headers) as resp:
-            if resp.status_code != 200:
-                return False, 0
-            is_zstd = resp.headers.get("x-content-zstd") == "1"
-            total_expected = int(resp.headers.get("content-length") or 0)
-            wire_bytes = 0
-            with open(tmp, "wb") as out:
-                if is_zstd:
-                    import zstandard as zstd
-                    dctx = zstd.ZstdDecompressor()
-                    writer = dctx.stream_writer(out, closefd=False)
-                    try:
-                        for chunk in resp.iter_bytes(chunk_size=1024 * 1024):
-                            if chunk:
-                                writer.write(chunk)
-                                wire_bytes += len(chunk)
-                                now = time.perf_counter()
-                                if label and (now - last_log) >= 5.0:
-                                    mb = wire_bytes / (1024**2)
-                                    spd = mb / max(0.1, now - t0)
-                                    if total_expected > 0:
-                                        exp_mb = total_expected / (1024**2)
-                                        print(f"[SENECA] Downloading {label} (zstd): {mb:.1f} / {exp_mb:.1f} MB ({spd:.1f} MB/s)", flush=True)
-                                    else:
-                                        print(f"[SENECA] Downloading {label} (zstd): {mb:.1f} MB ({spd:.1f} MB/s)", flush=True)
-                                    last_log = now
-                        writer.flush()
-                    finally:
-                        writer.close()
-                else:
-                    for chunk in resp.iter_bytes(chunk_size=1024 * 1024):
-                        if chunk:
-                            out.write(chunk)
-                            wire_bytes += len(chunk)
-                            now = time.perf_counter()
-                            if label and (now - last_log) >= 5.0:
-                                mb = wire_bytes / (1024**2)
-                                spd = mb / max(0.1, now - t0)
-                                if total_expected > 0:
-                                    exp_mb = total_expected / (1024**2)
-                                    print(f"[SENECA] Downloading {label}: {mb:.1f} / {exp_mb:.1f} MB ({spd:.1f} MB/s)", flush=True)
-                                else:
-                                    print(f"[SENECA] Downloading {label}: {mb:.1f} MB ({spd:.1f} MB/s)", flush=True)
-                                last_log = now
-        total = tmp.stat().st_size if tmp.is_file() else 0
-        if total >= min_bytes:
-            tmp.replace(dest)
-            return False, total
-        tmp.unlink(missing_ok=True)
+        for attempt in range(max(1, max_retries)):
+            tmp = dest.with_suffix(dest.suffix + f".tmp.{os.getpid()}")
+            t0 = time.perf_counter()
+            last_log = t0
+            try:
+                with client.stream("GET", url, headers=req_headers) as resp:
+                    if resp.status_code != 200:
+                        raise RuntimeError(f"HTTP {resp.status_code}")
+                    is_zstd = resp.headers.get("x-content-zstd") == "1"
+                    total_expected = int(resp.headers.get("content-length") or 0)
+                    wire_bytes = 0
+                    with open(tmp, "wb") as out:
+                        if is_zstd:
+                            import zstandard as zstd
+                            dctx = zstd.ZstdDecompressor()
+                            writer = dctx.stream_writer(out, closefd=False)
+                            try:
+                                for chunk in resp.iter_bytes(chunk_size=1024 * 1024):
+                                    if chunk:
+                                        writer.write(chunk)
+                                        wire_bytes += len(chunk)
+                                        now = time.perf_counter()
+                                        if label and (now - last_log) >= 5.0:
+                                            mb = wire_bytes / (1024**2)
+                                            spd = mb / max(0.1, now - t0)
+                                            if total_expected > 0:
+                                                exp_mb = total_expected / (1024**2)
+                                                print(f"[SENECA] Downloading {label} (zstd): {mb:.1f} / {exp_mb:.1f} MB ({spd:.1f} MB/s)", flush=True)
+                                            else:
+                                                print(f"[SENECA] Downloading {label} (zstd): {mb:.1f} MB ({spd:.1f} MB/s)", flush=True)
+                                            last_log = now
+                                writer.flush()
+                            finally:
+                                writer.close()
+                        else:
+                            for chunk in resp.iter_bytes(chunk_size=1024 * 1024):
+                                if chunk:
+                                    out.write(chunk)
+                                    wire_bytes += len(chunk)
+                                    now = time.perf_counter()
+                                    if label and (now - last_log) >= 5.0:
+                                        mb = wire_bytes / (1024**2)
+                                        spd = mb / max(0.1, now - t0)
+                                        if total_expected > 0:
+                                            exp_mb = total_expected / (1024**2)
+                                            print(f"[SENECA] Downloading {label}: {mb:.1f} / {exp_mb:.1f} MB ({spd:.1f} MB/s)", flush=True)
+                                        else:
+                                            print(f"[SENECA] Downloading {label}: {mb:.1f} MB ({spd:.1f} MB/s)", flush=True)
+                                        last_log = now
+                total = tmp.stat().st_size if tmp.is_file() else 0
+                if total < min_bytes:
+                    tmp.unlink(missing_ok=True)
+                    raise RuntimeError(f"truncated download ({total} < {min_bytes} bytes)")
+                if exp_sha and _file_sha256(tmp) != exp_sha:
+                    tmp.unlink(missing_ok=True)
+                    raise RuntimeError("SHA-256 verification mismatch")
+                tmp.replace(dest)
+                return False, total
+            except Exception as exc:
+                tmp.unlink(missing_ok=True)
+                if attempt + 1 >= max_retries:
+                    raise RuntimeError(f"Download failed for {label or dest.name} after {max_retries} attempts: {exc}") from exc
+                wait_s = min(12.0, 2.0 * (attempt + 1))
+                print(f"[SENECA] Download {label or dest.name} attempt {attempt + 1}/{max_retries} failed ({exc}); retrying in {wait_s:.0f}s ...", flush=True)
+                time.sleep(wait_s)
         return False, 0
     finally:
         if lock_fh is not None:
@@ -492,15 +537,21 @@ def cmd_join(args: argparse.Namespace) -> int:
                     )
                     cached_model = build_model(pub_arch)
                     cached_arch = pub_arch
+                    b_dtype = resolve_dtype_name(hw.backend, hw.supports_bf16, args.precision)
+                    b_low_vram = resolve_low_vram(
+                        hw, b_dtype, explicit_low_vram=(True if getattr(args, "low_vram", False) else None)
+                    )
+                    b_max_seq = 4096 if (hw.vram_gb >= 18.0 or b_low_vram) else 2048
                     b_plan = calibrate_for_vram(
                         vram_gb=hw.vram_gb,
-                        seq_len=min(cached_model.cfg.context, 2048),
+                        seq_len=min(cached_model.cfg.context, b_max_seq),
                         target_effective_tokens=eff_batch,
                         supports_bf16=hw.supports_bf16,
                         backend=hw.backend,
                         precision=args.precision,
+                        low_vram=b_low_vram,
                     )
-                    est_tok_per_sec = benchmark_gpu_tok_per_sec(cached_model, hw, b_plan)
+                    est_tok_per_sec = benchmark_gpu_tok_per_sec(cached_model, hw, b_plan, low_vram=b_low_vram)
                     cfg.update({
                         "bench_tok_per_sec": est_tok_per_sec,
                         "bench_gpu": hw.gpu_name,
@@ -562,45 +613,79 @@ def cmd_join(args: argparse.Namespace) -> int:
                     cached_model = build_model(manifest["arch"])
                     cached_arch = manifest["arch"]
                 model = cached_model
-                # Download master checkpoint once per round (shared across multi-GPU workers on the same host)
+                # Download & SHA-256-verify master checkpoint (namespaced per run_id; hard-abort lease on failure!)
+                run_slug = str(manifest.get("run_id") or lease.get("run_id") or "default").replace("/", "_")
+                ds_slug = str(manifest.get("dataset_name") or "default").replace("/", "_")
                 ckpt_url = _resolve_storage_url(lease["checkpoint"]["download_url"], url)
-                ckpt_path = shared_cache / f"round_{int(lease['base_round']):05d}.safetensors"
+                ckpt_sha = str(lease["checkpoint"].get("sha256") or "")
+                ckpt_dir = shared_cache / "checkpoints" / run_slug
+                ckpt_path = ckpt_dir / f"round_{int(lease['base_round']):05d}.safetensors"
                 try:
                     hit, nbytes = _download_cached_file(
-                        client, ckpt_url, ckpt_path, min_bytes=33, label=f"round_{int(lease['base_round']):05d}.safetensors"
+                        client,
+                        ckpt_url,
+                        ckpt_path,
+                        min_bytes=33,
+                        label=f"{run_slug}/round_{int(lease['base_round']):05d}.safetensors",
+                        expected_sha256=ckpt_sha,
                     )
-                    if nbytes > 32:
-                        sd = OuterNesterovOptimizer.load_safetensors_bytes(ckpt_path.read_bytes())
-                        model.load_state_dict(sd, strict=True)
-                        _emit(
-                            f"[SENECA] Checkpoint round_{int(lease['base_round']):05d} loaded ({'cache hit' if hit else f'downloaded {nbytes / (1024**2):.1f} MB'}).",
-                            {"state": "checkpoint_loaded", "round": lease["base_round"], "cache_hit": hit},
-                            args.headless,
-                        )
-                        # Prune older cached checkpoints (keep current & previous round)
-                        for old_ck in shared_cache.glob("round_*.safetensors"):
-                            try:
-                                old_r = int(old_ck.stem.split("_")[1])
-                                if old_r < int(lease["base_round"]) - 1:
-                                    old_ck.unlink(missing_ok=True)
-                            except Exception:
-                                pass
+                    if nbytes <= 32:
+                        raise RuntimeError(f"checkpoint too small ({nbytes} bytes)")
+                    sd = OuterNesterovOptimizer.load_safetensors_bytes(ckpt_path.read_bytes())
+                    model.load_state_dict(sd, strict=True)
+                    _emit(
+                        f"[SENECA] Checkpoint round_{int(lease['base_round']):05d} loaded & verified ({'cache hit' if hit else f'downloaded {nbytes / (1024**2):.1f} MB'}).",
+                        {"state": "checkpoint_loaded", "round": lease["base_round"], "cache_hit": hit},
+                        args.headless,
+                    )
+                    # Prune older cached checkpoints for this run (keep current & previous round)
+                    for old_ck in ckpt_dir.glob("round_*.safetensors"):
+                        try:
+                            old_r = int(old_ck.stem.split("_")[1])
+                            if old_r < int(lease["base_round"]) - 1:
+                                old_ck.unlink(missing_ok=True)
+                        except Exception:
+                            pass
                 except Exception as exc:
-                    _emit(f"[SENECA] Checkpoint load warning: {exc}", {"warning": str(exc)}, args.headless)
+                    _emit(
+                        f"[SENECA] Checkpoint download/verification failed ({exc}) — aborting lease cleanly (refusing to train on stale/unverified weights).",
+                        {"error": "checkpoint_failed", "detail": str(exc)},
+                        args.headless,
+                    )
+                    time.sleep(10.0)
+                    continue
 
-                # Download shard (falls back to deterministic local tokens in empty dev setups)
+                # Download & verify training shard (hard-abort lease on failure — never train on synthetic random data in prod!)
                 shard_url = _resolve_storage_url(lease["shard"]["download_url"], url)
-                shard_path = shared_cache / f"shard_{lease['shard']['shard_index']:05d}.bin"
+                shard_sha = str(lease["shard"].get("sha256") or "")
+                shard_path = shared_cache / "shards" / ds_slug / f"shard_{int(lease['shard']['shard_index']):05d}.bin"
                 try:
-                    _download_cached_file(client, shard_url, shard_path, min_bytes=64)
-                except Exception:
-                    pass
-                tokens = load_token_shard(shard_path, vocab_size=model.cfg.vocab_size)
+                    _download_cached_file(
+                        client,
+                        shard_url,
+                        shard_path,
+                        min_bytes=64,
+                        label=f"{ds_slug}/shard_{int(lease['shard']['shard_index']):05d}.bin",
+                        expected_sha256=shard_sha,
+                    )
+                    tokens = load_token_shard(shard_path, vocab_size=model.cfg.vocab_size, allow_synthetic=False)
+                except Exception as exc:
+                    _emit(
+                        f"[SENECA] Training shard download/verification failed ({exc}) — aborting lease cleanly (no synthetic fallback).",
+                        {"error": "shard_failed", "detail": str(exc)},
+                        args.headless,
+                    )
+                    time.sleep(10.0)
+                    continue
 
-                low_vram = bool(getattr(args, "low_vram", False)) or (hw.vram_gb > 0 and hw.vram_gb <= 10.5)
+                eff_dtype = resolve_dtype_name(hw.backend, hw.supports_bf16, args.precision)
+                low_vram = resolve_low_vram(
+                    hw, eff_dtype, explicit_low_vram=(True if getattr(args, "low_vram", False) else None)
+                )
                 if hasattr(model, "set_engram_cpu_offload"):
                     model.set_engram_cpu_offload(low_vram)
-                max_seq = 4096 if (hw.vram_gb >= 18.0 and not low_vram) else 2048
+                # Unlock native 4,096 context on 4-10 GB GPUs when Stage-D Low-VRAM offload is active!
+                max_seq = 4096 if (hw.vram_gb >= 18.0 or low_vram) else 2048
                 plan = calibrate_for_vram(
                     vram_gb=hw.vram_gb,
                     seq_len=min(model.cfg.context, max_seq),
@@ -608,6 +693,7 @@ def cmd_join(args: argparse.Namespace) -> int:
                     supports_bf16=hw.supports_bf16,
                     backend=hw.backend,
                     precision=args.precision,
+                    low_vram=low_vram,
                 )
                 if args.inner_steps_override:
                     inner_steps = int(args.inner_steps_override)
@@ -643,9 +729,11 @@ def cmd_join(args: argparse.Namespace) -> int:
                     inner_steps=inner_steps,
                     inner_lr=manifest["inner_lr"],
                     weight_decay=manifest["inner_weight_decay"],
+                    optimizer_name=str(manifest.get("optimizer") or "muon"),
                     pause_check=lambda: stop_requested,
                     heartbeat_cb=_hb,
                     resume_path=cache_dir / f"resume_{lease['lease_id']}.pt",
+                    low_vram=low_vram,
                 )
                 if res.paused:
                     _emit("[SENECA] Cleanly paused and saved local resume snapshot.", {"state": "paused"}, args.headless)
@@ -700,7 +788,7 @@ def cmd_join(args: argparse.Namespace) -> int:
                     cfg["bench_precision"] = args.precision
                     _save_config(cfg)
                 _emit(
-                    f"[SENECA] Submitted delta {sub['submission_id']} ({len(res.delta_bytes)/1e6:.2f} MB, loss={res.mean_loss:.4f}, quorum={sub['quorum_reached']})",
+                    f"[SENECA] Submitted delta {sub['submission_id']} ({len(res.delta_bytes)/1e6:.2f} MB, opt={res.optimizer_used}, loss={res.mean_loss:.4f}, quorum={sub['quorum_reached']})",
                     sub,
                     args.headless,
                 )

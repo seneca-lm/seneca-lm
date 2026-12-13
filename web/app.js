@@ -358,11 +358,13 @@
 
   const RUN_COLORS = {
     "seneca-x-e0-dense": "#94a3b8",
+    "seneca-x-e0b-dense-muon": "#e2e8f0",
     "seneca-x-e1-looped": "#34d399",
     "seneca-x-e6-deltanet": "#f59e0b",
     "seneca-x-e7-engram": "#38bdf8",
     "seneca-x-e8-deltanet-engram": "#c084fc",
     "seneca-x-e9-causal-mor": "#fb7185",
+    "seneca-x-e10-deltanet-127m": "#22d3ee",
     "seneca-x-e2-mor": "#60a5fa",
     "seneca-x-e3-deltanet": "#d97706",
     "seneca-x-e4-engram": "#a855f7",
@@ -370,12 +372,14 @@
   };
 
   const RUN_SHORT = {
-    "seneca-x-e0-dense": "E0 Dense (140M)",
+    "seneca-x-e0-dense": "E0 Dense AdamW (140M)",
+    "seneca-x-e0b-dense-muon": "E0b Dense Muon (140M)",
     "seneca-x-e1-looped": "E1 Looped 3× (89M)",
     "seneca-x-e6-deltanet": "E6 DeltaNet (93M)",
     "seneca-x-e7-engram": "E7 +Engram (123M)",
     "seneca-x-e8-deltanet-engram": "E8 DeltaNet+Engram (127M)",
     "seneca-x-e9-causal-mor": "E9 +Causal MoR (127M)",
+    "seneca-x-e10-deltanet-127m": "E10 DeltaNet Wide (127M)",
     "seneca-x-e2-mor": "E2 MoR V1 (89M)",
     "seneca-x-e3-deltanet": "E3 DeltaNet V1 (93M)",
     "seneca-x-e4-engram": "E4 Engram V1 (127M)",

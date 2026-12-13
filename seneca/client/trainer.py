@@ -26,15 +26,46 @@ class InnerTrainResult:
     tok_per_sec: float
     steps_completed: int
     paused: bool = False
+    optimizer_used: str = ""
 
 
-def load_token_shard(path: Path, vocab_size: int) -> np.ndarray:
-    """Loads a uint16 flat token shard (or generates deterministic synthetic tokens if empty)."""
+def resolve_low_vram(
+    hw: HardwareProfile,
+    dtype_name: str,
+    explicit_low_vram: bool | None = None,
+) -> bool:
+    """Unified Stage-D Low-VRAM decision shared across CLI, autocalibration, benchmark, and trainer."""
+    if hw.backend not in ("cuda", "rocm") or dtype_name != "bfloat16":
+        return False
+    env_val = os.getenv("SENECA_LOW_VRAM", "auto").strip().lower()
+    if env_val in ("0", "false", "no", "off"):
+        return False
+    if env_val in ("1", "true", "yes", "on"):
+        return True
+    if explicit_low_vram is not None:
+        return bool(explicit_low_vram)
+    return hw.vram_gb > 0 and hw.vram_gb <= 10.5
+
+
+def load_token_shard(path: Path, vocab_size: int, allow_synthetic: bool = False) -> np.ndarray:
+    """Loads a verified uint16 flat token shard.
+
+    Refuses to fabricate synthetic random tokens in production; synthetic data is only allowed
+    when `allow_synthetic=True` or `SENECA_ALLOW_SYNTHETIC=1` is explicitly set for local dev tests.
+    """
     if path.is_file() and path.stat().st_size >= 64:
         arr = np.fromfile(str(path), dtype=np.uint16)
-        return arr % vocab_size
-    rng = np.random.default_rng(42)
-    return rng.integers(0, vocab_size, size=65_536, dtype=np.uint16)
+        if arr.size >= 32:
+            return arr % vocab_size
+    env_syn = os.getenv("SENECA_ALLOW_SYNTHETIC", "0").strip().lower() in ("1", "true", "yes")
+    if allow_synthetic or env_syn:
+        rng = np.random.default_rng(42)
+        return rng.integers(0, vocab_size, size=65_536, dtype=np.uint16)
+    raise RuntimeError(
+        f"Training shard missing or corrupted: {path} "
+        f"(size={path.stat().st_size if path.is_file() else 0} bytes). "
+        "Refusing synthetic random-token fallback in production."
+    )
 
 
 def benchmark_gpu_tok_per_sec(
@@ -43,6 +74,7 @@ def benchmark_gpu_tok_per_sec(
     plan: CalibrationPlan,
     warmup_micros: int = 1,
     timed_micros: int = 3,
+    low_vram: bool | None = None,
 ) -> float:
     """Runs a quick ~3-5s forward+backward micro-benchmark on a new GPU without mutating weights.
 
@@ -50,18 +82,23 @@ def benchmark_gpu_tok_per_sec(
     sub-shards to finish within ~20-25 minutes (preventing staleness rejects on slower GPUs).
     """
     device = torch.device(hw.device_str)
-    model = model.to(device)
+    use_low_vram = resolve_low_vram(hw, plan.dtype_name, explicit_low_vram=low_vram)
     is_bd = bool(getattr(model.cfg, "use_block_diffusion", False))
-    if (
-        plan.grad_checkpointing
-        and not is_bd
-        and hw.vram_gb >= 28.0
-        and hw.backend in ("cuda", "rocm")
-        and plan.dtype_name != "float32"
-    ):
-        model.grad_checkpointing = "half"
+    if use_low_vram:
+        prepare_model_for_low_vram(model, device, weight_dtype=torch.bfloat16)
+        model.grad_checkpointing = True
     else:
-        model.grad_checkpointing = plan.grad_checkpointing
+        model = model.to(device)
+        if (
+            plan.grad_checkpointing
+            and not is_bd
+            and hw.vram_gb >= 28.0
+            and hw.backend in ("cuda", "rocm")
+            and plan.dtype_name != "float32"
+        ):
+            model.grad_checkpointing = "half"
+        else:
+            model.grad_checkpointing = plan.grad_checkpointing
     model.train()
 
     amp_dtype = {"bfloat16": torch.bfloat16, "float16": torch.float16}.get(plan.dtype_name, torch.float32)
@@ -117,28 +154,24 @@ def train_inner_diloco_round(
     inner_steps: int,
     inner_lr: float = 3e-4,
     weight_decay: float = 0.05,
-    optimizer_name: str = "auto",
+    optimizer_name: str = "muon",
     variable_loops: bool | None = None,
     pause_check: Callable[[], bool] | None = None,
     heartbeat_cb: Callable[[int, float, float], None] | None = None,
     resume_path: Path | None = None,
+    low_vram: bool | None = None,
 ) -> InnerTrainResult:
-    """Executes H local inner steps (Muon+AdamW for v4 / AdamW for legacy) and returns Int8+Zstd delta."""
+    """Executes H local inner steps with an explicit, architecture-independent optimizer and returns Int8+Zstd delta."""
     device = torch.device(hw.device_str)
-    low_vram_env = os.getenv("SENECA_LOW_VRAM", "0").strip().lower()
-    use_low_vram = (
-        hw.backend in ("cuda", "rocm")
-        and plan.dtype_name == "bfloat16"
-        and (low_vram_env in ("1", "true", "yes") or (low_vram_env == "auto" and hw.vram_gb <= 10.0))
-    )
+    use_low_vram = resolve_low_vram(hw, plan.dtype_name, explicit_low_vram=low_vram)
     is_bd = bool(getattr(model.cfg, "use_block_diffusion", False))
 
     start_state = {k: v.detach().float().cpu().clone() for k, v in model.state_dict().items()}
     if use_low_vram:
         prepare_model_for_low_vram(model, device, weight_dtype=torch.bfloat16)
         model.grad_checkpointing = True
-        eff_micro_batch = 1
-        eff_grad_accum = max(1, plan.grad_accum * plan.micro_batch)
+        eff_micro_batch = max(1, plan.micro_batch // 2) if (is_bd and plan.micro_batch >= 2) else max(1, plan.micro_batch)
+        eff_grad_accum = max(1, round(plan.effective_batch_tokens / max(1, eff_micro_batch * plan.seq_len)))
     else:
         model = model.to(device)
         # With Chunked CE saving ~6 GB VRAM, 32 GB GPUs use selective ("half") checkpointing -> ~25% faster backward!
@@ -157,13 +190,18 @@ def train_inner_diloco_round(
         eff_grad_accum = plan.grad_accum * max(1, plan.micro_batch // eff_micro_batch)
     model.train()
 
-    use_muon = (optimizer_name == "muon") or (optimizer_name == "auto" and bool(model.cfg.use_loop_film))
+    # Decoupled from `use_loop_film`: default & "auto" both select Muon+AdamW consistently across ALL presets
+    # (including Dense baselines), unless "adamw" is explicitly requested in the RunManifest.
+    opt_key = (optimizer_name or "muon").strip().lower()
+    use_muon = opt_key in ("muon", "auto")
     if use_low_vram:
         optimizer = CPUOffloadMuonAdamW(
             model, adamw_lr=inner_lr, weight_decay=weight_decay, compute_device=device
         )
+        optimizer_used = "CPUOffloadMuonAdamW"
     elif use_muon:
         optimizer = build_muon_adamw(model, adamw_lr=inner_lr, weight_decay=weight_decay)
+        optimizer_used = "MuonAdamW"
     else:
         decay_p, nodecay_p = [], []
         for pname, param in model.named_parameters():
@@ -181,6 +219,7 @@ def train_inner_diloco_round(
             lr=inner_lr,
             betas=(0.9, 0.95),
         )
+        optimizer_used = "AdamW"
     base_lrs = [float(pg["lr"]) for pg in optimizer.param_groups]
 
     # Persistent local AdamW second-moment (`exp_avg_sq`) warm-start across DiLoCo rounds on the same worker:
@@ -420,4 +459,5 @@ def train_inner_diloco_round(
         tok_per_sec=tok_s,
         steps_completed=steps_done,
         paused=paused,
+        optimizer_used=optimizer_used,
     )

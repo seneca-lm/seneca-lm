@@ -131,6 +131,7 @@ def calibrate_for_vram(
     supports_bf16: bool = True,
     backend: str = "cuda",
     precision: str = "auto",
+    low_vram: bool = False,
 ) -> CalibrationPlan:
     """Computes safe micro_batch, grad_accum, checkpointing & precision for any GPU/VRAM tier."""
     dtype_name = resolve_dtype_name(backend=backend, supports_bf16=supports_bf16, precision=precision)
@@ -140,6 +141,16 @@ def calibrate_for_vram(
     if backend == "cpu":
         micro_batch = 1
         grad_ckpt = False
+    elif low_vram and backend in ("cuda", "rocm") and dtype_name == "bfloat16":
+        # Stage-D CPU optimizer + gradient-hook offload frees ~10-12 GiB on 4-10 GB consumer GPUs:
+        # choose dynamic micro_batch so 8-10 GB cards hit the fast B=4 sweet spot and 4-6 GB cards stay safe.
+        grad_ckpt = True
+        if eff_vram >= 7.5:
+            micro_batch = 4 if seq_len <= 4096 else 2
+        elif eff_vram >= 5.5:
+            micro_batch = 2
+        else:
+            micro_batch = 1
     elif eff_vram >= 64.0:
         micro_batch = 8
         grad_ckpt = False

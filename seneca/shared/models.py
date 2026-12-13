@@ -509,6 +509,31 @@ MODEL_PRESETS: dict[str, LoopedLMConfig] = {
         engram_buckets=65536,
         engram_dim=512,
     ),
+    "seneca_x_e10_deltanet_127m": LoopedLMConfig(
+        arch="seneca_x_e10_deltanet_127m",
+        vocab_size=49152,
+        d_model=896,
+        n_heads=14,
+        n_kv_heads=2,
+        d_ff=2816,
+        n_entry=2,
+        n_core=4,
+        n_exit=2,
+        min_loops=1,
+        n_loops=3,
+        max_loops=4,
+        context=4096,
+        max_context=16384,
+        rope_base=50000.0,
+        use_loop_film=True,
+        use_value_residual=True,
+        deep_supervision_weight=0.15,
+        mtp_weight=0.2,
+        use_mor=False,
+        use_deltanet=True,
+        deltanet_full_every=4,
+        deltanet_chunk_size=64,
+    ),
     "seneca_1b": LoopedLMConfig(
         arch="seneca_1b",
         vocab_size=49152,
@@ -915,10 +940,10 @@ class CompactEngramTable(nn.Module):
             self.table.to("cpu")
 
     def forward(self, ids: torch.Tensor, target_dtype: torch.dtype) -> torch.Tensor:
-        # Causal 2-gram and 3-gram rolling hashes (zero future leakage!)
+        # Causal 2-gram and 3-gram rolling hashes (zero future leakage; safe for all T >= 1!)
         ids_i64 = ids.to(torch.int64)
-        prev1 = F.pad(ids_i64[:, :-1], (1, 0), value=0)
-        prev2 = F.pad(ids_i64[:, :-2], (2, 0), value=0)
+        prev1 = F.pad(ids_i64, (1, 0), value=0)[:, :-1]
+        prev2 = F.pad(ids_i64, (2, 0), value=0)[:, :-2]
         h2 = ((ids_i64 * 1000003) ^ (prev1 * 2654435761)) % self.buckets
         h3 = ((ids_i64 * 1000003) ^ (prev1 * 2654435761) ^ (prev2 * 1597334677)) % self.buckets
 
