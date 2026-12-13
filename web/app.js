@@ -348,42 +348,35 @@
     metric: "ppl",    // ppl | loss
     scale: "log",     // log | lin
     skipEarly: true,  // zoom >100M tokens for crisp convergence view
-    hidden: new Set([
-      "seneca-x-e2-mor",
-      "seneca-x-e3-deltanet",
-      "seneca-x-e4-engram",
-      "seneca-x-e5-blockdiff",
-    ]),
+    hidden: new Set(),
   };
 
+  // Strict allowlist of clean, verified runs shown on the public SENECA website
+  // (excludes legacy V1 non-causal MoR, dead-Engram, AdamW-only E0, and aborted/unstarted tests).
+  const PUBLIC_ALLOWED_RUNS = new Set([
+    "seneca-mini-preview",
+    "seneca-x-e0b-dense-muon",
+    "seneca-x-e1-looped",
+    "seneca-x-e6-deltanet",
+    "seneca-x-e8-deltanet-engram",
+    "seneca-x-e10-deltanet-127m",
+  ]);
+  const isPublicRun = (rid) => PUBLIC_ALLOWED_RUNS.has(rid) || !String(rid || "").startsWith("seneca-x-");
+
   const RUN_COLORS = {
-    "seneca-x-e0-dense": "#94a3b8",
-    "seneca-x-e0b-dense-muon": "#e2e8f0",
+    "seneca-x-e0b-dense-muon": "#94a3b8",
     "seneca-x-e1-looped": "#34d399",
     "seneca-x-e6-deltanet": "#f59e0b",
-    "seneca-x-e7-engram": "#38bdf8",
     "seneca-x-e8-deltanet-engram": "#c084fc",
-    "seneca-x-e9-causal-mor": "#fb7185",
     "seneca-x-e10-deltanet-127m": "#22d3ee",
-    "seneca-x-e2-mor": "#60a5fa",
-    "seneca-x-e3-deltanet": "#d97706",
-    "seneca-x-e4-engram": "#a855f7",
-    "seneca-x-e5-blockdiff": "#f472b6",
   };
 
   const RUN_SHORT = {
-    "seneca-x-e0-dense": "E0 Dense AdamW (140M)",
     "seneca-x-e0b-dense-muon": "E0b Dense Muon (140M)",
     "seneca-x-e1-looped": "E1 Looped 3× (89M)",
     "seneca-x-e6-deltanet": "E6 DeltaNet (93M)",
-    "seneca-x-e7-engram": "E7 +Engram (123M)",
     "seneca-x-e8-deltanet-engram": "E8 DeltaNet+Engram (127M)",
-    "seneca-x-e9-causal-mor": "E9 +Causal MoR (127M)",
     "seneca-x-e10-deltanet-127m": "E10 DeltaNet Wide (127M)",
-    "seneca-x-e2-mor": "E2 MoR V1 (89M)",
-    "seneca-x-e3-deltanet": "E3 DeltaNet V1 (93M)",
-    "seneca-x-e4-engram": "E4 Engram V1 (127M)",
-    "seneca-x-e5-blockdiff": "E5 BlockDiff V1 (88M)",
   };
 
   let compareDataCache = null;
@@ -393,7 +386,7 @@
     const legEl = document.getElementById("compareLegend");
     if (!canvas || !legEl) return;
     const rawList = (compareData && Array.isArray(compareData.series)) ? compareData.series : [];
-    const activeSeries = rawList.filter((s) => Array.isArray(s.rounds) && s.rounds.length > 0);
+    const activeSeries = rawList.filter((s) => isPublicRun(s.run_id) && Array.isArray(s.rounds) && s.rounds.length > 0);
 
     if (!activeSeries.length) {
       legEl.innerHTML = `<span class="muted" style="font-size:12px">Waiting for SENECA-X rounds …</span>`;
@@ -479,14 +472,15 @@
     const switcher = document.getElementById("runSwitcher");
     const card = document.getElementById("senecaXCompareCard");
     const body = document.getElementById("compareBody");
-    const list = Array.isArray(runsList) ? runsList : [];
+    const list = (Array.isArray(runsList) ? runsList : []).filter((r) => isPublicRun(r.run_id));
+    const compareRows = list.filter((r) => String(r.run_id || "").startsWith("seneca-x-"));
 
     if (switcher) {
       if (list.length > 1) {
         switcher.style.display = "inline-block";
         switcher.innerHTML = list
           .map((r) => {
-            const st = r.status === "active" ? "● LIVE" : "❚❚ PAUSED";
+            const st = r.status === "active" ? "● LIVE" : (r.status === "completed" ? "✓ DONE" : "❚❚ PAUSED");
             return `<option value="${escHtml(r.run_id)}" ${r.run_id === currentRunId ? "selected" : ""}>${st} · ${escHtml(r.title || r.run_id)}</option>`;
           })
           .join("");
@@ -496,12 +490,12 @@
     }
 
     if (!card || !body) return;
-    if (list.length <= 1) {
+    if (compareRows.length === 0) {
       card.style.display = "none";
       return;
     }
     card.style.display = "block";
-    body.innerHTML = list
+    body.innerHTML = compareRows
       .map((r) => {
         const isSel = r.run_id === currentRunId;
         const isAct = r.status === "active";
