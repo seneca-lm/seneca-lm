@@ -160,6 +160,8 @@ def train_inner_diloco_round(
     heartbeat_cb: Callable[[int, float, float], None] | None = None,
     resume_path: Path | None = None,
     low_vram: bool | None = None,
+    subshard_offset_tokens: int = 0,
+    subshard_tokens: int | None = None,
 ) -> InnerTrainResult:
     """Executes H local inner steps with an explicit, architecture-independent optimizer and returns Int8+Zstd delta."""
     device = torch.device(hw.device_str)
@@ -268,6 +270,9 @@ def train_inner_diloco_round(
     loop_rng = random.Random(2026 + inner_steps)
 
     start_step = 0
+    tokens_done = 0
+    loss_sum = 0.0
+    saved_cursor: int | None = None
     if resume_path is not None and resume_path.is_file():
         snap = torch.load(str(resume_path), map_location="cpu", weights_only=False)
         if "start_state" in snap and isinstance(snap["start_state"], dict):
@@ -275,6 +280,15 @@ def train_inner_diloco_round(
         model.load_state_dict(snap["model"])
         optimizer.load_state_dict(snap["optimizer"])
         start_step = int(snap.get("step", 0))
+        tokens_done = int(snap.get("tokens_done", 0))
+        loss_sum = float(snap.get("loss_sum", 0.0))
+        if "cursor" in snap and snap["cursor"] is not None:
+            saved_cursor = int(snap["cursor"])
+        if "loop_rng_state" in snap and snap["loop_rng_state"] is not None:
+            try:
+                loop_rng.setstate(snap["loop_rng_state"])
+            except Exception:
+                pass
 
     amp_dtype = {"bfloat16": torch.bfloat16, "float16": torch.float16}.get(plan.dtype_name, torch.float32)
     use_amp = hw.backend in ("cuda", "rocm") and amp_dtype != torch.float32
@@ -283,7 +297,19 @@ def train_inner_diloco_round(
 
     seq_len = min(plan.seq_len, model.cfg.context)
     n_tok = len(tokens)
-    cursor = (start_step * eff_grad_accum * eff_micro_batch * seq_len) % max(1, n_tok - seq_len - 2)
+    max_start_off = max(0, n_tok - seq_len - 1)
+    start_off = max(0, min(int(subshard_offset_tokens or 0), max_start_off))
+    if subshard_tokens is not None and int(subshard_tokens) > 0:
+        end_off = min(n_tok, start_off + int(subshard_tokens) + 1)
+        if end_off - start_off < seq_len + 1:
+            end_off = n_tok
+    else:
+        end_off = n_tok
+    if saved_cursor is not None and start_off <= saved_cursor < end_off:
+        cursor = saved_cursor
+    else:
+        window_span = max(1, (end_off - start_off) - seq_len)
+        cursor = start_off + ((start_step * eff_grad_accum * eff_micro_batch * seq_len) % window_span)
 
     # Pre-warm RoPE & SWA caches on device before optional torch.compile (prevents graph breaks)
     model._get_rope(seq_len, device)
@@ -334,8 +360,7 @@ def train_inner_diloco_round(
     t0 = time.perf_counter()
     t_steady: float | None = None
     tokens_steady = 0
-    tokens_done = 0
-    loss_sum = 0.0
+    tokens_this_call = 0
     steps_done = start_step
     paused = False
 
@@ -350,6 +375,10 @@ def train_inner_diloco_round(
                         "optimizer": optimizer.state_dict(),
                         "start_state": start_state,
                         "step": step,
+                        "tokens_done": tokens_done,
+                        "loss_sum": loss_sum,
+                        "cursor": cursor,
+                        "loop_rng_state": loop_rng.getstate(),
                     },
                     str(resume_path),
                 )
@@ -362,10 +391,19 @@ def train_inner_diloco_round(
         for _micro_idx in range(eff_grad_accum):
             xs, ys = [], []
             for _b in range(eff_micro_batch):
-                if cursor + seq_len + 1 >= n_tok:
-                    cursor = 0
-                chunk = tokens[cursor : cursor + seq_len + 1].astype(np.int64)
-                cursor += seq_len
+                if cursor + seq_len + 1 > end_off:
+                    if end_off - start_off >= seq_len + 1 and cursor < end_off:
+                        # Last sequence in an EOF-aligned shard slice: shift left by up to 1 sequence to hit exact end
+                        chunk_start = end_off - seq_len - 1
+                        cursor = start_off
+                    else:
+                        cursor = start_off
+                        chunk_start = cursor
+                        cursor += seq_len
+                else:
+                    chunk_start = cursor
+                    cursor += seq_len
+                chunk = tokens[chunk_start : chunk_start + seq_len + 1].astype(np.int64)
                 xs.append(chunk[:-1])
                 ys.append(chunk[1:])
             x_t = torch.from_numpy(np.stack(xs)).to(device, non_blocking=True)
@@ -411,6 +449,7 @@ def train_inner_diloco_round(
             optimizer.step()
 
         tokens_done += step_tokens
+        tokens_this_call += step_tokens
         if t_steady is not None:
             tokens_steady += step_tokens
         elif compiled_fresh and step == start_step:
@@ -423,7 +462,7 @@ def train_inner_diloco_round(
         if t_steady is not None and tokens_steady > 0:
             cur_tps = tokens_steady / max(1e-3, time.perf_counter() - t_steady)
         else:
-            cur_tps = tokens_done / max(1e-3, time.perf_counter() - t0)
+            cur_tps = tokens_this_call / max(1e-3, time.perf_counter() - t0)
         if heartbeat_cb is not None and (steps_done == 1 or steps_done % 10 == 0 or steps_done == inner_steps):
             heartbeat_cb(steps_done, step_loss, cur_tps)
 
@@ -456,8 +495,8 @@ def train_inner_diloco_round(
             pass
 
     elapsed = max(1e-3, time.perf_counter() - t0)
-    mean_loss = loss_sum / max(1, steps_done - start_step)
-    tok_s = tokens_done / elapsed
+    mean_loss = loss_sum / max(1, steps_done)
+    tok_s = tokens_this_call / elapsed
 
     if isinstance(optimizer, CPUOffloadMuonAdamW):
         end_state = optimizer.export_fp32_state_dict()

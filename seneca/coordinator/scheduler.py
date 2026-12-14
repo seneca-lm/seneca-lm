@@ -118,10 +118,35 @@ def allocate_lease(
     user: User,
     worker: Worker,
     max_upload_bytes: int = 550 * 1024 * 1024,
+    resume_lease_id: str | None = None,
 ) -> tuple[Lease, DatasetShard, RunManifest]:
-    """Atomically assigns the next available DatasetShard to a contributor GPU."""
+    """Atomically assigns the next available DatasetShard slice to a contributor GPU,
+    or resumes an existing active lease for the same worker when `resume_lease_id` is valid."""
     manifest = RunManifest.model_validate_json(run.manifest_json)
     recover_expired_leases(db, run, manifest)
+
+    # Fast path: cleanly resume an active, non-stale lease owned by this exact worker across restarts
+    if resume_lease_id:
+        existing = db.get(Lease, resume_lease_id)
+        if (
+            existing is not None
+            and existing.status == "active"
+            and existing.run_id == run.run_id
+            and existing.user_id == user.id
+            and existing.worker_id == worker.id
+            and 0 <= (run.current_round - existing.base_round) <= manifest.max_staleness
+        ):
+            shard = db.get(DatasetShard, existing.shard_id)
+            if shard is not None:
+                now = utcnow()
+                existing.last_heartbeat_at = now
+                existing.expires_at = now + timedelta(seconds=manifest.lease_ttl_sec)
+                worker.last_heartbeat_at = now
+                user.last_seen_at = now
+                db.commit()
+                db.refresh(existing)
+                db.refresh(shard)
+                return existing, shard, manifest
 
     tier = tier_for_score(user.trust_score)
     active_user_leases = count_active_leases_for_user(db, user.id, run_id=run.run_id)
@@ -152,8 +177,8 @@ def allocate_lease(
 
         shard = db.scalar(stmt)
         if shard is None and int(run.global_tokens or 0) < int(manifest.target_tokens or 0):
-            # Auto-recycle completed shards for next epoch when DyLU/sub-shard leases exhaust the
-            # first pass before target_tokens is reached (prevents 503 stalls on active fleets!).
+            # Auto-recycle completed shards for next epoch when all shards are 100% consumed
+            # before target_tokens is reached (resets offsets cleanly to 0 for the new epoch!).
             completed_shards = list(
                 db.scalars(
                     select(DatasetShard).where(
@@ -165,6 +190,7 @@ def allocate_lease(
             if completed_shards:
                 for cs in completed_shards:
                     cs.status = "pending"
+                    cs.next_offset_tokens = 0
                 db.flush()
                 shard = db.scalar(stmt)
         if shard is None:
@@ -178,10 +204,18 @@ def allocate_lease(
         )
         lease_id = f"lse_{uuid.uuid4().hex[:16]}"
         delta_key = f"runs/{run.run_id}/deltas/r{run.current_round:05d}/{lease_id}.snk"
-        subshard_tokens = min(
-            shard.num_tokens,
-            subshard_tokens_for_worker(worker, manifest, max_fleet_tok_s=max_fleet_tps),
-        )
+        eff_batch = max(1, int(manifest.effective_batch_tokens))
+        start_offset = max(0, int(getattr(shard, "next_offset_tokens", 0) or 0))
+        if start_offset >= int(shard.num_tokens):
+            start_offset = 0
+            shard.next_offset_tokens = 0
+        remaining_tokens = max(1, int(shard.num_tokens) - start_offset)
+        desired_tokens = subshard_tokens_for_worker(worker, manifest, max_fleet_tok_s=max_fleet_tps)
+        raw_subshard = min(remaining_tokens, desired_tokens)
+        if raw_subshard >= eff_batch:
+            subshard_tokens = (raw_subshard // eff_batch) * eff_batch
+        else:
+            subshard_tokens = raw_subshard
 
         shard.status = "leased"
         shard.lease_count += 1
@@ -193,7 +227,7 @@ def allocate_lease(
             worker_id=worker.id,
             user_id=user.id,
             base_round=run.current_round,
-            subshard_offset_tokens=0,
+            subshard_offset_tokens=start_offset,
             subshard_tokens=subshard_tokens,
             delta_object_key=delta_key,
             max_upload_bytes=max_upload_bytes,
@@ -310,7 +344,14 @@ def record_submission(
     lease.status = "submitted"
     shard = db.get(DatasetShard, lease.shard_id)
     if shard is not None:
-        shard.status = "completed"
+        eff_batch = max(1, int(manifest.effective_batch_tokens))
+        advance = max(0, int(tokens_processed))
+        new_offset = min(int(shard.num_tokens), int(lease.subshard_offset_tokens or 0) + advance)
+        shard.next_offset_tokens = new_offset
+        if int(shard.num_tokens) - new_offset >= eff_batch:
+            shard.status = "pending"
+        else:
+            shard.status = "completed"
     worker = db.get(Worker, lease.worker_id)
     if worker is not None:
         worker.last_heartbeat_at = utcnow()

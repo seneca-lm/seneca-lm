@@ -18,6 +18,8 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    inspect,
+    text,
     create_engine,
     event,
 )
@@ -94,6 +96,7 @@ class DatasetShard(Base):
     object_key: Mapped[str] = mapped_column(String(256))
     sha256: Mapped[str] = mapped_column(String(128))
     num_tokens: Mapped[int] = mapped_column(Integer, default=33_554_432)
+    next_offset_tokens: Mapped[int] = mapped_column(Integer, default=0)
     status: Mapped[str] = mapped_column(String(24), default="pending", index=True)  # pending | leased | completed
     lease_count: Mapped[int] = mapped_column(Integer, default=0)
 
@@ -228,6 +231,16 @@ def create_db_engine(database_url: str):
 def init_db(database_url: str) -> sessionmaker[Session]:
     engine = create_db_engine(database_url)
     Base.metadata.create_all(engine)
+    # Safe idempotent migration for pre-existing databases lacking next_offset_tokens
+    try:
+        cols = {c["name"] for c in inspect(engine).get_columns("dataset_shards")}
+        if "next_offset_tokens" not in cols:
+            with engine.begin() as conn:
+                conn.execute(
+                    text("ALTER TABLE dataset_shards ADD COLUMN next_offset_tokens INTEGER NOT NULL DEFAULT 0")
+                )
+    except Exception:
+        pass
     return sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
 
 

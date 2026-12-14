@@ -587,6 +587,29 @@ def cmd_join(args: argparse.Namespace) -> int:
                     time.sleep(15.0)
                     continue
 
+                # Check for a locally paused lease snapshot so restarts seamlessly resume the same lease
+                resume_ptr_path = cache_dir / "active_resume.json"
+                saved_resume_ptr: dict[str, Any] | None = None
+                resume_lease_id: str | None = None
+                if resume_ptr_path.is_file():
+                    try:
+                        ptr = json.loads(resume_ptr_path.read_text(encoding="utf-8"))
+                        ptr_path = Path(str(ptr.get("resume_path") or ""))
+                        ptr_run = str(ptr.get("run_id") or "")
+                        ptr_wrk = str(ptr.get("worker_id") or "")
+                        if (
+                            ptr.get("lease_id")
+                            and ptr_path.is_file()
+                            and (not args.run_id or ptr_run == args.run_id)
+                            and (not worker_id or not ptr_wrk or ptr_wrk == worker_id)
+                        ):
+                            saved_resume_ptr = ptr
+                            resume_lease_id = str(ptr["lease_id"])
+                            if not worker_id and ptr_wrk:
+                                worker_id = ptr_wrk
+                    except Exception:
+                        resume_ptr_path.unlink(missing_ok=True)
+
                 try:
                     lease_resp = client.post(
                         "/v1/lease",
@@ -594,6 +617,7 @@ def cmd_join(args: argparse.Namespace) -> int:
                         json={
                             "run_id": args.run_id,
                             "worker_id": worker_id,
+                            "resume_lease_id": resume_lease_id,
                             "gpu_name": hw.gpu_name,
                             "gpu_vram_gb": hw.vram_gb,
                             "backend": hw.backend,
@@ -611,6 +635,26 @@ def cmd_join(args: argparse.Namespace) -> int:
                 worker_id = lease["worker_id"]
                 cfg["worker_id"] = worker_id
                 _save_config(cfg)
+
+                active_resume_path = cache_dir / f"resume_{lease['lease_id']}.pt"
+                is_resumed_lease = bool(
+                    saved_resume_ptr is not None
+                    and lease["lease_id"] == saved_resume_ptr.get("lease_id")
+                    and active_resume_path.is_file()
+                )
+                if saved_resume_ptr is not None and not is_resumed_lease:
+                    # Old paused lease expired or became stale while offline; clean up obsolete snapshot
+                    try:
+                        Path(str(saved_resume_ptr.get("resume_path") or "")).unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                    resume_ptr_path.unlink(missing_ok=True)
+                elif is_resumed_lease:
+                    _emit(
+                        f"[SENECA] Resuming paused lease {lease['lease_id']} (round {lease['base_round']}) from local snapshot.",
+                        {"state": "resuming_lease", "lease_id": lease["lease_id"], "round": lease["base_round"]},
+                        args.headless,
+                    )
 
                 manifest = lease["manifest"]
                 if cached_model is None or cached_arch != manifest["arch"]:
@@ -635,42 +679,43 @@ def cmd_join(args: argparse.Namespace) -> int:
                     except Exception:
                         pass
 
-                try:
-                    hit, nbytes = _download_cached_file(
-                        client,
-                        ckpt_url,
-                        ckpt_path,
-                        min_bytes=33,
-                        label=f"{run_slug}/round_{int(lease['base_round']):05d}.safetensors",
-                        expected_sha256=ckpt_sha,
-                        require_sha256=True,
-                    )
-                    if nbytes <= 32:
-                        raise RuntimeError(f"checkpoint too small ({nbytes} bytes)")
-                    sd = OuterNesterovOptimizer.load_safetensors_bytes(ckpt_path.read_bytes())
-                    model.load_state_dict(sd, strict=True)
-                    _emit(
-                        f"[SENECA] Checkpoint round_{int(lease['base_round']):05d} loaded & verified ({'cache hit' if hit else f'downloaded {nbytes / (1024**2):.1f} MB'}).",
-                        {"state": "checkpoint_loaded", "round": lease["base_round"], "cache_hit": hit},
-                        args.headless,
-                    )
-                    # Prune older cached checkpoints for this run (keep current & previous round)
-                    for old_ck in ckpt_dir.glob("round_*.safetensors"):
-                        try:
-                            old_r = int(old_ck.stem.split("_")[1])
-                            if old_r < int(lease["base_round"]) - 1:
-                                old_ck.unlink(missing_ok=True)
-                        except Exception:
-                            pass
-                except Exception as exc:
-                    _release_aborted_lease("checkpoint_failed")
-                    _emit(
-                        f"[SENECA] Checkpoint download/verification failed ({exc}) — released lease cleanly (refusing to train on stale/unverified weights).",
-                        {"error": "checkpoint_failed", "detail": str(exc)},
-                        args.headless,
-                    )
-                    time.sleep(10.0)
-                    continue
+                if not (is_resumed_lease and not ckpt_sha):
+                    try:
+                        hit, nbytes = _download_cached_file(
+                            client,
+                            ckpt_url,
+                            ckpt_path,
+                            min_bytes=33,
+                            label=f"{run_slug}/round_{int(lease['base_round']):05d}.safetensors",
+                            expected_sha256=ckpt_sha,
+                            require_sha256=True,
+                        )
+                        if nbytes <= 32:
+                            raise RuntimeError(f"checkpoint too small ({nbytes} bytes)")
+                        sd = OuterNesterovOptimizer.load_safetensors_bytes(ckpt_path.read_bytes())
+                        model.load_state_dict(sd, strict=True)
+                        _emit(
+                            f"[SENECA] Checkpoint round_{int(lease['base_round']):05d} loaded & verified ({'cache hit' if hit else f'downloaded {nbytes / (1024**2):.1f} MB'}).",
+                            {"state": "checkpoint_loaded", "round": lease["base_round"], "cache_hit": hit},
+                            args.headless,
+                        )
+                        # Prune older cached checkpoints for this run (keep current & previous round)
+                        for old_ck in ckpt_dir.glob("round_*.safetensors"):
+                            try:
+                                old_r = int(old_ck.stem.split("_")[1])
+                                if old_r < int(lease["base_round"]) - 1:
+                                    old_ck.unlink(missing_ok=True)
+                            except Exception:
+                                pass
+                    except Exception as exc:
+                        _release_aborted_lease("checkpoint_failed")
+                        _emit(
+                            f"[SENECA] Checkpoint download/verification failed ({exc}) — released lease cleanly (refusing to train on stale/unverified weights).",
+                            {"error": "checkpoint_failed", "detail": str(exc)},
+                            args.headless,
+                        )
+                        time.sleep(10.0)
+                        continue
 
                 # Download & verify training shard (hard-abort & release lease on failure — never train on synthetic random data in prod!)
                 shard_url = _resolve_storage_url(lease["shard"]["download_url"], url)
@@ -751,12 +796,27 @@ def cmd_join(args: argparse.Namespace) -> int:
                     optimizer_name=str(manifest.get("optimizer") or "muon"),
                     pause_check=lambda: stop_requested,
                     heartbeat_cb=_hb,
-                    resume_path=cache_dir / f"resume_{lease['lease_id']}.pt",
+                    resume_path=active_resume_path,
                     low_vram=low_vram,
+                    subshard_offset_tokens=int(lease["shard"].get("subshard_offset_tokens") or 0),
+                    subshard_tokens=int(lease["shard"].get("subshard_tokens") or 0) or None,
                 )
                 if res.paused:
-                    _emit("[SENECA] Cleanly paused and saved local resume snapshot.", {"state": "paused"}, args.headless)
+                    resume_ptr_path.write_text(
+                        json.dumps(
+                            {
+                                "lease_id": lease["lease_id"],
+                                "run_id": lease["run_id"],
+                                "worker_id": worker_id,
+                                "base_round": lease["base_round"],
+                                "resume_path": str(active_resume_path),
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    _emit("[SENECA] Cleanly paused and saved local resume snapshot.", {"state": "paused", "lease_id": lease["lease_id"]}, args.headless)
                     break
+                resume_ptr_path.unlink(missing_ok=True)
 
                 # Direct upload to Presigned R2 / Storage URL (8 MB chunks + upload heartbeats)
                 upload_url = _resolve_storage_url(lease["upload"]["upload_url"], url)

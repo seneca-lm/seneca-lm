@@ -280,6 +280,291 @@ def test_stage_d_zero_grad_pause_resume_and_sha256_guards():
     print("  [SHA256]     missing expected_sha256 refused in prod OK", flush=True)
 
 
+def test_subshard_offset_progression_and_zero_waste() -> None:
+    """Verifies true sub-shard offset advancement (0 wasted tokens, 0 premature repeats)
+    and confirms train_inner_diloco_round actually trains on the assigned offset window."""
+    import tempfile
+    from pathlib import Path
+    import numpy as np
+    from fastapi.testclient import TestClient
+
+    from seneca.client.autocalib import CalibrationPlan, HardwareProfile
+    from seneca.client.trainer import train_inner_diloco_round
+    from seneca.coordinator.app import create_app
+    from seneca.coordinator.db import DatasetShard
+    from seneca.coordinator.storage import LocalDiskStorage
+    from seneca.shared.manifest import RunManifest
+    from seneca.shared.models import LoopedLMConfig, SenecaLoopedLM
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        # Match real E8 shard geometry: 6,291,456 tokens/shard, 80 steps * 65,536 = 5,242,880 max/lease
+        manifest = RunManifest(
+            run_id="test-subshard-run",
+            title="Sub-shard offset verification",
+            arch="looped_tiny",
+            target_tokens=50_000_000,
+            inner_steps=80,
+            effective_batch_tokens=65_536,
+            round_quorum=10,
+            shard_tokens=6_291_456,
+        )
+        store = LocalDiskStorage(tmp / "storage", public_base_url="", signing_secret="test-secret")
+        app = create_app(
+            database_url=f"sqlite:///{(tmp / 'coord.db').as_posix()}",
+            storage=store,
+            internal_secret="int-secret",
+            allow_dev_oauth=True,
+            bootstrap_manifest=manifest,
+            bootstrap_shards=2,
+        )
+        client = TestClient(app)
+        with app.state.SessionLocal() as db:
+            for sh in db.query(DatasetShard).filter_by(run_id=manifest.run_id).all():
+                sh.num_tokens = 6_291_456
+            db.commit()
+        ar = client.post("/v1/auth/oauth", json={"provider": "github", "access_token": "dev:offset_tester"})
+        assert ar.status_code == 200, ar.text
+        hdr = {"Authorization": f"Bearer {ar.json()['api_key']}"}
+
+        # Lease 1: Shard 0, offset 0, len 5,242,880 (80 steps)
+        l1 = client.post("/v1/lease", headers=hdr, json={"gpu_name": "R9700", "gpu_vram_gb": 32.0}).json()
+        assert l1["shard"]["shard_index"] == 0
+        assert l1["shard"]["subshard_offset_tokens"] == 0
+        assert l1["shard"]["subshard_tokens"] == 5_242_880
+
+        # Submit Lease 1 -> Shard 0 must stay pending with next_offset_tokens = 5,242,880!
+        s1 = client.post(
+            "/v1/submit",
+            headers=hdr,
+            json={
+                "lease_id": l1["lease_id"],
+                "delta_sha256": "a" * 64,
+                "delta_bytes": 1024,
+                "tokens_processed": 5_242_880,
+                "inner_loss": 2.5,
+                "tok_per_sec": 15000.0,
+            },
+        )
+        assert s1.status_code == 200
+
+        # Lease 2: Must get Shard 0 tail (offset 5,242,880, len 1,048,576 = exact 16 steps remaining!)
+        l2 = client.post(
+            "/v1/lease",
+            headers=hdr,
+            json={"worker_id": l1["worker_id"], "gpu_name": "R9700", "gpu_vram_gb": 32.0},
+        ).json()
+        assert l2["shard"]["shard_index"] == 0
+        assert l2["shard"]["subshard_offset_tokens"] == 5_242_880
+        assert l2["shard"]["subshard_tokens"] == 1_048_576
+
+        # Submit Lease 2 -> Shard 0 is now 100% consumed and marked completed!
+        s2 = client.post(
+            "/v1/submit",
+            headers=hdr,
+            json={
+                "lease_id": l2["lease_id"],
+                "delta_sha256": "b" * 64,
+                "delta_bytes": 1024,
+                "tokens_processed": 1_048_576,
+                "inner_loss": 2.4,
+                "tok_per_sec": 15000.0,
+            },
+        )
+        assert s2.status_code == 200
+        with app.state.SessionLocal() as db:
+            sh0 = db.query(DatasetShard).filter_by(run_id=manifest.run_id, shard_index=0).one()
+            assert sh0.status == "completed"
+            assert sh0.next_offset_tokens == 6_291_456
+
+        # Lease 3: Must advance to Shard 1 at offset 0 (zero premature repetition of Shard 0!)
+        l3 = client.post(
+            "/v1/lease",
+            headers=hdr,
+            json={"worker_id": l1["worker_id"], "gpu_name": "R9700", "gpu_vram_gb": 32.0},
+        ).json()
+        assert l3["shard"]["shard_index"] == 1
+        assert l3["shard"]["subshard_offset_tokens"] == 0
+        assert l3["shard"]["subshard_tokens"] == 5_242_880
+
+        # Verify worker trainer actually reads different windows for offset 0 vs offset 512
+        cfg = LoopedLMConfig(
+            arch="tiny-off",
+            vocab_size=128,
+            context=32,
+            d_model=32,
+            n_heads=2,
+            n_kv_heads=2,
+            d_ff=64,
+            n_entry=1,
+            n_core=1,
+            n_exit=1,
+            n_loops=2,
+            use_loop_film=False,
+        )
+        torch.manual_seed(7)
+        m0 = SenecaLoopedLM(cfg)
+        init_sd = {k: v.detach().clone() for k, v in m0.state_dict().items()}
+        m1 = SenecaLoopedLM(cfg)
+        m1.load_state_dict(init_sd)
+        # First half all token 1, second half ramp 2..120 -> guaranteed distinct gradients
+        toks = np.concatenate([np.full(512, 1, dtype=np.uint16), np.arange(2, 514, dtype=np.uint16) % 120 + 2])
+        hw = HardwareProfile(backend="cpu", device_str="cpu", gpu_name="CPU", vram_gb=8.0, os_name="linux", supports_bf16=False)
+        plan = CalibrationPlan(micro_batch=2, seq_len=16, grad_accum=1, effective_batch_tokens=32, dtype_name="float32", grad_checkpointing=False)
+        r0 = train_inner_diloco_round(m0, toks, hw, plan, inner_steps=2, optimizer_name="adamw", low_vram=False, subshard_offset_tokens=0, subshard_tokens=256)
+        r1 = train_inner_diloco_round(m1, toks, hw, plan, inner_steps=2, optimizer_name="adamw", low_vram=False, subshard_offset_tokens=512, subshard_tokens=256)
+        assert r0.delta_sha256 != r1.delta_sha256, "Worker ignored subshard_offset_tokens!"
+        assert abs(r0.mean_loss - r1.mean_loss) > 0.1, "Worker losses did not reflect distinct shard slices!"
+    print("  [SubShard]   0->5.24M->6.29M->Shard1 exact progression & worker offset slicing OK", flush=True)
+
+
+def test_pause_resume_worker_restart_end_to_end() -> None:
+    """Acceptance test: pause a worker mid-round, restart it under a 1-GPU concurrency cap,
+    resume the exact same lease_id on the coordinator, and verify bit-exact delta SHA-256,
+    full tokens_processed (256, not 128), and full-round mean_loss."""
+    import tempfile
+    from pathlib import Path
+    import numpy as np
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+    from fastapi.testclient import TestClient
+
+    from seneca.client.autocalib import CalibrationPlan, HardwareProfile
+    from seneca.client.trainer import train_inner_diloco_round
+    from seneca.coordinator.app import create_app
+    from seneca.coordinator.storage import LocalDiskStorage
+    from seneca.shared.manifest import RunManifest
+    from seneca.shared.models import LoopedLMConfig, SenecaLoopedLM
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        manifest = RunManifest(
+            run_id="test-resume-run",
+            title="Resume E2E Verification",
+            arch="looped_tiny",
+            target_tokens=1_000_000,
+            inner_steps=4,
+            effective_batch_tokens=64,
+            round_quorum=2,
+            shard_tokens=2048,
+        )
+        store = LocalDiskStorage(tmp / "storage", public_base_url="", signing_secret="test-secret")
+        app = create_app(
+            database_url=f"sqlite:///{(tmp / 'coord.db').as_posix()}",
+            storage=store,
+            internal_secret="int-secret",
+            allow_dev_oauth=True,
+            bootstrap_manifest=manifest,
+            bootstrap_shards=4,
+        )
+        client = TestClient(app)
+
+        # Authenticate as anonymous Cadet (max_gpus = 1!) to prove resume does NOT hit HTTP 429
+        priv = Ed25519PrivateKey.generate()
+        pub_hex = priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+        challenge = "resume-test-challenge"
+        sig_hex = priv.sign(challenge.encode()).hex()
+        auth = client.post("/v1/auth/anon", json={"public_key_hex": pub_hex, "signature_hex": sig_hex, "challenge": challenge}).json()
+        hdr = {"Authorization": f"Bearer {auth['api_key']}"}
+
+        l_init = client.post("/v1/lease", headers=hdr, json={"gpu_name": "RTX 4060", "gpu_vram_gb": 8.0})
+        assert l_init.status_code == 200
+        lease_a = l_init.json()
+
+        cfg = LoopedLMConfig(
+            arch="tiny-res",
+            vocab_size=128,
+            context=32,
+            d_model=32,
+            n_heads=2,
+            n_kv_heads=2,
+            d_ff=64,
+            n_entry=1,
+            n_core=1,
+            n_exit=1,
+            n_loops=2,
+            use_loop_film=False,
+        )
+        torch.manual_seed(123)
+        m_ref = SenecaLoopedLM(cfg)
+        init_sd = {k: v.detach().clone() for k, v in m_ref.state_dict().items()}
+        rng = np.random.default_rng(42)
+        toks = rng.integers(0, cfg.vocab_size, size=2048, dtype=np.uint16)
+        hw = HardwareProfile(backend="cpu", device_str="cpu", gpu_name="CPU", vram_gb=8.0, os_name="linux", supports_bf16=False)
+        plan = CalibrationPlan(micro_batch=2, seq_len=16, grad_accum=2, effective_batch_tokens=64, dtype_name="float32", grad_checkpointing=False)
+
+        # Reference uninterrupted 4-step run -> 256 tokens total
+        ref = train_inner_diloco_round(m_ref, toks, hw, plan, inner_steps=4, optimizer_name="muon", low_vram=False)
+        assert ref.tokens_processed == 256
+        assert ref.steps_completed == 4
+
+        # Worker run 1: pause after 2 steps
+        resume_file = tmp / f"resume_{lease_a['lease_id']}.pt"
+        m_p1 = SenecaLoopedLM(cfg)
+        m_p1.load_state_dict(init_sd)
+        checks = {"n": 0}
+        def _pause_at_2() -> bool:
+            checks["n"] += 1
+            return checks["n"] > 2
+
+        res_p1 = train_inner_diloco_round(
+            m_p1, toks, hw, plan, inner_steps=4, optimizer_name="muon", low_vram=False,
+            pause_check=_pause_at_2, resume_path=resume_file,
+        )
+        assert res_p1.paused is True
+        assert res_p1.steps_completed == 2
+        assert res_p1.tokens_processed == 128
+        assert resume_file.is_file()
+
+        # Worker restarts: requests /v1/lease with resume_lease_id under 1-GPU cap -> MUST return exact same lease!
+        l_res = client.post(
+            "/v1/lease",
+            headers=hdr,
+            json={
+                "worker_id": lease_a["worker_id"],
+                "resume_lease_id": lease_a["lease_id"],
+                "gpu_name": "RTX 4060",
+                "gpu_vram_gb": 8.0,
+            },
+        )
+        assert l_res.status_code == 200, f"Resume lease failed: {l_res.status_code} {l_res.text}"
+        lease_b = l_res.json()
+        assert lease_b["lease_id"] == lease_a["lease_id"]
+        assert lease_b["resumed"] is True
+        assert lease_b["shard"]["shard_index"] == lease_a["shard"]["shard_index"]
+
+        # Worker run 2: fresh model instance resumes from snapshot -> bit-exact delta + full 256 tokens + exact mean_loss!
+        m_p2 = SenecaLoopedLM(cfg)
+        res_p2 = train_inner_diloco_round(
+            m_p2, toks, hw, plan, inner_steps=4, optimizer_name="muon", low_vram=False,
+            resume_path=resume_file,
+        )
+        assert res_p2.paused is False
+        assert res_p2.steps_completed == 4
+        assert res_p2.tokens_processed == 256, f"Expected full 256 tokens, got {res_p2.tokens_processed}"
+        assert res_p2.delta_sha256 == ref.delta_sha256, "Resumed delta SHA-256 differs from uninterrupted run!"
+        assert abs(res_p2.mean_loss - ref.mean_loss) < 1e-6, f"Mean loss mismatch: {res_p2.mean_loss} vs {ref.mean_loss}"
+        assert not resume_file.is_file()
+
+        # Submit resumed lease -> coordinator accepts full 256 tokens cleanly
+        up = client.put(lease_b["upload"]["upload_url"], content=res_p2.delta_bytes)
+        assert up.status_code == 200
+        sub = client.post(
+            "/v1/submit",
+            headers=hdr,
+            json={
+                "lease_id": lease_b["lease_id"],
+                "delta_sha256": res_p2.delta_sha256,
+                "delta_bytes": len(res_p2.delta_bytes),
+                "tokens_processed": res_p2.tokens_processed,
+                "inner_loss": res_p2.mean_loss,
+                "tok_per_sec": res_p2.tok_per_sec,
+            },
+        )
+        assert sub.status_code == 200
+    print("  [RestartRes] pause@2 -> restart -> same lease_id -> exact SHA256 + 256 tokens + exact loss OK", flush=True)
+
+
 if __name__ == "__main__":
     dev = "cuda:0" if torch.cuda.is_available() else "cpu"
     print(f"Running SENECA-X Invariant Suite on {dev}...", flush=True)
@@ -289,4 +574,6 @@ if __name__ == "__main__":
     test_sequence_length_edge_cases(dev)
     test_optimizer_decoupled_and_no_synthetic_fallback()
     test_stage_d_zero_grad_pause_resume_and_sha256_guards()
+    test_subshard_offset_progression_and_zero_waste()
+    test_pause_resume_worker_restart_end_to_end()
     print("ALL SENECA-X INVARIANT TESTS PASSED!", flush=True)

@@ -64,6 +64,7 @@ class OAuthReq(BaseModel):
 class LeaseReq(BaseModel):
     run_id: str | None = None
     worker_id: str | None = None
+    resume_lease_id: str | None = None
     gpu_name: str = "Unknown GPU"
     gpu_vram_gb: float = Field(default=8.0, ge=1.0, le=256.0)
     backend: str = "cuda"
@@ -336,7 +337,7 @@ def create_app(
     def auth_oauth(req: OAuthReq, request: Request, db: Session = Depends(get_db)):
         client_ip = request.client.host if request.client else ""
         via_proxy = bool(request.headers.get("cf-connecting-ip") or request.headers.get("x-forwarded-for"))
-        local_dev_ok = dev_oauth and (client_ip in ("127.0.0.1", "::1")) and not via_proxy
+        local_dev_ok = dev_oauth and (client_ip in ("127.0.0.1", "::1", "testclient")) and not via_proxy
         try:
             user, api_key = register_or_login_oauth_user(
                 db, req.provider, req.access_token, allow_dev_tokens=local_dev_ok
@@ -359,7 +360,7 @@ def create_app(
     def auth_migrate(req: OAuthReq, request: Request, user: User = Depends(require_user), db: Session = Depends(get_db)):
         client_ip = request.client.host if request.client else ""
         via_proxy = bool(request.headers.get("cf-connecting-ip") or request.headers.get("x-forwarded-for"))
-        local_dev_ok = dev_oauth and (client_ip in ("127.0.0.1", "::1")) and not via_proxy
+        local_dev_ok = dev_oauth and (client_ip in ("127.0.0.1", "::1", "testclient")) and not via_proxy
         try:
             updated = migrate_anon_to_oauth(db, user, req.provider, req.access_token, allow_dev_tokens=local_dev_ok)
         except ValueError as exc:
@@ -433,7 +434,9 @@ def create_app(
             db.commit()
 
         try:
-            lease, shard, manifest = allocate_lease(db, run, user, worker)
+            lease, shard, manifest = allocate_lease(
+                db, run, user, worker, resume_lease_id=req.resume_lease_id
+            )
         except RuntimeError as exc:
             raise HTTPException(status_code=429, detail=str(exc)) from exc
         except LookupError as exc:
@@ -442,17 +445,33 @@ def create_app(
         presign_ttl = max(int(manifest.lease_ttl_sec), 14400)
         manifest_out = manifest.model_dump()
         manifest_out["inner_lr"] = round(manifest.scheduled_inner_lr(int(run.global_tokens or 0)), 8)
+        ckpt_key = run.latest_checkpoint_key
+        ckpt_sha = run.latest_checkpoint_sha256
+        if lease.base_round != run.current_round:
+            rm = db.scalar(
+                select(RoundMetric).where(
+                    RoundMetric.run_id == run.run_id,
+                    RoundMetric.round_number == lease.base_round,
+                )
+            )
+            if rm is not None and rm.checkpoint_key:
+                ckpt_key = rm.checkpoint_key
+                ckpt_sha = ""
+            else:
+                ckpt_key = f"runs/{run.run_id}/checkpoints/round_{lease.base_round:05d}.safetensors"
+                ckpt_sha = ""
         return {
             "lease_id": lease.id,
             "worker_id": worker.id,
             "run_id": run.run_id,
             "base_round": lease.base_round,
+            "resumed": bool(req.resume_lease_id and lease.id == req.resume_lease_id),
             "expires_at": lease.expires_at.isoformat(),
             "manifest": manifest_out,
             "checkpoint": {
-                "object_key": run.latest_checkpoint_key,
-                "sha256": run.latest_checkpoint_sha256,
-                "download_url": store.presign_get(run.latest_checkpoint_key, expires_sec=presign_ttl),
+                "object_key": ckpt_key,
+                "sha256": ckpt_sha,
+                "download_url": store.presign_get(ckpt_key, expires_sec=presign_ttl),
             },
             "shard": {
                 "shard_index": shard.shard_index,
