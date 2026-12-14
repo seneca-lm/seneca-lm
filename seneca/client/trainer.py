@@ -270,6 +270,8 @@ def train_inner_diloco_round(
     start_step = 0
     if resume_path is not None and resume_path.is_file():
         snap = torch.load(str(resume_path), map_location="cpu", weights_only=False)
+        if "start_state" in snap and isinstance(snap["start_state"], dict):
+            start_state = {k: v.detach().float().cpu().clone() for k, v in snap["start_state"].items()}
         model.load_state_dict(snap["model"])
         optimizer.load_state_dict(snap["optimizer"])
         start_step = int(snap.get("step", 0))
@@ -342,7 +344,15 @@ def train_inner_diloco_round(
             paused = True
             if resume_path is not None:
                 resume_path.parent.mkdir(parents=True, exist_ok=True)
-                torch.save({"model": model.state_dict(), "optimizer": optimizer.state_dict(), "step": step}, str(resume_path))
+                torch.save(
+                    {
+                        "model": model.state_dict(),
+                        "optimizer": optimizer.state_dict(),
+                        "start_state": start_state,
+                        "step": step,
+                    },
+                    str(resume_path),
+                )
             break
 
         optimizer.zero_grad(set_to_none=True)
