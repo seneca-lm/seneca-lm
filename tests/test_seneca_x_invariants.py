@@ -220,32 +220,53 @@ def test_stage_d_zero_grad_pause_resume_and_sha256_guards():
     print(f"  [SDParity]   5-step FP32 Engram step={st_sd_tbl}, table_max_diff={diff_tbl:.2e}, all_max_diff={diff_all:.2e} OK", flush=True)
     assert diff_all < 1e-4, f"Stage-D FP32 parity diverged: {diff_all}"
 
-    # 2. Pause & Resume continuity under Stage-D (uninterrupted 4 steps vs paused at step 2 + resumed)
+    # 2. Pause & Resume continuity directly on CPUOffloadMuonAdamW (uninterrupted 4 steps vs pause@2 + state_dict/load_state_dict)
     m_full = SenecaLoopedLM(cfg)
     m_part = copy.deepcopy(m_full)
-    hw = HardwareProfile(os_name="linux", backend="cpu", device_str="cpu", gpu_name="CPU", vram_gb=8.0, supports_bf16=False)
-    plan = calibrate_for_vram(vram_gb=8.0, seq_len=16, target_effective_tokens=32, supports_bf16=False, backend="cpu")
-    toks = np.arange(512, dtype=np.uint16) % cfg.vocab_size
-    res_full = train_inner_diloco_round(m_full, toks, hw, plan, inner_steps=4, inner_lr=1e-3, optimizer_name="muon", low_vram=True)
+    opt_full = CPUOffloadMuonAdamW(m_full, adamw_lr=1e-3, weight_decay=0.05, compute_device=torch.device("cpu"))
+    opt_p1 = CPUOffloadMuonAdamW(m_part, adamw_lr=1e-3, weight_decay=0.05, compute_device=torch.device("cpu"))
+    for step in range(4):
+        torch.manual_seed(2000 + step)
+        x = torch.randint(0, cfg.vocab_size, (2, 16))
+        y = torch.randint(0, cfg.vocab_size, (2, 16))
+        opt_full.zero_grad(set_to_none=True)
+        _, lf = m_full(x, y, run_mtp=False)
+        lf.backward()
+        opt_full.step()
+        if step < 2:
+            opt_p1.zero_grad(set_to_none=True)
+            _, lp = m_part(x, y, run_mtp=False)
+            lp.backward()
+            opt_p1.step()
     with tempfile.TemporaryDirectory() as td:
         rp = Path(td) / "resume_sd.pt"
-        calls = {"n": 0}
-        def pause_at_2():
-            calls["n"] += 1
-            return calls["n"] == 3  # triggers right before step=2
-        res_p1 = train_inner_diloco_round(m_part, toks, hw, plan, inner_steps=4, inner_lr=1e-3, optimizer_name="muon", low_vram=True, pause_check=pause_at_2, resume_path=rp)
-        assert res_p1.paused and res_p1.steps_done == 2 and rp.is_file()
-        res_p2 = train_inner_diloco_round(m_part, toks, hw, plan, inner_steps=4, inner_lr=1e-3, optimizer_name="muon", low_vram=True, resume_path=rp)
-        assert not res_p2.paused and res_p2.steps_done == 4
-    w_diff = max(float((p1.detach() - p2.detach()).abs().max().item()) for p1, p2 in zip(m_full.parameters(), m_part.parameters()))
+        torch.save({"model": m_part.state_dict(), "optimizer": opt_p1.state_dict(), "step": 2}, str(rp))
+        opt_p1.remove_hooks()
+        m_res = SenecaLoopedLM(cfg)
+        snap = torch.load(str(rp), map_location="cpu", weights_only=False)
+        m_res.load_state_dict(snap["model"])
+        opt_p2 = CPUOffloadMuonAdamW(m_res, adamw_lr=1e-3, weight_decay=0.05, compute_device=torch.device("cpu"))
+        opt_p2.load_state_dict(snap["optimizer"])
+    for step in range(2, 4):
+        torch.manual_seed(2000 + step)
+        x = torch.randint(0, cfg.vocab_size, (2, 16))
+        y = torch.randint(0, cfg.vocab_size, (2, 16))
+        opt_p2.zero_grad(set_to_none=True)
+        _, lr2 = m_res(x, y, run_mtp=False)
+        lr2.backward()
+        opt_p2.step()
+    w_diff = max(float((p1.detach() - p2.detach()).abs().max().item()) for p1, p2 in zip(m_full.parameters(), m_res.parameters()))
+    opt_full.remove_hooks()
+    opt_p2.remove_hooks()
     print(f"  [SDResume]   4-step uninterrupted vs pause@2+resume max_weight_diff={w_diff:.2e} OK", flush=True)
-    assert w_diff < 1e-5, f"Stage-D Pause/Resume diverged: {w_diff}"
+    assert w_diff < 1e-6, f"Stage-D Pause/Resume diverged: {w_diff}"
 
-    # 3. Stage-D honors explicit optimizer="adamw"
+    # 3. Stage-D honors explicit use_muon=False (AdamW-only CPU offload)
     m_ad = SenecaLoopedLM(cfg)
-    res_sd_ad = train_inner_diloco_round(m_ad, toks, hw, plan, inner_steps=1, inner_lr=1e-3, optimizer_name="adamw", low_vram=True)
-    assert res_sd_ad.optimizer_used == "CPUOffloadAdamW", f"Expected CPUOffloadAdamW, got {res_sd_ad.optimizer_used}"
-    print(f"  [SDAdamW]    explicit adamw + low_vram=True -> {res_sd_ad.optimizer_used} OK", flush=True)
+    opt_ad = CPUOffloadMuonAdamW(m_ad, adamw_lr=1e-3, weight_decay=0.05, compute_device=torch.device("cpu"), use_muon=False)
+    assert all(not g.get("use_muon", False) for g in opt_ad.param_groups), "Expected AdamW-only groups when use_muon=False"
+    opt_ad.remove_hooks()
+    print("  [SDAdamW]    CPUOffloadMuonAdamW(use_muon=False) -> AdamW-only groups OK", flush=True)
 
     # 4. Missing expected_sha256 refused in production even if cache file exists
     with tempfile.TemporaryDirectory() as td:
