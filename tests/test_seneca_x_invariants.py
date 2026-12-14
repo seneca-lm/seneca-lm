@@ -178,7 +178,7 @@ def test_stage_d_zero_grad_pause_resume_and_sha256_guards():
     from seneca.shared.models import LoopedLMConfig, SenecaLoopedLM
     from seneca.shared.optim import build_muon_adamw, CPUOffloadMuonAdamW
     from seneca.client.trainer import train_inner_diloco_round
-    from seneca.client.autocalib import HardwareProfile, CalibrationPlan
+    from seneca.client.autocalib import HardwareProfile, calibrate_for_vram
     from seneca.client.cli import _download_cached_file
 
     # 1. Zero-grad Engram step-counter & weight parity between MuonAdamW and CPUOffloadMuonAdamW (5 FP32 CPU steps)
@@ -224,7 +224,7 @@ def test_stage_d_zero_grad_pause_resume_and_sha256_guards():
     m_full = SenecaLoopedLM(cfg)
     m_part = copy.deepcopy(m_full)
     hw = HardwareProfile(os_name="linux", backend="cpu", device_str="cpu", gpu_name="CPU", vram_gb=8.0, supports_bf16=False)
-    plan = CalibrationPlan(seq_len=16, micro_batch=2, grad_accum=1, effective_batch_tokens=32, grad_checkpointing=False, dtype_name="float32", est_vram_gb=1.0)
+    plan = calibrate_for_vram(vram_gb=8.0, seq_len=16, target_effective_tokens=32, supports_bf16=False, backend="cpu")
     toks = np.arange(512, dtype=np.uint16) % cfg.vocab_size
     res_full = train_inner_diloco_round(m_full, toks, hw, plan, inner_steps=4, inner_lr=1e-3, optimizer_name="muon", low_vram=True)
     with tempfile.TemporaryDirectory() as td:
