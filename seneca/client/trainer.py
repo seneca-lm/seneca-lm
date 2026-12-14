@@ -196,9 +196,14 @@ def train_inner_diloco_round(
     use_muon = opt_key in ("muon", "auto")
     if use_low_vram:
         optimizer = CPUOffloadMuonAdamW(
-            model, adamw_lr=inner_lr, weight_decay=weight_decay, compute_device=device
+            model,
+            adamw_lr=inner_lr,
+            weight_decay=weight_decay,
+            compute_device=device,
+            use_muon=use_muon,
+            initial_fp32_state=start_state,
         )
-        optimizer_used = "CPUOffloadMuonAdamW"
+        optimizer_used = "CPUOffloadMuonAdamW" if use_muon else "CPUOffloadAdamW"
     elif use_muon:
         optimizer = build_muon_adamw(model, adamw_lr=inner_lr, weight_decay=weight_decay)
         optimizer_used = "MuonAdamW"

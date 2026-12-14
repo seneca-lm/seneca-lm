@@ -37,6 +37,7 @@ from seneca.coordinator.scheduler import (
     bootstrap_demo_run,
     record_heartbeat,
     record_submission,
+    release_lease,
 )
 from seneca.coordinator.storage import LocalDiskStorage, StorageBackend, build_storage_from_env
 from seneca.shared.manifest import RunManifest
@@ -73,6 +74,11 @@ class LeaseReq(BaseModel):
 class HeartbeatReq(BaseModel):
     lease_id: str
     tok_per_sec: float = 0.0
+
+
+class ReleaseLeaseReq(BaseModel):
+    lease_id: str
+    reason: str = "client_abort"
 
 
 class SubmitReq(BaseModel):
@@ -480,6 +486,14 @@ def create_app(
             "status": lease.status,
             "expires_at": lease.expires_at.isoformat(),
         }
+
+    @app.post("/v1/lease/release")
+    def post_release_lease(req: ReleaseLeaseReq, user: User = Depends(require_user), db: Session = Depends(get_db)):
+        try:
+            lease = release_lease(db, req.lease_id, user, reason=req.reason)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"lease_id": lease.id, "status": lease.status}
 
     @app.post("/v1/submit")
     def post_submit(req: SubmitReq, user: User = Depends(require_user), db: Session = Depends(get_db)):

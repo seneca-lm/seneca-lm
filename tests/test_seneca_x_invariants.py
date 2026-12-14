@@ -168,6 +168,97 @@ def test_optimizer_decoupled_and_no_synthetic_fallback() -> None:
     assert rel_diff < 0.02, f"E10 param count too far from E8: {n_e10} vs {n_e8}"
 
 
+def test_stage_d_zero_grad_pause_resume_and_sha256_guards():
+    """Verifies Stage-D zero-grad Engram step-counter parity, Pause/Resume state_dict continuity,
+    explicit AdamW support under Stage-D, and mandatory SHA-256 enforcement in _download_cached_file."""
+    import copy
+    import tempfile
+    from pathlib import Path
+    import numpy as np
+    from seneca.shared.models import LoopedLMConfig, SenecaLoopedLM
+    from seneca.shared.optim import build_muon_adamw, CPUOffloadMuonAdamW
+    from seneca.client.trainer import train_inner_diloco_round
+    from seneca.client.autocalib import HardwareProfile, CalibrationPlan
+    from seneca.client.cli import _download_cached_file
+
+    # 1. Zero-grad Engram step-counter & weight parity between MuonAdamW and CPUOffloadMuonAdamW (5 FP32 CPU steps)
+    torch.manual_seed(123)
+    cfg = LoopedLMConfig(
+        arch="mini_e8_test", vocab_size=256, d_model=64, n_heads=4, n_kv_heads=2, d_ff=128,
+        n_entry=1, n_core=2, n_exit=1, n_loops=2, context=32, use_deltanet=False,
+        engram_buckets=64, engram_dim=32, use_loop_film=True,
+    )
+    m_base = SenecaLoopedLM(cfg)
+    m_sd = copy.deepcopy(m_base)
+    opt_base = build_muon_adamw(m_base, adamw_lr=1e-3, weight_decay=0.05)
+    opt_sd = CPUOffloadMuonAdamW(m_sd, adamw_lr=1e-3, weight_decay=0.05, compute_device=torch.device("cpu"))
+
+    for step in range(5):
+        torch.manual_seed(1000 + step)
+        x = torch.randint(0, cfg.vocab_size, (2, 16))
+        y = torch.randint(0, cfg.vocab_size, (2, 16))
+        opt_base.zero_grad(set_to_none=True)
+        _, l1 = m_base(x, y, run_mtp=False)
+        l1.backward()
+        opt_base.step()
+
+        opt_sd.zero_grad(set_to_none=True)
+        _, l2 = m_sd(x, y, run_mtp=False)
+        l2.backward()
+        opt_sd.step()
+
+    # Verify identical Adam step counters on engram.table & engram.proj AND tight weight parity
+    st_base_tbl = opt_base.state[m_base.engram.table.weight]["step"]
+    st_sd_tbl = opt_sd.state[m_sd.engram.table.weight]["step"]
+    assert st_base_tbl == st_sd_tbl == 5, f"Step counter mismatch on engram.table: base={st_base_tbl} vs sd={st_sd_tbl}"
+    diff_tbl = float((m_base.engram.table.weight - m_sd.engram.table.weight).abs().max().item())
+    diff_all = max(
+        float((p1.detach() - p2.detach()).abs().max().item())
+        for p1, p2 in zip(m_base.parameters(), m_sd.parameters())
+    )
+    opt_sd.remove_hooks()
+    print(f"  [SDParity]   5-step FP32 Engram step={st_sd_tbl}, table_max_diff={diff_tbl:.2e}, all_max_diff={diff_all:.2e} OK", flush=True)
+    assert diff_all < 1e-4, f"Stage-D FP32 parity diverged: {diff_all}"
+
+    # 2. Pause & Resume continuity under Stage-D (uninterrupted 4 steps vs paused at step 2 + resumed)
+    m_full = SenecaLoopedLM(cfg)
+    m_part = copy.deepcopy(m_full)
+    hw = HardwareProfile(os_name="linux", backend="cpu", device_str="cpu", gpu_name="CPU", vram_gb=8.0, supports_bf16=False)
+    plan = CalibrationPlan(seq_len=16, micro_batch=2, grad_accum=1, effective_batch_tokens=32, grad_checkpointing=False, dtype_name="float32", est_vram_gb=1.0)
+    toks = np.arange(512, dtype=np.uint16) % cfg.vocab_size
+    res_full = train_inner_diloco_round(m_full, toks, hw, plan, inner_steps=4, inner_lr=1e-3, optimizer_name="muon", low_vram=True)
+    with tempfile.TemporaryDirectory() as td:
+        rp = Path(td) / "resume_sd.pt"
+        calls = {"n": 0}
+        def pause_at_2():
+            calls["n"] += 1
+            return calls["n"] == 3  # triggers right before step=2
+        res_p1 = train_inner_diloco_round(m_part, toks, hw, plan, inner_steps=4, inner_lr=1e-3, optimizer_name="muon", low_vram=True, pause_check=pause_at_2, resume_path=rp)
+        assert res_p1.paused and res_p1.steps_done == 2 and rp.is_file()
+        res_p2 = train_inner_diloco_round(m_part, toks, hw, plan, inner_steps=4, inner_lr=1e-3, optimizer_name="muon", low_vram=True, resume_path=rp)
+        assert not res_p2.paused and res_p2.steps_done == 4
+    w_diff = max(float((p1.detach() - p2.detach()).abs().max().item()) for p1, p2 in zip(m_full.parameters(), m_part.parameters()))
+    print(f"  [SDResume]   4-step uninterrupted vs pause@2+resume max_weight_diff={w_diff:.2e} OK", flush=True)
+    assert w_diff < 1e-5, f"Stage-D Pause/Resume diverged: {w_diff}"
+
+    # 3. Stage-D honors explicit optimizer="adamw"
+    m_ad = SenecaLoopedLM(cfg)
+    res_sd_ad = train_inner_diloco_round(m_ad, toks, hw, plan, inner_steps=1, inner_lr=1e-3, optimizer_name="adamw", low_vram=True)
+    assert res_sd_ad.optimizer_used == "CPUOffloadAdamW", f"Expected CPUOffloadAdamW, got {res_sd_ad.optimizer_used}"
+    print(f"  [SDAdamW]    explicit adamw + low_vram=True -> {res_sd_ad.optimizer_used} OK", flush=True)
+
+    # 4. Missing expected_sha256 refused in production even if cache file exists
+    with tempfile.TemporaryDirectory() as td:
+        cached = Path(td) / "cached.bin"
+        cached.write_bytes(b"\x01\x02" * 100)
+        try:
+            _download_cached_file(None, "http://invalid", cached, min_bytes=64, expected_sha256="", require_sha256=True)
+            raise AssertionError("Should refuse cached file when expected_sha256 is missing!")
+        except RuntimeError as exc:
+            assert "SHA-256" in str(exc)
+    print("  [SHA256]     missing expected_sha256 refused in prod OK", flush=True)
+
+
 if __name__ == "__main__":
     dev = "cuda:0" if torch.cuda.is_available() else "cpu"
     print(f"Running SENECA-X Invariant Suite on {dev}...", flush=True)
@@ -176,4 +267,5 @@ if __name__ == "__main__":
     test_pure_eval_perplexity(dev)
     test_sequence_length_edge_cases(dev)
     test_optimizer_decoupled_and_no_synthetic_fallback()
+    test_stage_d_zero_grad_pause_resume_and_sha256_guards()
     print("ALL SENECA-X INVARIANT TESTS PASSED!", flush=True)

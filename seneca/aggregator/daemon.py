@@ -225,36 +225,7 @@ def run_single_aggregation_cycle(
                     }
                 )
 
-        baseline_ppl: float | None = None
-        holdout_fn = None
-        if holdout_batches:
-            if baseline_cache is not None and ckpt_key and ckpt_key in baseline_cache:
-                baseline_ppl = baseline_cache[ckpt_key]
-            else:
-                baseline_ppl = evaluate_holdout_ppl(model, outer_opt.master_weights, holdout_batches, device=dev)
-                if baseline_cache is not None and ckpt_key:
-                    baseline_cache[ckpt_key] = baseline_ppl
-
-            if not canary_monitor_only:
-                def _eval_delta(agg_d: dict[str, torch.Tensor]) -> float:
-                    cand_w = outer_opt.preview_step(agg_d)
-                    return evaluate_holdout_ppl(model, cand_w, holdout_batches, device=dev)
-
-                holdout_fn = _eval_delta
-
-        report = verify_and_aggregate(
-            candidates=candidates,
-            expected_shapes=expected_shapes,
-            cosine_min_sim=manifest.cosine_min_sim,
-            trim_ratio=manifest.trim_ratio,
-            max_norm_ratio=manifest.max_norm_ratio,
-            max_staleness=manifest.max_staleness,
-            holdout_eval_fn=holdout_fn,
-            baseline_val_ppl=baseline_ppl,
-            max_val_ppl_regression=manifest.max_val_ppl_regression,
-        )
-
-        # Load persistent outer Nesterov velocity + Delayed-Nesterov buffer if present
+        # Load persistent outer Nesterov velocity + Delayed-Nesterov buffer BEFORE any preview_step()!
         vel_key = f"runs/{payload['run_id']}/checkpoints/outer_velocity.safetensors"
         buf_key = f"runs/{payload['run_id']}/checkpoints/outer_delay_buffer.safetensors"
         meta_key = f"runs/{payload['run_id']}/checkpoints/outer_delay_meta.json"
@@ -280,6 +251,38 @@ def run_single_aggregation_cycle(
                 except Exception:
                     pass
 
+        has_vel = any(float(v.abs().max().item()) > 0.0 for v in outer_opt.velocity.values())
+        cold_scale = 1.0 / (1.0 + outer_opt.momentum) if not has_vel else 1.0
+
+        baseline_ppl: float | None = None
+        holdout_fn = None
+        if holdout_batches:
+            if baseline_cache is not None and ckpt_key and ckpt_key in baseline_cache:
+                baseline_ppl = baseline_cache[ckpt_key]
+            else:
+                baseline_ppl = evaluate_holdout_ppl(model, outer_opt.master_weights, holdout_batches, device=dev)
+                if baseline_cache is not None and ckpt_key:
+                    baseline_cache[ckpt_key] = baseline_ppl
+
+            if not canary_monitor_only:
+                def _eval_delta(agg_d: dict[str, torch.Tensor]) -> float:
+                    cand_w = outer_opt.preview_step(agg_d, lr_scale=cold_scale)
+                    return evaluate_holdout_ppl(model, cand_w, holdout_batches, device=dev)
+
+                holdout_fn = _eval_delta
+
+        report = verify_and_aggregate(
+            candidates=candidates,
+            expected_shapes=expected_shapes,
+            cosine_min_sim=manifest.cosine_min_sim,
+            trim_ratio=manifest.trim_ratio,
+            max_norm_ratio=manifest.max_norm_ratio,
+            max_staleness=manifest.max_staleness,
+            holdout_eval_fn=holdout_fn,
+            baseline_val_ppl=baseline_ppl,
+            max_val_ppl_regression=manifest.max_val_ppl_regression,
+        )
+
         # Staleness-aware outer LR damping: weighted_trimmed_mean normalizes weights to 1.0 even
         # when all submissions are stale, so we must damp lr_scale explicitly by mean staleness!
         accepted_ids = {v.submission_id for v in report.verdicts if v.status == "accepted"}
@@ -291,8 +294,6 @@ def run_single_aggregation_cycle(
         )
         # Gentle staleness scaling (0->1.0, 1->0.74, 2->0.59) paired with adaptive val_ppl line-search
         # below so staggered multi-GPU pods don't get choked to 10% LR while still preventing overshoots!
-        has_vel = any(float(v.abs().max().item()) > 0.0 for v in outer_opt.velocity.values())
-        cold_scale = 1.0 / (1.0 + outer_opt.momentum) if not has_vel else 1.0
         lr_scale = (1.0 / (1.0 + 0.35 * mean_staleness)) * cold_scale
 
         new_round = int(payload["current_round"]) + 1
@@ -371,7 +372,8 @@ def run_single_aggregation_cycle(
                     val_ppl_after = baseline_ppl
             else:
                 outer_opt.step(report.aggregated_delta, lr_scale=lr_scale)
-                if holdout_batches and canary_monitor_only:
+                if holdout_batches:
+                    # Always log & cache the exact Val-PPL of the committed post-step checkpoint weights!
                     val_ppl_after = evaluate_holdout_ppl(model, outer_opt.master_weights, holdout_batches, device=dev)
 
         ckpt_bytes, ckpt_sha = outer_opt.export_safetensors_bytes(dtype=torch.bfloat16)

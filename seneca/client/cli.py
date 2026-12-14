@@ -254,10 +254,14 @@ def _download_cached_file(
     label: str = "",
     expected_sha256: str = "",
     max_retries: int = 3,
+    require_sha256: bool = True,
 ) -> tuple[bool, int]:
     """Downloads `url` into `dest` atomically with a global single-flight lock, retries with backoff,
-    and mandatory SHA-256 verification whenever `expected_sha256` is provided."""
+    and mandatory SHA-256 verification (enforced in production unless SENECA_ALLOW_UNVERIFIED_CACHE=1)."""
     exp_sha = (expected_sha256 or "").strip().lower()
+    allow_unverified = os.getenv("SENECA_ALLOW_UNVERIFIED_CACHE", "0").strip().lower() in ("1", "true", "yes")
+    if require_sha256 and not exp_sha and not allow_unverified:
+        raise RuntimeError(f"Missing expected SHA-256 for {label or dest.name}; refusing unverified cache/download in production.")
 
     def _valid(p: Path) -> bool:
         if not p.is_file() or p.stat().st_size < min_bytes:
@@ -620,6 +624,17 @@ def cmd_join(args: argparse.Namespace) -> int:
                 ckpt_sha = str(lease["checkpoint"].get("sha256") or "")
                 ckpt_dir = shared_cache / "checkpoints" / run_slug
                 ckpt_path = ckpt_dir / f"round_{int(lease['base_round']):05d}.safetensors"
+                def _release_aborted_lease(reason: str) -> None:
+                    try:
+                        client.post(
+                            "/v1/lease/release",
+                            headers=headers,
+                            json={"lease_id": lease["lease_id"], "reason": reason},
+                            timeout=10.0,
+                        )
+                    except Exception:
+                        pass
+
                 try:
                     hit, nbytes = _download_cached_file(
                         client,
@@ -628,6 +643,7 @@ def cmd_join(args: argparse.Namespace) -> int:
                         min_bytes=33,
                         label=f"{run_slug}/round_{int(lease['base_round']):05d}.safetensors",
                         expected_sha256=ckpt_sha,
+                        require_sha256=True,
                     )
                     if nbytes <= 32:
                         raise RuntimeError(f"checkpoint too small ({nbytes} bytes)")
@@ -647,15 +663,16 @@ def cmd_join(args: argparse.Namespace) -> int:
                         except Exception:
                             pass
                 except Exception as exc:
+                    _release_aborted_lease("checkpoint_failed")
                     _emit(
-                        f"[SENECA] Checkpoint download/verification failed ({exc}) — aborting lease cleanly (refusing to train on stale/unverified weights).",
+                        f"[SENECA] Checkpoint download/verification failed ({exc}) — released lease cleanly (refusing to train on stale/unverified weights).",
                         {"error": "checkpoint_failed", "detail": str(exc)},
                         args.headless,
                     )
                     time.sleep(10.0)
                     continue
 
-                # Download & verify training shard (hard-abort lease on failure — never train on synthetic random data in prod!)
+                # Download & verify training shard (hard-abort & release lease on failure — never train on synthetic random data in prod!)
                 shard_url = _resolve_storage_url(lease["shard"]["download_url"], url)
                 shard_sha = str(lease["shard"].get("sha256") or "")
                 shard_path = shared_cache / "shards" / ds_slug / f"shard_{int(lease['shard']['shard_index']):05d}.bin"
@@ -667,11 +684,13 @@ def cmd_join(args: argparse.Namespace) -> int:
                         min_bytes=64,
                         label=f"{ds_slug}/shard_{int(lease['shard']['shard_index']):05d}.bin",
                         expected_sha256=shard_sha,
+                        require_sha256=True,
                     )
                     tokens = load_token_shard(shard_path, vocab_size=model.cfg.vocab_size, allow_synthetic=False)
                 except Exception as exc:
+                    _release_aborted_lease("shard_failed")
                     _emit(
-                        f"[SENECA] Training shard download/verification failed ({exc}) — aborting lease cleanly (no synthetic fallback).",
+                        f"[SENECA] Training shard download/verification failed ({exc}) — released lease cleanly (no synthetic fallback).",
                         {"error": "shard_failed", "detail": str(exc)},
                         args.headless,
                     )

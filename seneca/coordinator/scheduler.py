@@ -212,6 +212,29 @@ def allocate_lease(
         return lease, shard, manifest
 
 
+def release_lease(
+    db: Session,
+    lease_id: str,
+    user: User,
+    reason: str = "client_abort",
+) -> Lease:
+    """Cleanly releases an active lease back to the pending shard pool when a worker aborts before training
+    (e.g., shard or checkpoint download/checksum failure), avoiding TTL stalls and unfair trust penalties."""
+    lease = db.get(Lease, lease_id)
+    if lease is None or lease.user_id != user.id:
+        raise LookupError("Lease not found")
+    if lease.status != "active":
+        return lease
+
+    lease.status = "released"
+    shard = db.get(DatasetShard, lease.shard_id)
+    if shard is not None and shard.status == "leased":
+        shard.status = "pending"
+    db.commit()
+    db.refresh(lease)
+    return lease
+
+
 def record_heartbeat(
     db: Session,
     lease_id: str,

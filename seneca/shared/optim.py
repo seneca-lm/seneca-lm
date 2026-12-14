@@ -197,11 +197,14 @@ class CPUOffloadMuonAdamW:
         eps: float = 1e-8,
         ns_steps: int = 5,
         compute_device: torch.device | None = None,
+        use_muon: bool = True,
+        initial_fp32_state: dict[str, torch.Tensor] | None = None,
     ):
         self.model = model
         self.compute_device = compute_device or torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
         self.eps = float(eps)
         self.ns_steps = int(ns_steps)
+        self.use_muon = bool(use_muon)
 
         eff_muon_lr = float(muon_lr) if muon_lr is not None else float(adamw_lr)
         muon_params: list[torch.nn.Parameter] = []
@@ -209,8 +212,10 @@ class CPUOffloadMuonAdamW:
         adamw_nodecay_params: list[torch.nn.Parameter] = []
 
         self.param_names: dict[int, str] = {}
+        self.name_to_param: dict[str, torch.nn.Parameter] = {}
         self.master_weights: dict[int, torch.Tensor] = {}
         self.cpu_grads: dict[int, torch.Tensor] = {}
+        self.has_grad: dict[int, bool] = {}
         self.state: dict[torch.nn.Parameter, dict] = {}
         self._hook_handles: list = []
 
@@ -219,8 +224,13 @@ class CPUOffloadMuonAdamW:
                 continue
             pid = id(p)
             self.param_names[pid] = name
-            self.master_weights[pid] = p.detach().float().cpu().clone()
+            self.name_to_param[name] = p
+            if initial_fp32_state is not None and name in initial_fp32_state:
+                self.master_weights[pid] = initial_fp32_state[name].detach().float().cpu().clone()
+            else:
+                self.master_weights[pid] = p.detach().float().cpu().clone()
             self.cpu_grads[pid] = torch.zeros_like(self.master_weights[pid])
+            self.has_grad[pid] = False
 
             is_no_decay = (
                 p.ndim < 2
@@ -231,24 +241,26 @@ class CPUOffloadMuonAdamW:
                 or "loop_film" in name
                 or "norm" in name
             )
-            if p.ndim == 2 and not is_no_decay:
+            if self.use_muon and p.ndim == 2 and not is_no_decay:
                 muon_params.append(p)
             elif is_no_decay:
                 adamw_nodecay_params.append(p)
             else:
                 adamw_decay_params.append(p)
 
-            # Register immediate post-accumulate-grad CPU offload hook
+            # Register immediate post-accumulate-grad CPU offload hook (tracks exact grad presence
+            # even for genuine all-zero gradients, matching GPU MuonAdamW step-counter semantics!)
             buf = self.cpu_grads[pid]
 
-            def _make_hook(target_buf: torch.Tensor):
+            def _make_hook(target_buf: torch.Tensor, target_pid: int):
                 def _hook(param: torch.Tensor):
                     if param.grad is not None:
                         target_buf.add_(param.grad.detach().to(device="cpu", dtype=torch.float32))
+                        self.has_grad[target_pid] = True
                         param.grad = None
                 return _hook
 
-            self._hook_handles.append(p.register_post_accumulate_grad_hook(_make_hook(buf)))
+            self._hook_handles.append(p.register_post_accumulate_grad_hook(_make_hook(buf, pid)))
 
         self.param_groups: list[dict] = []
         if muon_params:
@@ -273,14 +285,67 @@ class CPUOffloadMuonAdamW:
         self._hook_handles.clear()
 
     def zero_grad(self, set_to_none: bool = True) -> None:
-        for buf in self.cpu_grads.values():
+        for pid, buf in self.cpu_grads.items():
             buf.zero_()
+            self.has_grad[pid] = False
         for group in self.param_groups:
             for p in group["params"]:
                 if set_to_none:
                     p.grad = None
                 elif p.grad is not None:
                     p.grad.zero_()
+
+    def state_dict(self) -> dict:
+        """Serializes FP32 master weights, CPU optimizer states, and group hyperparameters for Pause/Resume."""
+        saved_state: dict[str, dict] = {}
+        for p, st in self.state.items():
+            name = self.param_names.get(id(p))
+            if not name:
+                continue
+            entry = {}
+            for k, v in st.items():
+                entry[k] = v.detach().cpu().clone() if isinstance(v, torch.Tensor) else v
+            saved_state[name] = entry
+        saved_masters = {
+            self.param_names[pid]: w.detach().float().cpu().clone()
+            for pid, w in self.master_weights.items()
+        }
+        saved_groups = [
+            {k: v for k, v in g.items() if k != "params"}
+            for g in self.param_groups
+        ]
+        return {
+            "use_muon": self.use_muon,
+            "master_weights": saved_masters,
+            "state": saved_state,
+            "param_groups": saved_groups,
+        }
+
+    @torch.no_grad()
+    def load_state_dict(self, state_dict: dict) -> None:
+        """Restores FP32 master weights, CPU optimizer states, and syncs live device weights."""
+        saved_masters = state_dict.get("master_weights") or {}
+        for name, w in saved_masters.items():
+            p = self.name_to_param.get(name)
+            if p is not None:
+                pid = id(p)
+                self.master_weights[pid] = w.detach().float().cpu().clone()
+                p.data.copy_(self.master_weights[pid].to(device=p.device, dtype=p.dtype))
+        self.state.clear()
+        saved_state = state_dict.get("state") or {}
+        for name, entry in saved_state.items():
+            p = self.name_to_param.get(name)
+            if p is None:
+                continue
+            restored = {}
+            for k, v in entry.items():
+                restored[k] = v.detach().float().cpu().clone() if isinstance(v, torch.Tensor) else v
+            self.state[p] = restored
+        saved_groups = state_dict.get("param_groups") or []
+        for g, sg in zip(self.param_groups, saved_groups):
+            for k, v in sg.items():
+                if k != "params":
+                    g[k] = v
 
     @torch.no_grad()
     def clip_grad_norm_(self, max_norm: float = 1.0) -> float:
@@ -310,9 +375,9 @@ class CPUOffloadMuonAdamW:
                 mom = float(group["momentum"])
                 for p in group["params"]:
                     pid = id(p)
-                    g = self.cpu_grads[pid]
-                    if not torch.any(g):
+                    if not self.has_grad.get(pid, False):
                         continue
+                    g = self.cpu_grads[pid]
                     w = self.master_weights[pid]
                     state = self.state.setdefault(p, {})
                     if "momentum_buffer" not in state:
@@ -336,9 +401,9 @@ class CPUOffloadMuonAdamW:
                 eps = self.eps
                 for p in group["params"]:
                     pid = id(p)
-                    g = self.cpu_grads[pid]
-                    if not torch.any(g):
+                    if not self.has_grad.get(pid, False):
                         continue
+                    g = self.cpu_grads[pid]
                     w = self.master_weights[pid]
                     state = self.state.setdefault(p, {})
                     if len(state) == 0:
