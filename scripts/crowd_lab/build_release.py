@@ -49,7 +49,7 @@ def build(repo,output):
         end=int(size)
         files['kit/src/'+name]=content[:end]
         content=content[end+1:]
-    for name in ('kit/session.py','kit/worker.py','kit/sketch.py','kit/protocol.py','start.py','transfer.py','README.md','build_release.py'):
+    for name in ('kit/session.py','kit/worker.py','kit/sketch.py','kit/protocol.py','kit/study.py','start.py','transfer.py','README.md','build_release.py'):
         files[name]=(BASE/name).read_bytes().replace(b'\r\n',b'\n')
     files['LICENSE']=files['kit/src/LICENSE']
     files['START.cmd']=CMD.replace('\n','\r\n').encode('ascii')

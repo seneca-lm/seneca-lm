@@ -11,6 +11,7 @@ import zipfile
 
 from protocol import RUN, STEPS, sha
 from session import complete
+from study import check_event
 
 SITE = 'https://seneca-lm.net/v1/lab'
 PART = 4*1024**2
@@ -81,8 +82,17 @@ def reserve(folder):
 def package(folder):
     archive=folder/'updates.zip'
     tmp=folder/'updates.tmp'
+    stop=None
+    diag=folder/'failure.json'
+    if diag.exists():
+        if diag.is_symlink() or diag.stat().st_size>4096:
+            raise Nope('Invalid diagnostic.')
+        stop=check_event(json.loads(diag.read_text('ascii')))
     with zipfile.ZipFile(tmp,'w',compression=zipfile.ZIP_STORED) as z:
         for n in STEPS:
+            if stop and stop['n']==n:
+                z.writestr(zipfile.ZipInfo('failure.json'),json.dumps(stop,sort_keys=True).encode('ascii'))
+                break
             path=folder/str(n)
             if not complete(path,n):
                 raise Nope('A saved update failed verification. Reopen START to try again.')
@@ -98,7 +108,7 @@ def package(folder):
                     if 'platform' not in record and (record.get('gpu'),record.get('backend')) in (
                             ('RTX5080','CUDA'),('R9700','ROCM')):
                         record['platform']='Windows' if os.name=='nt' else 'Linux'
-                    if set(record)!=MEASUREMENTS:
+                    if set(record) not in (MEASUREMENTS,MEASUREMENTS|{'execution'}):
                         raise Nope('Unexpected measurement fields. No results sent.')
                     data=json.dumps(record,sort_keys=True,allow_nan=False).encode('ascii')
                 z.writestr(zipfile.ZipInfo(f'{n}.{ext}'),data)

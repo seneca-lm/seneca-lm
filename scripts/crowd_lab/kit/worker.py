@@ -4,19 +4,27 @@ from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 from protocol import ROOT, CASES, STEPS, INPUT, SHORT, REV, RELEASE, DATA, RUN
 from sketch import measure
+from study import hardware, schedule
 
 progress = dict(phase='startup',steps=0)
+plan = {}
+
+def snapshot(out):
+    if not plan:
+        return
+    temp=out/'progress.tmp'
+    temp.write_text(json.dumps({**plan,**progress}),encoding='utf-8')
+    temp.replace(out/'progress.json')
 
 def failure(reason):
-    a = b = 0.
+    peak = plan.get('peak_mib',0)
     try:
         import torch
         if torch.cuda.is_initialized():
-            a = torch.cuda.max_memory_allocated()/2**20
-            b = torch.cuda.max_memory_reserved()/2**20
+            peak = max(peak,int(torch.cuda.max_memory_reserved()/2**20))
     except Exception:
         pass
-    return dict(status=reason,**progress,peak_alloc=a,peak_reserved=b)
+    return {**plan,**progress,'status':reason,'peak_mib':peak}
 
 def restrict(event,args):
     if event in ('socket.connect','socket.bind','socket.sendto','socket.getaddrinfo','socket.gethostbyname'):
@@ -41,22 +49,30 @@ def run(case,cache,out,n):
         return dict(status='unexpected_gpu')
     d = torch.device('cuda',0)
     bf = case.endswith('bf16')
-    kind = 'fla' if case.startswith('fla') else 'torch'
+    kind = 'auto'
     dtype = torch.bfloat16 if bf else None
     if bf and not torch.cuda.is_bf16_supported():
         return dict(status='no_bf16')
-    if kind == 'fla' and version('fla-core') != '0.6.2':
-        return dict(status='needs_fla_062')
+    total=torch.cuda.get_device_properties(0).total_memory/2**30
+    gpu=hardware(name,backend)
+    plan.update(run=RUN,n=n,capacity_mib=int(total*1024),budget_mib=0,peak_mib=0,
+                gpu=gpu,platform='Windows' if os.name=='nt' else 'Linux',backend=backend,
+                kernel=kind,serial=False,resident=0,ckpt=0,chunk=0)
+    snapshot(out)
     import client as c
     from crowdgpt.client.transfer import delta_codec,delta_encode,spk3,weights
-    if kind == 'fla' and not c.crowd_v17._v17_fla_compatible_for_device(d):
-        return dict(status='fla_unavailable')
+    kind = 'fla' if version('fla-core')=='0.6.2' and c.crowd_v17._v17_fla_compatible_for_device(d) else 'torch'
     c.device_state.train_backend = backend
     c.device_state.train_device = d
     cap = c.vram_budget.install_hard_vram_cap(d)
-    if not cap or cap < 13.13:
+    if not cap:
         return dict(status='low_budget')
-    c.device_state.memory_config["ram_gb"] = 13.13
+    c.vram_budget.auto_detect_vram_budget()
+    budget=min(c.device_state.memory_config['ram_gb'],cap)
+    c.device_state.memory_config['ram_gb']=budget
+    policy=schedule(budget,total,kind,backend,gpu)
+    plan.update(kernel=kind,budget_mib=int(budget*1024),serial=policy['serial'])
+    print(f"GPU {gpu}, usable {budget:.2f} GiB, BF16, DeltaNet {kind}",flush=True)
     delta_codec._SERVER_CODEC.update(codec='sparse',frac=0.0625,engram_codec='q4')
     torch.manual_seed(7)
     steps = np.fromfile(ROOT/'windows.bin',dtype='<u2',count=n*2*4097).astype(np.int64).reshape(n,2,4097)
@@ -70,12 +86,22 @@ def run(case,cache,out,n):
         print(m,flush=True)
     opt = 'adamw8bit'
     forced = c.placement._cohort_predegrade(2,c.batch_sizing.recommend_batch_size_v17(4096,force_mode=opt))
+    forced = forced or policy['serial']
     width = 2 if bf else 4
     offload = c.offload_plan.decide(backend,d,opt,2,4096,width,emit)
     attention = c.kernel_select._select_attention(d,4096,(bf,dtype),emit)
     progress['phase'] = 'model'
+    snapshot(out)
     model = c.crowd_v17.CrowdV17(backend,d,deltanet_kernel=kind,bs=2,sl=4096,
                 u8_override=True,act_bytes_override=width,force_head_cpu=forced,optim_offload=offload)
+    if policy['serial']:
+        model.serial_cohort_rows=True
+        model.loss_chunk_hint=min(model.loss_chunk_hint,policy['chunk'])
+    if policy['ckpt'] is not None:
+        model.use_ckpt=True
+        model.ckpt_blocks=policy['ckpt']
+        model.use_loss_ckpt=True
+    plan.update(resident=int(model.gpu_layers),ckpt=int(model.ckpt_blocks),serial=bool(model.serial_cohort_rows))
     iw = weights._load_safetensors_flat(cache/'model_bf16.safetensors',spk3.MODEL)
     table = model.engram.table.weight
     ie = weights._load_safetensors_flat(cache/'engram_bf16.safetensors',table.numel(),'engram')
@@ -89,10 +115,12 @@ def run(case,cache,out,n):
     torch.cuda.synchronize()
     start = time.monotonic()
     progress['phase'] = 'compile'
-    compiled = bool(c.compiling._apply_block_compile(model,1 if serial else 2,4096,(bf,dtype),emit))
+    snapshot(out)
+    compiled = policy['compile'] and bool(c.compiling._apply_block_compile(model,1 if serial else 2,4096,(bf,dtype),emit))
     torch.cuda.synchronize()
     compile_s = time.monotonic()-start
     progress['phase'] = 'optimizer'
+    snapshot(out)
     ob,oe = c.adamw._build_optimizers(model,lr=1e-4,force_mode=opt,force_lr=True)
     if not any('8bit' in type(o).__name__ for o in ob.opts):
         return dict(status='needs_adam8')
@@ -101,6 +129,10 @@ def run(case,cache,out,n):
         def step_down(self,emit):
             return False
     ladder = Fixed(model,allow_cpu_fallback=False)
+    if policy['chunk']:
+        ladder.loss_chunk=policy['chunk']
+    plan.update(chunk=ladder.loss_chunk)
+    print(f"Plan serial={serial}, checkpointed={model.ckpt_blocks}/28, loss chunk={ladder.loss_chunk}",flush=True)
     times,ce,objective,alloc,reserved = [],[],[],[],[]
     for w in range(n//8):
         prefix = []
@@ -109,6 +141,8 @@ def run(case,cache,out,n):
         start = time.monotonic()
         for seq in batches[w*8:w*8+8]:
             progress['phase'] = 'forward_backward'
+            if progress['steps']%8==0:
+                snapshot(out)
             loss,_ = c.trainstep._train_step(model,seq[:,:-1],seq[:,1:],4096,bf,dtype,
                                              1/8,False,ladder,emit,window=prefix)
             obj,ntp = c.trainstep._step_metrics(model,loss)
@@ -124,9 +158,10 @@ def run(case,cache,out,n):
         times.append(time.monotonic()-start)
         alloc.append(torch.cuda.max_memory_allocated()/2**20)
         reserved.append(torch.cuda.max_memory_reserved()/2**20)
+        plan['peak_mib']=max(plan['peak_mib'],int(reserved[-1]))
         if any(abs(float(p['lr'])-1e-5*min(w+1,10))>1e-10 for o in ob.opts for p in o.param_groups):
             raise ValueError('LR mismatch')
-        if model.deltanet_kernel != kind or c.crowd_v17._FLA_DELTANET_FAILED or not any(
+        if model.deltanet_kernel != kind or (kind=='fla' and c.crowd_v17._FLA_DELTANET_FAILED) or not any(
                 isinstance(m,c.crowd_v17._v17_GatedDeltaNetAttention) and m.deltanet_kernel==kind
                 for m in model.modules()):
             return dict(status='kernel_fallback')
@@ -136,6 +171,7 @@ def run(case,cache,out,n):
     if not all(map(math.isfinite,ce+objective)):
         return dict(status='grad_error')
     progress['phase'] = 'encode'
+    snapshot(out)
     print('Encoding the test update for private evaluation.',flush=True)
     start = time.monotonic()
     fields = dict(taskId='isolated-falcon',loss=sum(ce)/n,localSteps=n,tokensProcessed=n*8192)
@@ -149,12 +185,10 @@ def run(case,cache,out,n):
         shutil.move(path,out/'local.gz')
     finally:
         Path(path).unlink(missing_ok=True)
-    name = torch.cuda.get_device_name(0).lower()
-    # Send a coarse GPU family only. Never copy a device name or host ID.
-    family = re.search(r'(rtx|rx|w|r|a|l)\s*(\d{2,4})\s*(ti|xtx|xt|super)?',name)
-    gpu = ''.join(family.groups('')).upper() if family else ('NVIDIA' if backend=='CUDA' else 'AMD')
     return dict(status='ok',gpu=gpu,platform='Windows' if os.name=='nt' else 'Linux',backend=backend,torch=version('torch'),bits=version('bitsandbytes'),
-        triton=version('triton-windows' if os.name=='nt' else 'triton'),fla=version('fla-core'),
+        execution=dict(capacity_mib=plan['capacity_mib'],budget_mib=plan['budget_mib'],chunk=ladder.loss_chunk,protocol=2),
+        triton=version('triton-windows' if os.name=='nt' else
+                       'triton-rocm' if backend=='ROCM' and version('triton-rocm')!='absent' else 'triton'),fla=version('fla-core'),
         attention=attention,compiled=compiled,compile_s=compile_s,serial=serial,ckpt=int(model.ckpt_blocks),head=bool(model.head_on_gpu),
         resident=int(model.gpu_layers),loss_ckpt=bool(model.use_loss_ckpt),seconds=times,allocated=alloc,
         reserved=reserved,ce=ce,objective=objective,encode_s=enc_s,norm=norm,packet_bytes=size,
@@ -164,7 +198,7 @@ def run(case,cache,out,n):
 if __name__ == '__main__':
     case,cache,out,count = sys.argv[1:]
     n = int(count)
-    if case not in CASES or n not in STEPS:
+    if case!='auto-bf16' or n not in STEPS:
         raise ValueError('Unexpected test')
     sys.argv = ['worker.py']
     out = Path(out)

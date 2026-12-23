@@ -16,27 +16,22 @@ sys.path.insert(0,str(BASE))
 from protocol import DATA, FILES, INPUT, REV, RUN, STEPS, check_kit, verify, verify_windows, sha
 from session import complete,invoke
 from transfer import call, package, reserve, upload
+from study import PLAN
 
 WIN=os.name=='nt'
 WORK=(Path(os.environ['LOCALAPPDATA'])/'SenecaF17' if WIN else Path.home()/'.cache/seneca-falcon-v1')
-FOLDER=WORK/RUN
+FOLDER=WORK/RUN/'adaptive2'
 SLICE='9d52d2134c9a1df87d7a65c2ed305a4c3ff0480b4b992b56b2ab39ac73e733de'
 DATA_URL=f'https://huggingface.co/datasets/CrowdGPT/CrowdGPT-v2-600B/resolve/{DATA}/chunks/chunk_0072.bin'
 
 PROBE="""
 import sys,importlib.util as u,importlib.metadata as m
-need=[k for k in ('numpy','torch','bitsandbytes','fla','triton','psutil','requests','safetensors','rich','einops','transformers') if not u.find_spec(k)]
+need=[k for k in ('numpy','torch','bitsandbytes','psutil','requests','safetensors','rich','einops','transformers') if not u.find_spec(k)]
 if need:sys.exit('missing '+', '.join(need))
-if m.version('fla-core')!='0.6.2':sys.exit('requires fla-core 0.6.2')
 import torch
-if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():sys.exit('No BF16 GPU')
+if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(including_emulation=False):sys.exit('No native BF16 GPU')
 if not (torch.version.hip or torch.version.cuda):sys.exit('CUDA or ROCm required')
-if torch.cuda.get_device_properties(0).total_memory<15*2**30:sys.exit('16 GB GPU class or larger required')
-if not torch.version.hip and torch.cuda.get_device_capability(0)[0]>=10:
- import triton
- if tuple(map(int,triton.__version__.split('.')[:3]))<(3,7,1):sys.exit('Blackwell requires Triton 3.7.1 or later')
-from fla.ops.gated_delta_rule import chunk_gated_delta_rule
-print('GPU ready:',torch.cuda.get_device_name(0))
+print('GPU ready:',torch.cuda.get_device_name(0),round(torch.cuda.get_device_properties(0).total_memory/2**30,1),'GiB')
 """
 
 def find_env():
@@ -147,12 +142,14 @@ def main():
         return
     if sys.argv[1:]:
         raise RuntimeError('Run START without options.')
-    print('SENECA  |  Crowd-v1.7  |  BF16 + FLA\n')
+    print('SENECA  |  Crowd-v1.7  |  BF16  |  GPU study 01, beta 2\n')
     print('Close CrowdGPT and games. Two offline runs, 24 + 600 microsteps.')
-    print('Allow 15-25 minutes on RTX 5080, longer on slower GPUs. Downloads up to 2.1 GB.')
-    print('This sends both full test updates (~170 MB), timings, losses, GPU family,')
+    print('Compute limits: 30 min + 3 hours. Short on memory? We will try one row at a time.')
+    print('FLA 0.6.2 when compatible, otherwise Torch. Downloads up to 2.1 GB.')
+    print('This sends completed test updates (~170 MB total), timings, losses, GPU family,')
     print('OS family and package versions to seneca-lm.net for private evaluation.')
-    print('Includes peak VRAM use. No personal training files, device IDs or logs.')
+    print('Includes VRAM capacity, memory plan and transfer timestamps. On failure it sends')
+    print('a reason code, phase and step count. No personal files, device IDs or logs.')
     print('Unused slots and raw packets expire 7 days after joining. Summaries stay private.')
     print('This test is separate from community training.')
     print('Existing results for this study are reused. The app exits after one submission.')
@@ -163,12 +160,15 @@ def main():
         os.umask(0o077)
     FOLDER.mkdir(mode=0o700,parents=True,exist_ok=True)
     with locked():
-        ready=all(complete(FOLDER/str(n),n) for n in STEPS)
+        failed=FOLDER/'failure.json'
+        ready=failed.is_file() or all(complete(FOLDER/str(n),n) for n in STEPS)
         if not ready:
             print('Checking your GPU and existing CrowdGPT install...',flush=True)
             exe=find_env()
             if shutil.disk_usage(WORK).free<6*2**30:
                 raise RuntimeError('Please free 6 GiB on the system disk.')
+        if call('study').get('assignment')!=PLAN:
+            raise RuntimeError('Study assignment changed. Check the SENECA page for the current launcher.')
         ticket,reply=reserve(FOLDER)
         if reply['state'] in ('waiting','uploading'):
             if not ready:
@@ -177,7 +177,8 @@ def main():
                 data=checkpoint()
                 verify(data)
                 for n in STEPS:
-                    invoke(exe,data,FOLDER/str(n),WORK/'cache',n)
+                    if invoke(exe,data,FOLDER/str(n),WORK/'cache',n) is False:
+                        break
             print('Packing verified updates...',flush=True)
             archive=package(FOLDER)
             reply=upload(ticket,archive)
@@ -185,7 +186,10 @@ def main():
             raise RuntimeError('Server validation failed. Please contact the study organizer.')
         (FOLDER/'received.txt').write_text(reply['sha256'][:12],encoding='ascii')
         print('\nSubmission received. Receipt',reply['sha256'][:12],'-',reply['state'])
-        print('You are done. No need to send files or keep this open.')
+        if failed.is_file():
+            print('Incomplete test. Private diagnostic received. No files to send.')
+        else:
+            print('You are done. No need to send files or keep this open.')
 
 if __name__=='__main__':
     try:

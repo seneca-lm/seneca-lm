@@ -1,7 +1,22 @@
-"""Run one full FLA update in a fresh process, with isolated client state."""
+"""Run one common BF16 task in a fresh process, with isolated client state."""
 import os, sys, json, time, subprocess, shutil, tempfile, signal
 from pathlib import Path
 from protocol import ROOT, RUN, STEPS, sha
+from study import check_event
+
+def stopped(out,wd,reason,elapsed):
+    source=wd/('result.json' if (wd/'result.json').is_file() else 'progress.json')
+    if not source.is_file():
+        raise RuntimeError(f'No hardware report. See {out/"run.log"}')
+    event=json.loads(source.read_text('utf-8'))
+    event.update(status=reason,elapsed_s=round(elapsed))
+    check_event(event)
+    dest=out.parent/'failure.json'
+    tmp=dest.with_suffix('.tmp')
+    tmp.write_text(json.dumps(event,allow_nan=False),encoding='ascii')
+    tmp.replace(dest)
+    print(f"Stopped at {event['steps']}/{event['n']} microsteps ({reason}). Sending limited diagnostics.",flush=True)
+    return False
 
 def complete(out, n):
     try:
@@ -25,7 +40,7 @@ def invoke(python, cache, out, scratch, n, check=None, extra=None):
         app=wd/'app'
         shutil.copytree(ROOT/'src',app)
         shutil.copyfile(scratch.parent/'windows.bin', app/'windows.bin')
-        for script in ('protocol.py','sketch.py'):
+        for script in ('protocol.py','sketch.py','study.py'):
             shutil.copyfile(ROOT/script,app/script)
         shutil.copyfile(ROOT/'worker.py',app/'offline_test.py')
         env={k:v for k,v in os.environ.items() if not k.upper().startswith(
@@ -37,16 +52,16 @@ def invoke(python, cache, out, scratch, n, check=None, extra=None):
             HF_HUB_OFFLINE='1',HF_HUB_DISABLE_IMPLICIT_TOKEN='1',TRANSFORMERS_OFFLINE='1',
             HF_DATASETS_OFFLINE='1',CROWDGPT_NO_UPDATE='1',PYTHONNOUSERSITE='1',
             PYTHONUTF8='1',PYTHONUNBUFFERED='1',OMP_NUM_THREADS='6',MKL_NUM_THREADS='6',
-            TORCHINDUCTOR_COMPILE_THREADS='1',RAYON_NUM_THREADS='8',CUDA_VISIBLE_DEVICES='0')
+            TORCHINDUCTOR_COMPILE_THREADS='1',RAYON_NUM_THREADS='8',CUDA_VISIBLE_DEVICES='0',HIP_VISIBLE_DEVICES='0')
         if extra:
             env.update(extra)
         if check:
             check()
         print(f'Running {n} microsteps. Compiling can take several minutes.',flush=True)
         t0=time.monotonic()
-        limit=1800 if n==24 else 5400
+        limit=1800 if n==24 else 10800
         with (out/'run.log').open('wb') as log:
-            p=subprocess.Popen([str(python),'-B','-X','utf8','offline_test.py','fla-bf16',str(cache),str(wd),str(n)],
+            p=subprocess.Popen([str(python),'-B','-X','utf8','offline_test.py','auto-bf16',str(cache),str(wd),str(n)],
                 cwd=app,env=env,stdout=log,stderr=subprocess.STDOUT,start_new_session=os.name!='nt')
             try:
                 progress=0
@@ -55,12 +70,12 @@ def invoke(python, cache, out, scratch, n, check=None, extra=None):
                         check()
                     elapsed=time.monotonic()-t0
                     if elapsed>limit:
-                        raise RuntimeError(f'Time limit reached at {n} steps.')
+                        return stopped(out,wd,'time_limit',elapsed)
                     if elapsed>=progress:
                         with (out/'run.log').open('rb') as f:
                             f.seek(max(0,os.fstat(f.fileno()).st_size-4096))
                             lines=f.read().decode('utf-8',errors='replace').splitlines()
-                        display=[s for s in lines if s.startswith(('Microstep','Encoding','Compiling'))]
+                        display=[s for s in lines if s.startswith(('Microstep','Encoding','Compiling','GPU ','Plan ','Window '))]
                         print(f'  {int(elapsed)//60:02d}:{int(elapsed)%60:02d}  ',
                             display[-1] if display else 'Loading / compiling...',flush=True)
                         progress=elapsed+12
@@ -73,10 +88,10 @@ def invoke(python, cache, out, scratch, n, check=None, extra=None):
                         os.killpg(p.pid,signal.SIGKILL)
                     p.wait()
         if p.returncode or not (wd/'result.json').is_file():
-            raise RuntimeError(f'Worker exited early. Local log: {out/"run.log"}')
+            return stopped(out,wd,'runtime_exit',time.monotonic()-t0)
         result=json.loads((wd/'result.json').read_text('utf-8'))
         if result['status']!='ok':
-            raise RuntimeError(f'{n} steps stopped ({result["status"]}). See {out/"run.log"}')
+            return stopped(out,wd,result['status'],time.monotonic()-t0)
         packet=wd/'local.gz'
         if packet.stat().st_size!=result['packet_bytes'] or result['n']!=n or result['run']!=RUN:
             raise RuntimeError('Incomplete update.')
