@@ -94,6 +94,25 @@ def test_online_lag_concurrent_and_idempotent(joined):
         assert service.report(db,digest(tickets[0])) is None
 
 
+def test_base_without_content_length(joined):
+    post,inbox,tickets,_=joined
+    # An iterator sends the request without Content-Length, as seen behind the proxy.
+    bad=post(0,'base',data=iter([b'x']))
+    assert 'content-length' not in bad.request.headers
+    assert bad.status_code==413
+    assert post(0,'base',data=b'x').status_code==413
+    with inbox.db() as db:
+        assert db.execute('SELECT count(*) FROM b4_rounds').fetchone()[0]==0
+    first=post(0,'base',data=iter([b'']))
+    assert 'content-length' not in first.request.headers
+    assert first.status_code==200 and first.content==bytes(service.SIZE)
+    repeat=post(0,'base')
+    assert repeat.headers['X-Block']==first.headers['X-Block']=='0'
+    assert repeat.headers['X-Base']==first.headers['X-Base']=='0'
+    for op in ('delta','metrics','trials'):
+        assert post(0,op,data=iter([b'{}'])).status_code==413
+
+
 def test_exchange_rejects_bad_payloads(joined):
     post,inbox,tickets,profile=joined
     assert post(0,'metrics',data=b'{}').status_code==409

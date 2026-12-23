@@ -180,7 +180,9 @@ def register(router,store,auth,slots):
     async def exchange(op:str,turn:int,req:Request):
         key=auth(req)
         limit={'trials':16384,'base':0,'delta':SIZE,'metrics':1024}.get(op)
-        length=req.headers.get('content-length','')
+        # A proxy can omit Content-Length on the empty base POST. The stream
+        # check below still rejects any body bytes, even without that header.
+        length=req.headers.get('content-length','0' if op=='base' else '')
         require(limit is not None and re.fullmatch('[0-9]{1,7}',length) and int(length)<=limit
                 and not req.headers.get('content-encoding'),413)
         if slots.locked():
