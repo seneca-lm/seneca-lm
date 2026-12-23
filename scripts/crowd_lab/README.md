@@ -12,7 +12,15 @@ Use an existing CrowdGPT Full installation or a compatible Python environment wi
 
 There is no 16 GB entry requirement. Cards with less available VRAM try the same two sequences one at a time, keeping the full context and accumulation schedule. The client can place weights and optimizer state in system RAM. Smaller cards may run slowly, run out of memory or exceed the time limit. Such reports help identify which settings need work. The memory plan is recorded for each successful run.
 
-Allow roughly 15–25 minutes on an RTX 5080 with FLA. Slower cards may need hours. The time limits for the short and long stages are 30 minutes and 3 hours respectively. Ctrl+C interrupts the run. No background trainer or automatic code update is installed. Beta 2 reuses downloads from beta 1 and stores its own measurements and receipt.
+Allow extra time for the first compilation. Slower cards may need hours. The time limits for the short and long stages are 30 minutes and 3 hours respectively. Ctrl+C interrupts the run. No background trainer or automatic code update is installed. Beta 3 reuses beta 2 downloads, saved stages and receipts. You can reopen a submitted test to see your results without submitting twice.
+
+## Live display
+
+The console shows the current step, recent tokens per second, VRAM reserved by PyTorch in GiB and next-token cross-entropy for the latest microstep. Speed covers up to four completed optimizer windows and any new steps. The first eight steps are warm-up. Once more steps finish, the ETA estimates remaining training across both stages. Setup, compilation, encoding and transfers can take additional time. Times use minutes and seconds, with hours added when necessary.
+
+The summary lists each finished stage separately. Mean speed and loss exclude the first eight steps, matching the SENECA charts. Peak reserved VRAM and total training time include warm-up. A partial return lists the stopped stage without counting it as a pass. These are local measurements. The private server checks submitted updates separately.
+
+To read saved results offline, run `START.cmd --results` or `bash start.sh --results`. The console view adds no fields to the upload.
 
 ## Data
 

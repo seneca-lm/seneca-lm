@@ -3,6 +3,7 @@ import os, sys, json, time, subprocess, shutil, tempfile, signal
 from pathlib import Path
 from protocol import ROOT, RUN, STEPS, sha
 from study import check_event
+from live_view import LiveView
 
 def stopped(out,wd,reason,elapsed):
     source=wd/('result.json' if (wd/'result.json').is_file() else 'progress.json')
@@ -40,7 +41,7 @@ def invoke(python, cache, out, scratch, n, check=None, extra=None):
         app=wd/'app'
         shutil.copytree(ROOT/'src',app)
         shutil.copyfile(scratch.parent/'windows.bin', app/'windows.bin')
-        for script in ('protocol.py','sketch.py','study.py'):
+        for script in ('protocol.py','sketch.py','study.py','live_view.py'):
             shutil.copyfile(ROOT/script,app/script)
         shutil.copyfile(ROOT/'worker.py',app/'offline_test.py')
         env={k:v for k,v in os.environ.items() if not k.upper().startswith(
@@ -57,29 +58,28 @@ def invoke(python, cache, out, scratch, n, check=None, extra=None):
             env.update(extra)
         if check:
             check()
-        print(f'Running {n} microsteps. Compiling can take several minutes.',flush=True)
+        print(f'\nStage {STEPS.index(n)+1}/{len(STEPS)}  |  {n} microsteps. First-time compilation may take several minutes.',flush=True)
+        print('Live VRAM is reserved by PyTorch. Loss is next-token CE.',flush=True)
+        print('ETA estimates remaining training after warm-up, excluding setup and transfers.',flush=True)
+        view=LiveView(n)
         t0=time.monotonic()
         limit=1800 if n==24 else 10800
         with (out/'run.log').open('wb') as log:
             p=subprocess.Popen([str(python),'-B','-X','utf8','offline_test.py','auto-bf16',str(cache),str(wd),str(n)],
                 cwd=app,env=env,stdout=log,stderr=subprocess.STDOUT,start_new_session=os.name!='nt')
             try:
-                progress=0
+                next_check=0
                 while p.poll() is None:
-                    if check:
-                        check()
                     elapsed=time.monotonic()-t0
+                    if check and elapsed>=next_check:
+                        check()
+                        next_check=elapsed+2
                     if elapsed>limit:
+                        view.clear()
                         return stopped(out,wd,'time_limit',elapsed)
-                    if elapsed>=progress:
-                        with (out/'run.log').open('rb') as f:
-                            f.seek(max(0,os.fstat(f.fileno()).st_size-4096))
-                            lines=f.read().decode('utf-8',errors='replace').splitlines()
-                        display=[s for s in lines if s.startswith(('Microstep','Encoding','Compiling','GPU ','Plan ','Window '))]
-                        print(f'  {int(elapsed)//60:02d}:{int(elapsed)%60:02d}  ',
-                            display[-1] if display else 'Loading / compiling...',flush=True)
-                        progress=elapsed+12
-                    time.sleep(2)
+                    view.refresh(out/'run.log',elapsed)
+                    time.sleep(1)
+                view.refresh(out/'run.log',time.monotonic()-t0,final=True)
             finally:
                 if p.poll() is None:
                     if os.name=='nt':
@@ -87,6 +87,7 @@ def invoke(python, cache, out, scratch, n, check=None, extra=None):
                     else:
                         os.killpg(p.pid,signal.SIGKILL)
                     p.wait()
+                view.clear()
         if p.returncode or not (wd/'result.json').is_file():
             return stopped(out,wd,'runtime_exit',time.monotonic()-t0)
         result=json.loads((wd/'result.json').read_text('utf-8'))

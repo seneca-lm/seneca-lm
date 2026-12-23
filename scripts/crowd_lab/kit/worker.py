@@ -5,6 +5,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parent))
 from protocol import ROOT, CASES, STEPS, INPUT, SHORT, REV, RELEASE, DATA, RUN
 from sketch import measure
 from study import hardware, schedule
+from live_view import publish, rate
 
 progress = dict(phase='startup',steps=0)
 plan = {}
@@ -12,6 +13,11 @@ plan = {}
 def snapshot(out):
     if not plan:
         return
+    import torch
+    publish(progress['phase'], progress['steps'], torch.cuda.memory_reserved()/2**30)
+    save_progress(out)
+
+def save_progress(out):
     temp=out/'progress.tmp'
     temp.write_text(json.dumps({**plan,**progress}),encoding='utf-8')
     temp.replace(out/'progress.json')
@@ -141,8 +147,11 @@ def run(case,cache,out,n):
         start = time.monotonic()
         for seq in batches[w*8:w*8+8]:
             progress['phase'] = 'forward_backward'
-            if progress['steps']%8==0:
+            if not progress['steps']:
                 snapshot(out)
+            elif progress['steps']%8==0:
+                # Preserve the exact diagnostic schema independently of live output.
+                save_progress(out)
             loss,_ = c.trainstep._train_step(model,seq[:,:-1],seq[:,1:],4096,bf,dtype,
                                              1/8,False,ladder,emit,window=prefix)
             obj,ntp = c.trainstep._step_metrics(model,loss)
@@ -151,6 +160,9 @@ def run(case,cache,out,n):
             progress['steps'] = len(ce)
             del loss
             print('Microstep',len(ce),'/',n,'  CE',round(ce[-1],5),flush=True)
+            if len(ce)%8:
+                publish('training',len(ce),torch.cuda.memory_reserved()/2**30,
+                        rate(len(ce),times,time.monotonic()-start),ce[-1])
         progress['phase'] = 'optimizer'
         if not guard.step(model,ob,oe,emit) or guard.skipped or guard.applied != w+1:
             return dict(status='grad_error')
@@ -168,6 +180,7 @@ def run(case,cache,out,n):
         if num_oom:
             return dict(status='oom')
         print('Window',w+1,round(65536/times[-1]),'tok/s',flush=True)
+        publish('training',len(ce),torch.cuda.memory_reserved()/2**30,rate(len(ce),times),ce[-1])
     if not all(map(math.isfinite,ce+objective)):
         return dict(status='grad_error')
     progress['phase'] = 'encode'

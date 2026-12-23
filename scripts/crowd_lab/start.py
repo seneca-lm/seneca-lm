@@ -17,6 +17,7 @@ from protocol import DATA, FILES, INPUT, REV, RUN, STEPS, check_kit, verify, ver
 from session import complete,invoke
 from transfer import call, package, reserve, upload
 from study import PLAN
+from live_view import summary
 
 WIN=os.name=='nt'
 WORK=(Path(os.environ['LOCALAPPDATA'])/'SenecaF17' if WIN else Path.home()/'.cache/seneca-falcon-v1')
@@ -140,9 +141,16 @@ def main():
     if sys.argv[1:]==['--check']:
         print('Package verified. No GPU work, enrollment or uploads.')
         return
+    if sys.argv[1:]==['--results']:
+        print(summary(FOLDER) or 'No saved test results yet.')
+        return
     if sys.argv[1:]:
         raise RuntimeError('Run START without options.')
-    print('SENECA  |  Crowd-v1.7  |  BF16  |  GPU study 01, beta 2\n')
+    print('SENECA  |  Crowd-v1.7  |  BF16  |  GPU study 01, beta 3\n')
+    if (FOLDER/'received.txt').is_file():
+        print('This study was already submitted. No new test or upload is needed.')
+        print(summary(FOLDER) or 'No saved measurements available.')
+        return
     print('Close CrowdGPT and games. Two offline runs, 24 + 600 microsteps.')
     print('Compute limits: 30 min + 3 hours. Short on memory? We will try one row at a time.')
     print('FLA 0.6.2 when compatible, otherwise Torch. Downloads up to 2.1 GB.')
@@ -160,36 +168,45 @@ def main():
         os.umask(0o077)
     FOLDER.mkdir(mode=0o700,parents=True,exist_ok=True)
     with locked():
-        failed=FOLDER/'failure.json'
-        ready=failed.is_file() or all(complete(FOLDER/str(n),n) for n in STEPS)
+        try:
+            submit()
+        finally:
+            report=summary(FOLDER)
+            if report:
+                print('\n'+report)
+
+
+def submit():
+    failed=FOLDER/'failure.json'
+    ready=failed.is_file() or all(complete(FOLDER/str(n),n) for n in STEPS)
+    if not ready:
+        print('Checking your GPU and existing CrowdGPT install...',flush=True)
+        exe=find_env()
+        if shutil.disk_usage(WORK).free<6*2**30:
+            raise RuntimeError('Please free 6 GiB on the system disk.')
+    if call('study').get('assignment')!=PLAN:
+        raise RuntimeError('Study assignment changed. Check the SENECA page for the current launcher.')
+    ticket,reply=reserve(FOLDER)
+    if reply['state'] in ('waiting','uploading'):
         if not ready:
-            print('Checking your GPU and existing CrowdGPT install...',flush=True)
-            exe=find_env()
-            if shutil.disk_usage(WORK).free<6*2**30:
-                raise RuntimeError('Please free 6 GiB on the system disk.')
-        if call('study').get('assignment')!=PLAN:
-            raise RuntimeError('Study assignment changed. Check the SENECA page for the current launcher.')
-        ticket,reply=reserve(FOLDER)
-        if reply['state'] in ('waiting','uploading'):
-            if not ready:
-                prepare_windows(exe)
-                verify_windows(WORK/'windows.bin')
-                data=checkpoint()
-                verify(data)
-                for n in STEPS:
-                    if invoke(exe,data,FOLDER/str(n),WORK/'cache',n) is False:
-                        break
-            print('Packing verified updates...',flush=True)
-            archive=package(FOLDER)
-            reply=upload(ticket,archive)
-        if reply['state']=='invalid':
-            raise RuntimeError('Server validation failed. Please contact the study organizer.')
-        (FOLDER/'received.txt').write_text(reply['sha256'][:12],encoding='ascii')
-        print('\nSubmission received. Receipt',reply['sha256'][:12],'-',reply['state'])
-        if failed.is_file():
-            print('Incomplete test. Private diagnostic received. No files to send.')
-        else:
-            print('You are done. No need to send files or keep this open.')
+            prepare_windows(exe)
+            verify_windows(WORK/'windows.bin')
+            data=checkpoint()
+            verify(data)
+            for n in STEPS:
+                if invoke(exe,data,FOLDER/str(n),WORK/'cache',n) is False:
+                    break
+        print('Packing verified updates...',flush=True)
+        archive=package(FOLDER)
+        reply=upload(ticket,archive)
+    if reply['state']=='invalid':
+        raise RuntimeError('Server validation failed. Please contact the study organizer.')
+    (FOLDER/'received.txt').write_text(reply['sha256'][:12],encoding='ascii')
+    print('\nSubmission received. Receipt',reply['sha256'][:12],'-',reply['state'])
+    if failed.is_file():
+        print('Incomplete test. Private diagnostic received. No files to send.')
+    else:
+        print('You are done. No need to send files or keep this open.')
 
 if __name__=='__main__':
     try:
