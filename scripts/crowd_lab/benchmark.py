@@ -1,0 +1,128 @@
+"""Run local profiles, a shared control experiment and the fixed reference task."""
+import json
+import os
+
+from live_view import summary
+from online import Relay, send, save, Nope
+from profiles import TRIAL, ROUNDS, describe, rank
+from protocol import STEPS
+from session import complete, invoke
+
+
+def collect(result):
+    fields = ('steps','capacity_mib','budget_mib','peak_mib','ckpt','chunk','resident')
+    trial = {k:result.get(k,0) for k in fields}
+    trial.update(status=result['status'], phase=result.get('phase','optimizer'),
+                 serial=result.get('serial',False))
+    if trial['status']=='ok':
+        for k in ('tok_s','ce','compile_s','warmup_s','seconds','head','compiled','loss_ckpt','attention','offload'):
+            trial[k]=result[k]
+    return trial
+
+
+def calibrate(root, launch):
+    results={}
+    gpu=None
+    def probe(case):
+        nonlocal gpu
+        dest=root/case
+        file=dest/'trial.json'
+        if file.is_file():
+            r=json.loads(file.read_text('ascii'))
+        else:
+            r=launch(dest,TRIAL,case)
+            dest.mkdir(exist_ok=True,parents=True)
+            save(file,r)
+        if r.get('gpu'):
+            if gpu and gpu!=r['gpu']:
+                raise RuntimeError('GPU changed between probes. Use the same device to resume.')
+            gpu=r['gpu']
+        results[case]=collect(r)
+        print(case, r['status'], flush=True)
+        return results[case]
+
+    for case in ('fla-matched','torch-matched','torch-production'):
+        probe(case)
+    for kernel in ('fla','torch'):
+        base=results[kernel+'-matched']
+        if base['status']=='unavailable':
+            continue
+        if base['status']!='oom':
+            tuned=probe(kernel+'-tuned')
+        else:
+            tuned=base
+        if (base['status']!='ok' or tuned['status']!='ok'
+                or min(r['budget_mib']-r['peak_mib'] for r in (base,tuned))<256):
+            probe(kernel+'-lean')
+    options=rank(results)
+    if not gpu:
+        raise RuntimeError('Device could not be identified. Check your GPU environment.')
+    report=dict(gpu=gpu,os='Windows' if os.name=='nt' else 'Linux',trials=results,
+                selected=options[0] if options else None)
+    save(root/'profile.json',report)
+    print(describe(root),flush=True)
+    return report
+
+
+def run(root, ticket, launch):
+    print('\n1/3  GPU comparison. Matched BF16, production FP32 and memory tuning.',flush=True)
+    report=calibrate(root, launch)
+    send(ticket,'trials',0,json.dumps(report,sort_keys=True).encode('ascii'))
+    best=report['selected']
+    if best:
+        print('\n2/3  Shared controls. Selected BF16 profile:',best,flush=True)
+        for turn in range(ROUNDS):
+            dest=root/f'exchange-{turn}'
+            if (dest/'exchange.json').exists():
+                continue
+            relay=Relay(ticket,dest,turn)
+            try:
+                trial=launch(dest,8,best,relay)
+            except Nope:
+                print('Shared trial interrupted. Continuing the independent reference test.',flush=True)
+                break
+            if not relay.done:
+                print('Shared trial incomplete:',trial['status'],flush=True)
+                break
+    else:
+        print('No BF16 probe completed. Trying the smallest reference plan.',flush=True)
+        best='torch-lean' if report['trials']['fla-matched']['status']=='unavailable' else 'fla-lean'
+    print('\n3/3  Fixed 24 and 600 step comparisons. Starting from the original weights.',flush=True)
+    kernel=best.split('-')[0]
+    for n in STEPS:
+        dest=root/str(n)
+        if complete(dest,n):
+            continue
+        if n==600:
+            chosen=root/'24'/'profile.txt'
+            if chosen.exists():
+                best=chosen.read_text('ascii')
+        ok=launch(dest,n,best)
+        if ok is False:
+            failure=root/'failure.json'
+            event=json.loads(failure.read_text('ascii'))
+            if event['status']=='oom' and not best.endswith('-lean'):
+                best=kernel+'-lean'
+                print('Out of memory. Restarting this stage with CPU offload and smaller loss tiles.',flush=True)
+                failure.replace(root/f'oom-{n}.json')
+                ok=launch(dest,n,best)
+            if ok is False:
+                break
+        (dest/'profile.txt').write_text(best,encoding='ascii')
+
+
+def results(root):
+    sections=[describe(root)]
+    for turn in range(ROUNDS):
+        path=root/f'exchange-{turn}'/'exchange.json'
+        if path.is_file():
+            r=json.loads(path.read_text('ascii'))
+            m=r['ce']
+            sections.append(f"Shared v{r['base']} -> v{r['applied']}   lag {r['lag']}   "
+                            f"weight {r['weight']:.3f}   CE {m['before']:.5f} -> {m['after']:.5f}")
+    for n in STEPS:
+        path=root/str(n)/'profile.txt'
+        if path.exists():
+            sections.append(f"{n} steps: {path.read_text('ascii')}")
+    sections.append(summary(root))
+    return '\n'.join(filter(None,sections))

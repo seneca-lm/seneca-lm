@@ -18,10 +18,12 @@ from session import complete,invoke
 from transfer import call, package, reserve, upload
 from study import PLAN
 from live_view import summary
+from profiles import LAB
+from benchmark import run, results
 
 WIN=os.name=='nt'
 WORK=(Path(os.environ['LOCALAPPDATA'])/'SenecaF17' if WIN else Path.home()/'.cache/seneca-falcon-v1')
-FOLDER=WORK/RUN/'adaptive2'
+FOLDER=WORK/RUN/'beta4'
 SLICE='9d52d2134c9a1df87d7a65c2ed305a4c3ff0480b4b992b56b2ab39ac73e733de'
 DATA_URL=f'https://huggingface.co/datasets/CrowdGPT/CrowdGPT-v2-600B/resolve/{DATA}/chunks/chunk_0072.bin'
 
@@ -142,25 +144,28 @@ def main():
         print('Package verified. No GPU work, enrollment or uploads.')
         return
     if sys.argv[1:]==['--results']:
-        print(summary(FOLDER) or 'No saved test results yet.')
+        print(results(FOLDER) or summary(WORK/RUN/'adaptive2') or 'No saved test results yet.')
         return
     if sys.argv[1:]:
         raise RuntimeError('Run START without options.')
-    print('SENECA  |  Crowd-v1.7  |  BF16  |  GPU study 01, beta 3\n')
+    print('SENECA  |  Crowd-v1.7  |  GPU study   |   Beta 4\n')
     if (FOLDER/'received.txt').is_file():
         print('This study was already submitted. No new test or upload is needed.')
-        print(summary(FOLDER) or 'No saved measurements available.')
+        print(results(FOLDER) or 'No saved measurements available.')
         return
-    print('Close CrowdGPT and games. Two offline runs, 24 + 600 microsteps.')
-    print('Compute limits: 30 min + 3 hours. Short on memory? We will try one row at a time.')
-    print('FLA 0.6.2 when compatible, otherwise Torch. Downloads up to 2.1 GB.')
+    print('Close CrowdGPT and games. Keep this window open until the receipt appears.')
+    print('1. Compare BF16 Torch, compatible FLA 0.6.2 and FP32. Test memory settings.')
+    print('2. Train shared control weights with other testers in 3 short exchanges.')
+    print('   Their clients can download the updated control weights. No raw reports are shared.')
+    print('3. Compare 24 + 600 steps against the original R9700 reference.')
+    print('Up to 15 min per probe or exchange, then 30 min + 3 h. Downloads up to 2.1 GB.')
     print('This sends completed test updates (~170 MB total), timings, losses, GPU family,')
     print('OS family and package versions to seneca-lm.net for private evaluation.')
     print('Includes VRAM capacity, memory plan and transfer timestamps. On failure it sends')
     print('a reason code, phase and step count. No personal files, device IDs or logs.')
     print('Unused slots and raw packets expire 7 days after joining. Summaries stay private.')
     print('This test is separate from community training.')
-    print('Existing results for this study are reused. The app exits after one submission.')
+    print('Beta 4 starts a new test. Reopening it reuses saved stages and the original model.')
     if input('Participate and send those test results automatically? [y/N] ').strip().lower() not in ('y','yes'):
         print('Cancelled.')
         return
@@ -171,7 +176,7 @@ def main():
         try:
             submit()
         finally:
-            report=summary(FOLDER)
+            report=results(FOLDER)
             if report:
                 print('\n'+report)
 
@@ -184,7 +189,8 @@ def submit():
         exe=find_env()
         if shutil.disk_usage(WORK).free<6*2**30:
             raise RuntimeError('Please free 6 GiB on the system disk.')
-    if call('study').get('assignment')!=PLAN:
+    study=call('study')
+    if study.get('assignment')!=PLAN or study.get('beta4')!=LAB:
         raise RuntimeError('Study assignment changed. Check the SENECA page for the current launcher.')
     ticket,reply=reserve(FOLDER)
     if reply['state'] in ('waiting','uploading'):
@@ -193,9 +199,9 @@ def submit():
             verify_windows(WORK/'windows.bin')
             data=checkpoint()
             verify(data)
-            for n in STEPS:
-                if invoke(exe,data,FOLDER/str(n),WORK/'cache',n) is False:
-                    break
+            def launch(dest,n,case,relay=None):
+                return invoke(exe,data,dest,WORK/'cache',n,case=case,relay=relay)
+            run(FOLDER,ticket,launch)
         print('Packing verified updates...',flush=True)
         archive=package(FOLDER)
         reply=upload(ticket,archive)

@@ -219,6 +219,14 @@ def create_app(
     app.state.internal_secret = int_secret
     app.state.allow_dev_oauth = dev_oauth
 
+    lab_dir = os.getenv("SENECA_LAB_INBOX")
+    if lab_dir:
+        from seneca.coordinator.lab_intake import Inbox, routes
+        import secrets
+        public = os.getenv("SENECA_LAB_ACCESS", "invite") == "open"
+        inbox = Inbox(lab_dir, public=public)
+        app.include_router(routes(inbox, os.getenv("SENECA_LAB_SALT") or secrets.token_hex(32)))
+
     def get_db():
         db = SessionLocal()
         try:

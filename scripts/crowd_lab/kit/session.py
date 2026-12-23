@@ -4,6 +4,7 @@ from pathlib import Path
 from protocol import ROOT, RUN, STEPS, sha
 from study import check_event
 from live_view import LiveView
+from profiles import TRIAL, PROBES
 
 def stopped(out,wd,reason,elapsed):
     source=wd/('result.json' if (wd/'result.json').is_file() else 'progress.json')
@@ -28,10 +29,11 @@ def complete(out, n):
     except (OSError,ValueError,TypeError,KeyError):
         return False
 
-def invoke(python, cache, out, scratch, n, check=None, extra=None):
-    if n not in STEPS:
+def invoke(python, cache, out, scratch, n, check=None, extra=None, *, case='auto-bf16', relay=None):
+    trial=n==TRIAL or relay is not None
+    if n not in (*STEPS,TRIAL,8) or (n==8)!=(relay is not None) or case not in (*PROBES,'auto-bf16'):
         raise ValueError('Unknown measurement')
-    if complete(out,n):
+    if not trial and complete(out,n):
         print(f'{n} steps already saved, skipping.',flush=True)
         return
     out.mkdir(exist_ok=True,parents=True)
@@ -41,7 +43,7 @@ def invoke(python, cache, out, scratch, n, check=None, extra=None):
         app=wd/'app'
         shutil.copytree(ROOT/'src',app)
         shutil.copyfile(scratch.parent/'windows.bin', app/'windows.bin')
-        for script in ('protocol.py','sketch.py','study.py','live_view.py'):
+        for script in ('protocol.py','sketch.py','study.py','live_view.py','profiles.py','exchange_gpu.py'):
             shutil.copyfile(ROOT/script,app/script)
         shutil.copyfile(ROOT/'worker.py',app/'offline_test.py')
         env={k:v for k,v in os.environ.items() if not k.upper().startswith(
@@ -58,14 +60,25 @@ def invoke(python, cache, out, scratch, n, check=None, extra=None):
             env.update(extra)
         if check:
             check()
-        print(f'\nStage {STEPS.index(n)+1}/{len(STEPS)}  |  {n} microsteps. First-time compilation may take several minutes.',flush=True)
+        label=case if trial else f'Reference {STEPS.index(n)+1}/{len(STEPS)}  |  {case}'
+        if case=='torch-production':
+            label='Torch FP32  |  CrowdGPT 4.49 profile'
+        print(f'\n{label}  |  {n} microsteps. First-time compilation may take several minutes.',flush=True)
+        if relay:
+            relay.prepare(wd)
         print('Live VRAM is reserved by PyTorch. Loss is next-token CE.',flush=True)
-        print('ETA estimates remaining training after warm-up, excluding setup and transfers.',flush=True)
+        print('ETA excludes setup and transfers. Probe estimates cover this probe only.',flush=True)
         view=LiveView(n)
         t0=time.monotonic()
-        limit=1800 if n==24 else 10800
+        limit=900 if trial else 1800 if n==24 else 10800
+        def abort(reason):
+            if not trial:
+                return stopped(out,wd,reason,time.monotonic()-t0)
+            source=wd/'progress.json'
+            record=json.loads(source.read_text('ascii')) if source.exists() else {}
+            return dict(**record,status=reason)
         with (out/'run.log').open('wb') as log:
-            p=subprocess.Popen([str(python),'-B','-X','utf8','offline_test.py','auto-bf16',str(cache),str(wd),str(n)],
+            p=subprocess.Popen([str(python),'-B','-X','utf8','offline_test.py',case,str(cache),str(wd),str(n)],
                 cwd=app,env=env,stdout=log,stderr=subprocess.STDOUT,start_new_session=os.name!='nt')
             try:
                 next_check=0
@@ -76,7 +89,9 @@ def invoke(python, cache, out, scratch, n, check=None, extra=None):
                         next_check=elapsed+2
                     if elapsed>limit:
                         view.clear()
-                        return stopped(out,wd,'time_limit',elapsed)
+                        return abort('time_limit')
+                    if relay:
+                        relay.pump(wd)
                     view.refresh(out/'run.log',elapsed)
                     time.sleep(1)
                 view.refresh(out/'run.log',time.monotonic()-t0,final=True)
@@ -89,8 +104,12 @@ def invoke(python, cache, out, scratch, n, check=None, extra=None):
                     p.wait()
                 view.clear()
         if p.returncode or not (wd/'result.json').is_file():
-            return stopped(out,wd,'runtime_exit',time.monotonic()-t0)
+            return abort('runtime_exit')
         result=json.loads((wd/'result.json').read_text('utf-8'))
+        if trial:
+            if relay:
+                relay.pump(wd)
+            return result
         if result['status']!='ok':
             return stopped(out,wd,result['status'],time.monotonic()-t0)
         packet=wd/'local.gz'

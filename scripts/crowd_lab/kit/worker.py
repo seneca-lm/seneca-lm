@@ -6,6 +6,7 @@ from protocol import ROOT, CASES, STEPS, INPUT, SHORT, REV, RELEASE, DATA, RUN
 from sketch import measure
 from study import hardware, schedule
 from live_view import publish, rate
+from profiles import PROBES, TRIAL, settings
 
 progress = dict(phase='startup',steps=0)
 plan = {}
@@ -54,7 +55,10 @@ def run(case,cache,out,n):
     if torch.cuda.device_count()!=1:
         return dict(status='unexpected_gpu')
     d = torch.device('cuda',0)
-    bf = case.endswith('bf16')
+    bf = case!='torch-production'
+    if not bf:
+        torch.backends.cuda.matmul.allow_tf32=False
+        torch.backends.cudnn.allow_tf32=False
     kind = 'auto'
     dtype = torch.bfloat16 if bf else None
     if bf and not torch.cuda.is_bf16_supported():
@@ -68,6 +72,10 @@ def run(case,cache,out,n):
     import client as c
     from crowdgpt.client.transfer import delta_codec,delta_encode,spk3,weights
     kind = 'fla' if version('fla-core')=='0.6.2' and c.crowd_v17._v17_fla_compatible_for_device(d) else 'torch'
+    if case!='auto-bf16':
+        if case.startswith('fla-') and kind!='fla':
+            return dict(status='unavailable')
+        kind=case.split('-')[0]
     c.device_state.train_backend = backend
     c.device_state.train_device = d
     cap = c.vram_budget.install_hard_vram_cap(d)
@@ -76,12 +84,21 @@ def run(case,cache,out,n):
     c.vram_budget.auto_detect_vram_budget()
     budget=min(c.device_state.memory_config['ram_gb'],cap)
     c.device_state.memory_config['ram_gb']=budget
-    policy=schedule(budget,total,kind,backend,gpu)
+    policy=(schedule(budget,total,kind,backend,gpu) if case=='auto-bf16'
+            else settings(case,budget,total,gpu,backend))
+    if case.endswith('-lean'):
+        c.device_state.memory_config['ram_gb']=budget*0.78
     plan.update(kernel=kind,budget_mib=int(budget*1024),serial=policy['serial'])
-    print(f"GPU {gpu}, usable {budget:.2f} GiB, BF16, DeltaNet {kind}",flush=True)
+    print(f"GPU {gpu}, usable {budget:.2f} GiB, {'BF16' if bf else 'FP32'}, DeltaNet {kind}",flush=True)
     delta_codec._SERVER_CODEC.update(codec='sparse',frac=0.0625,engram_codec='q4')
     torch.manual_seed(7)
-    steps = np.fromfile(ROOT/'windows.bin',dtype='<u2',count=n*2*4097).astype(np.int64).reshape(n,2,4097)
+    exchange=(out/'base.bin').exists()
+    offset=0
+    if exchange:
+        import exchange_gpu
+        block=int((out/'block').read_text('ascii'))
+        offset=2*4097*2*(16+block*n)
+    steps = np.fromfile(ROOT/'windows.bin',dtype='<u2',count=n*2*4097,offset=offset).astype(np.int64).reshape(n,2,4097)
     batches = torch.from_numpy(steps)
     num_oom = 0
     def emit(k,m):
@@ -116,6 +133,8 @@ def run(case,cache,out,n):
     with torch.no_grad():
         model.load_base_weights(iw)
         table.copy_(ie.view_as(table))
+    if exchange:
+        controls=exchange_gpu.load_controls(out,model,spk3)
     model.train()
     serial = bool(getattr(model,'serial_cohort_rows',False))
     torch.cuda.synchronize()
@@ -130,7 +149,8 @@ def run(case,cache,out,n):
     ob,oe = c.adamw._build_optimizers(model,lr=1e-4,force_mode=opt,force_lr=True)
     if not any('8bit' in type(o).__name__ for o in ob.opts):
         return dict(status='needs_adam8')
-    guard = c.guard._NonFiniteGuard(warmup_steps=10,base_lr=1e-4,eng_lr=1e-4)
+    warmup=1 if exchange else 10
+    guard = c.guard._NonFiniteGuard(warmup_steps=warmup,base_lr=1e-4,eng_lr=1e-4)
     class Fixed(c.degrade_ladder.DegradeLadder):
         def step_down(self,emit):
             return False
@@ -171,7 +191,7 @@ def run(case,cache,out,n):
         alloc.append(torch.cuda.max_memory_allocated()/2**20)
         reserved.append(torch.cuda.max_memory_reserved()/2**20)
         plan['peak_mib']=max(plan['peak_mib'],int(reserved[-1]))
-        if any(abs(float(p['lr'])-1e-5*min(w+1,10))>1e-10 for o in ob.opts for p in o.param_groups):
+        if any(abs(float(p['lr'])-1e-4*min(w+1,warmup)/warmup)>1e-10 for o in ob.opts for p in o.param_groups):
             raise ValueError('LR mismatch')
         if model.deltanet_kernel != kind or (kind=='fla' and c.crowd_v17._FLA_DELTANET_FAILED) or not any(
                 isinstance(m,c.crowd_v17._v17_GatedDeltaNetAttention) and m.deltanet_kernel==kind
@@ -183,6 +203,19 @@ def run(case,cache,out,n):
         publish('training',len(ce),torch.cuda.memory_reserved()/2**30,rate(len(ce),times),ce[-1])
     if not all(map(math.isfinite,ce+objective)):
         return dict(status='grad_error')
+    if n==TRIAL or exchange:
+        if exchange:
+            progress['phase']='exchange'
+            snapshot(out)
+            del ob,oe,guard,prefix
+            exchange_gpu.finish(out,model,controls,iw,ie,ROOT,ladder.loss_chunk)
+        first=0 if exchange else 1
+        plan.update(ckpt=int(model.ckpt_blocks),chunk=ladder.loss_chunk,serial=bool(model.serial_cohort_rows))
+        return dict(**plan,status='ok',steps=n,precision='bf16' if bf else 'fp32',
+                    tok_s=round((n-first*8)*8192/sum(times[first:]),2),
+                    ce=sum(ce[first*8:])/(n-first*8),compiled=compiled,head=bool(model.head_on_gpu),
+                    loss_ckpt=bool(model.use_loss_ckpt),attention=attention,offload=bool(model.optim_offload),
+                    compile_s=round(compile_s,3),warmup_s=round(times[0],3),seconds=round(sum(times),3))
     progress['phase'] = 'encode'
     snapshot(out)
     print('Encoding the test update for private evaluation.',flush=True)
@@ -211,7 +244,8 @@ def run(case,cache,out,n):
 if __name__ == '__main__':
     case,cache,out,count = sys.argv[1:]
     n = int(count)
-    if case!='auto-bf16' or n not in STEPS:
+    if (case not in (*PROBES,'auto-bf16') or n not in (*STEPS,TRIAL,8)
+            or (n in STEPS and case=='torch-production') or (n==8)!=(Path(out)/'base.bin').exists()):
         raise ValueError('Unexpected test')
     sys.argv = ['worker.py']
     out = Path(out)

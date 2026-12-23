@@ -12,7 +12,8 @@ WINDOW = PLAN['accumulation']
 TOKENS = PLAN['context'] * PLAN['batch']
 PREFIX = 'SENECA_LIVE '
 PHASES = {'startup': 'Preparing GPU', 'model': 'Loading model', 'compile': 'Compiling kernels',
-          'optimizer': 'Preparing optimizer', 'encode': 'Encoding update'}
+          'optimizer': 'Preparing optimizer', 'encode': 'Encoding update', 'exchange': 'Checking shared update',
+          'forward_backward': 'Starting training'}
 
 
 def clock(seconds):
@@ -51,6 +52,7 @@ class LiveView:
         self.details = []
         self.frame = None
         self.prior_width = 0
+        self.following = sum(n for n in STEPS if n > total) if total in STEPS else 0
 
     def clear(self):
         if self.prior_width:
@@ -87,8 +89,10 @@ class LiveView:
         ce = f'{loss:.4f}' if loss is not None else '--'
         tps = f'{speed:,.0f}' if speed else '--'
         # ETA covers remaining training in this stage and any subsequent stage.
-        remaining = self.total - steps + sum(n for n in STEPS if n > self.total)
+        remaining = self.total - steps + self.following
         eta = 'warm-up' if steps <= WINDOW else '--'
+        if self.total==WINDOW and speed and steps>0:
+            eta='~'+clock(remaining*TOKENS/speed)
         if steps > WINDOW and speed and remaining > 0:
             eta = '~' + clock(remaining * TOKENS / speed)
         if steps >= self.total and not remaining:
