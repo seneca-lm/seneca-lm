@@ -1,0 +1,69 @@
+"""Bundle the readable test harness plus the exact upstream Python sources."""
+import hashlib
+from pathlib import Path
+import subprocess
+import sys
+import zipfile
+
+BASE=Path(__file__).resolve().parent
+sys.path.insert(0,str(BASE/'kit'))
+from protocol import RELEASE
+
+CMD=r'''@echo off
+setlocal
+cd /d "%~dp0"
+set "PY=%LOCALAPPDATA%\SenecaF17\env\Scripts\python.exe"
+if not exist "%PY%" set "PY=%LOCALAPPDATA%\CrowdGPT\.venv\Scripts\python.exe"
+if not exist "%PY%" set "PY=%USERPROFILE%\.venvs\crowdgpt\Scripts\python.exe"
+if not exist "%PY%" set "PY=python"
+set "MODE="
+if /I "%~1"=="--check" set "MODE=--check"
+"%PY%" -I -B -X utf8 start.py %MODE%
+set "RC=%ERRORLEVEL%"
+if not defined MODE pause
+exit /b %RC%
+'''
+SH='''#!/bin/sh
+set -eu
+cd -- "$(dirname -- "$0")"
+exec python3 -I -B -X utf8 start.py "$@"
+'''
+
+
+def build(repo,output):
+    def git(*args):
+        return subprocess.check_output(['git','-C',str(repo),*args])
+    names=git('ls-tree','-r','--name-only',RELEASE,'--','client.py','LICENSE','crowdgpt','scripts/bench_cohort_vram.py').decode().splitlines()
+    if 'client.py' not in names or 'LICENSE' not in names:
+        raise ValueError('Missing client')
+    p=subprocess.Popen(['git','-C',str(repo),'cat-file','--batch'],stdin=subprocess.PIPE,stdout=subprocess.PIPE)
+    content,_=p.communicate(''.join(f'{RELEASE}:{n}\n' for n in names).encode())
+    if p.returncode:
+        raise RuntimeError('Client source could not be read')
+    files={}
+    for name in names:
+        header,content=content.split(b'\n',1)
+        _,kind,size=header.split()
+        if kind!=b'blob' or '..' in name or name.startswith('/') or not name.endswith(('.py','.LICENSE','.txt','LICENSE')):
+            raise ValueError('Unexpected client asset')
+        end=int(size)
+        files['kit/src/'+name]=content[:end]
+        content=content[end+1:]
+    for name in ('kit/session.py','kit/worker.py','kit/sketch.py','kit/protocol.py','start.py','transfer.py','README.md','build_release.py'):
+        files[name]=(BASE/name).read_bytes().replace(b'\r\n',b'\n')
+    files['LICENSE']=files['kit/src/LICENSE']
+    files['START.cmd']=CMD.replace('\n','\r\n').encode('ascii')
+    files['start.sh']=SH.encode('ascii')
+    files['kit/SHA256SUMS']=''.join(f'{hashlib.sha256(data).hexdigest()}  {name[4:]}\n'
+        for name,data in sorted(files.items()) if name.startswith('kit/')).encode()
+    with zipfile.ZipFile(output,'w',zipfile.ZIP_DEFLATED) as z:
+        for name,data in sorted(files.items()):
+            info=zipfile.ZipInfo('SENECA-Lab/'+name)
+            info.create_system=3
+            info.external_attr=(0o100755 if name=='start.sh' else 0o100644)<<16
+            z.writestr(info,data,compress_type=zipfile.ZIP_DEFLATED,compresslevel=7)
+    print(hashlib.sha256(Path(output).read_bytes()).hexdigest(),output)
+
+
+if __name__=='__main__':
+    build(*sys.argv[1:])

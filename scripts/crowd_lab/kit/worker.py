@@ -1,0 +1,185 @@
+"""One isolated benchmark process. No client entry point, network or task lease."""
+import sys, os, time, shutil, json, traceback, importlib.metadata as md, re, math
+from pathlib import Path
+sys.path.insert(0,str(Path(__file__).resolve().parent))
+from protocol import ROOT, CASES, STEPS, INPUT, SHORT, REV, RELEASE, DATA, RUN
+from sketch import measure
+
+progress = dict(phase='startup',steps=0)
+
+def failure(reason):
+    a = b = 0.
+    try:
+        import torch
+        if torch.cuda.is_initialized():
+            a = torch.cuda.max_memory_allocated()/2**20
+            b = torch.cuda.max_memory_reserved()/2**20
+    except Exception:
+        pass
+    return dict(status=reason,**progress,peak_alloc=a,peak_reserved=b)
+
+def restrict(event,args):
+    if event in ('socket.connect','socket.bind','socket.sendto','socket.getaddrinfo','socket.gethostbyname'):
+        if event.startswith('socket.get') or args[0].family in (2,10,23):
+            raise PermissionError("Offline test worker")
+
+def version(package):
+    try:
+        v = md.version(package)
+        return v if re.fullmatch(r'[A-Za-z0-9+._-]{1,60}',v) else 'unknown'
+    except md.PackageNotFoundError:
+        return 'absent'
+
+def run(case,cache,out,n):
+    import torch
+    import numpy as np
+    if not torch.cuda.is_available():
+        return dict(status='no_gpu')
+    backend = 'ROCM' if torch.version.hip else 'CUDA'
+    name = torch.cuda.get_device_name(0).lower()
+    if torch.cuda.device_count()!=1:
+        return dict(status='unexpected_gpu')
+    d = torch.device('cuda',0)
+    bf = case.endswith('bf16')
+    kind = 'fla' if case.startswith('fla') else 'torch'
+    dtype = torch.bfloat16 if bf else None
+    if bf and not torch.cuda.is_bf16_supported():
+        return dict(status='no_bf16')
+    if kind == 'fla' and version('fla-core') != '0.6.2':
+        return dict(status='needs_fla_062')
+    import client as c
+    from crowdgpt.client.transfer import delta_codec,delta_encode,spk3,weights
+    if kind == 'fla' and not c.crowd_v17._v17_fla_compatible_for_device(d):
+        return dict(status='fla_unavailable')
+    c.device_state.train_backend = backend
+    c.device_state.train_device = d
+    cap = c.vram_budget.install_hard_vram_cap(d)
+    if not cap or cap < 13.13:
+        return dict(status='low_budget')
+    c.device_state.memory_config["ram_gb"] = 13.13
+    delta_codec._SERVER_CODEC.update(codec='sparse',frac=0.0625,engram_codec='q4')
+    torch.manual_seed(7)
+    steps = np.fromfile(ROOT/'windows.bin',dtype='<u2',count=n*2*4097).astype(np.int64).reshape(n,2,4097)
+    batches = torch.from_numpy(steps)
+    num_oom = 0
+    def emit(k,m):
+        nonlocal num_oom
+        if 'OOM detected' in str(m):
+            num_oom += 1
+            progress.setdefault('first_oom',progress['phase'])
+        print(m,flush=True)
+    opt = 'adamw8bit'
+    forced = c.placement._cohort_predegrade(2,c.batch_sizing.recommend_batch_size_v17(4096,force_mode=opt))
+    width = 2 if bf else 4
+    offload = c.offload_plan.decide(backend,d,opt,2,4096,width,emit)
+    attention = c.kernel_select._select_attention(d,4096,(bf,dtype),emit)
+    progress['phase'] = 'model'
+    model = c.crowd_v17.CrowdV17(backend,d,deltanet_kernel=kind,bs=2,sl=4096,
+                u8_override=True,act_bytes_override=width,force_head_cpu=forced,optim_offload=offload)
+    iw = weights._load_safetensors_flat(cache/'model_bf16.safetensors',spk3.MODEL)
+    table = model.engram.table.weight
+    ie = weights._load_safetensors_flat(cache/'engram_bf16.safetensors',table.numel(),'engram')
+    if not c.config.ENGRAM_ACTIVE or iw.dtype != torch.bfloat16 or ie.dtype != iw.dtype:
+        raise ValueError('Snapshot mismatch')
+    with torch.no_grad():
+        model.load_base_weights(iw)
+        table.copy_(ie.view_as(table))
+    model.train()
+    serial = bool(getattr(model,'serial_cohort_rows',False))
+    torch.cuda.synchronize()
+    start = time.monotonic()
+    progress['phase'] = 'compile'
+    compiled = bool(c.compiling._apply_block_compile(model,1 if serial else 2,4096,(bf,dtype),emit))
+    torch.cuda.synchronize()
+    compile_s = time.monotonic()-start
+    progress['phase'] = 'optimizer'
+    ob,oe = c.adamw._build_optimizers(model,lr=1e-4,force_mode=opt,force_lr=True)
+    if not any('8bit' in type(o).__name__ for o in ob.opts):
+        return dict(status='needs_adam8')
+    guard = c.guard._NonFiniteGuard(warmup_steps=10,base_lr=1e-4,eng_lr=1e-4)
+    class Fixed(c.degrade_ladder.DegradeLadder):
+        def step_down(self,emit):
+            return False
+    ladder = Fixed(model,allow_cpu_fallback=False)
+    times,ce,objective,alloc,reserved = [],[],[],[],[]
+    for w in range(n//8):
+        prefix = []
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        start = time.monotonic()
+        for seq in batches[w*8:w*8+8]:
+            progress['phase'] = 'forward_backward'
+            loss,_ = c.trainstep._train_step(model,seq[:,:-1],seq[:,1:],4096,bf,dtype,
+                                             1/8,False,ladder,emit,window=prefix)
+            obj,ntp = c.trainstep._step_metrics(model,loss)
+            objective.append(float(obj))
+            ce.append(float(ntp))
+            progress['steps'] = len(ce)
+            del loss
+            print('Microstep',len(ce),'/',n,'  CE',round(ce[-1],5),flush=True)
+        progress['phase'] = 'optimizer'
+        if not guard.step(model,ob,oe,emit) or guard.skipped or guard.applied != w+1:
+            return dict(status='grad_error')
+        torch.cuda.synchronize()
+        times.append(time.monotonic()-start)
+        alloc.append(torch.cuda.max_memory_allocated()/2**20)
+        reserved.append(torch.cuda.max_memory_reserved()/2**20)
+        if any(abs(float(p['lr'])-1e-5*min(w+1,10))>1e-10 for o in ob.opts for p in o.param_groups):
+            raise ValueError('LR mismatch')
+        if model.deltanet_kernel != kind or c.crowd_v17._FLA_DELTANET_FAILED or not any(
+                isinstance(m,c.crowd_v17._v17_GatedDeltaNetAttention) and m.deltanet_kernel==kind
+                for m in model.modules()):
+            return dict(status='kernel_fallback')
+        if num_oom:
+            return dict(status='oom')
+        print('Window',w+1,round(65536/times[-1]),'tok/s',flush=True)
+    if not all(map(math.isfinite,ce+objective)):
+        return dict(status='grad_error')
+    progress['phase'] = 'encode'
+    print('Encoding the test update for private evaluation.',flush=True)
+    start = time.monotonic()
+    fields = dict(taskId='isolated-falcon',loss=sum(ce)/n,localSteps=n,tokensProcessed=n*8192)
+    extra = dict(controlCodec=spk3.TAG,paradigm='backprop',deltaSchema='embproj1',dilocoInner=0,
+        optimizerSteps=guard.applied,accum=8,crossCheckUsed=True,actualSeed=30,actualSteps=n,actualBatchSize=2,
+        declaredBatchSize=2,oomDownscales=0,lastLoss=ce[-1],lossSamples=n)
+    path,size,_ = delta_encode.encode(model,iw,ie.view_as(table),fields,extra,emit)
+    enc_s = time.monotonic()-start
+    try:
+        norm, vector, update_sha256 = measure(path,spk3)
+        shutil.move(path,out/'local.gz')
+    finally:
+        Path(path).unlink(missing_ok=True)
+    name = torch.cuda.get_device_name(0).lower()
+    # Send a coarse GPU family only. Never copy a device name or host ID.
+    family = re.search(r'(rtx|rx|w|r|a|l)\s*(\d{2,4})\s*(ti|xtx|xt|super)?',name)
+    gpu = ''.join(family.groups('')).upper() if family else ('NVIDIA' if backend=='CUDA' else 'AMD')
+    return dict(status='ok',gpu=gpu,platform='Windows' if os.name=='nt' else 'Linux',backend=backend,torch=version('torch'),bits=version('bitsandbytes'),
+        triton=version('triton-windows' if os.name=='nt' else 'triton'),fla=version('fla-core'),
+        attention=attention,compiled=compiled,compile_s=compile_s,serial=serial,ckpt=int(model.ckpt_blocks),head=bool(model.head_on_gpu),
+        resident=int(model.gpu_layers),loss_ckpt=bool(model.use_loss_ckpt),seconds=times,allocated=alloc,
+        reserved=reserved,ce=ce,objective=objective,encode_s=enc_s,norm=norm,packet_bytes=size,
+        update_sha256=update_sha256,run=RUN,n=n,model=REV,data=DATA,client=RELEASE,
+        input_sha256=SHORT if n==24 else INPUT, kernel=kind,precision='bf16')
+
+if __name__ == '__main__':
+    case,cache,out,count = sys.argv[1:]
+    n = int(count)
+    if case not in CASES or n not in STEPS:
+        raise ValueError('Unexpected test')
+    sys.argv = ['worker.py']
+    out = Path(out)
+    sys.addaudithook(restrict)
+    try:
+        result = run(case,Path(cache),out,n)
+    except Exception as exc:
+        traceback.print_exc()
+        msg = str(exc).lower()
+        reason = 'oom' if 'out of memory' in msg or 'outofmemory' in type(exc).__name__.lower() else (
+            'dependency' if isinstance(exc,ImportError) else 'failed')
+        result = dict(status=reason)
+    if result['status']!='ok':
+        if 'first_oom' in progress:
+            result = dict(status='oom')
+            progress['phase'] = progress.pop('first_oom')
+        result = failure(result['status'])
+    (out/'result.json').write_text(json.dumps(result,allow_nan=False))
