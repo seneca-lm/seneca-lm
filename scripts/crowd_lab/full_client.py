@@ -7,13 +7,14 @@ import urllib.request
 
 from full_wire import SPEC, BASE, LIMIT, weight
 from online import save
-from protocol import sha
+from protocol import RUN, sha
 from transfer import SITE, NoRedirect, Nope
 
 
 def request(path, ticket=None, *, body=None, headers=None, length=None):
-    if headers is None:
-        headers = {}
+    # Use the same application identity as the Beta 4 study transport.
+    headers = {'User-Agent':'SENECA-Lab/1.0', 'X-Seneca-Study':RUN,
+               'Cache-Control':'no-store', **(headers or {})}
     if ticket:
         headers['Authorization'] = 'Bearer '+ticket
     method = 'GET' if body is None else 'PUT' if body else 'POST'

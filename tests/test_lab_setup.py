@@ -231,6 +231,19 @@ def test_desktop_sharing_boundaries(mode, env, monkeypatch):
         assert events[-1]=='saved' and posts.count('reference')==1
 
 
+def test_pilot_uses_study_transport_headers(env, monkeypatch):
+    from seneca import full_wire
+    monkeypatch.setitem(sys.modules, 'full_wire', full_wire)
+    pilot = importlib.import_module('full_client')
+    def send(req, timeout):
+        assert req.get_header('User-agent')=='SENECA-Lab/1.0'
+        assert req.get_header('X-seneca-study')==pilot.RUN
+        assert req.get_header('Authorization') is None
+        return io.BytesIO(b'{"version":0}')
+    monkeypatch.setattr(pilot.urllib.request, 'build_opener', lambda *args:SimpleNamespace(open=send))
+    assert pilot.request('study')==dict(version=0)
+
+
 def test_desktop_cancel_before_setup(env,monkeypatch):
     _, app = env
     desktop = importlib.import_module('desktop')
