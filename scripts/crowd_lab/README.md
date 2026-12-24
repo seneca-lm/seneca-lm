@@ -1,16 +1,26 @@
-# SENECA Lab beta 4
+# SENECA Lab beta 4.1
 
 Compare Crowd-v1.7 GPU settings, contribute three short asynchronous updates and run a fixed cross-check against a Radeon AI PRO R9700. The whole session runs separately from community training.
 
 ## Start
 
-1. Close CrowdGPT and games. Download **SENECA-Lab.zip** from the [release](https://github.com/seneca-lm/seneca-lm/releases/tag/lab-v1.0.0-beta.4) and extract it to a writable folder.
+1. Close CrowdGPT and games. Download **SENECA-Lab.zip** from the [release](https://github.com/seneca-lm/seneca-lm/releases/tag/lab-v1.0.0-beta.4.1) and extract it to a new folder. [Terminal instructions](https://seneca-lm.net/#install) are also available.
 2. On Windows, double-click **START.cmd**. On Linux or WSL2, run `bash start.sh` from the extracted folder.
-3. Read the notice and press **Y** to participate. Keep the console open until the upload receipt appears.
+3. Read the notice and press **Y** to participate. If no compatible environment is available, the launcher asks separately before downloading dependencies. Press Enter to decline. Keep the console open until the upload receipt appears.
 
-You need CrowdGPT Full or a compatible environment with CUDA or ROCm PyTorch, native BF16, bitsandbytes AdamW8bit and at least 6 GiB free disk space. FLA needs fla-core 0.6.2 and compatible Triton. Blackwell needs Triton 3.7.1 or later. The launcher leaves packages unchanged. Without compatible FLA, it records the missing comparison and continues with Torch.
+You need a native BF16 GPU and a compatible driver. The launcher reuses CrowdGPT Full or a compatible CUDA or ROCm PyTorch environment with bitsandbytes AdamW8bit. Allow 6 GiB free for the test. FLA needs fla-core 0.6.2 and compatible Triton. Blackwell needs Triton 3.7.1 or later. Normal startup also accepts Torch without FLA.
 
-Beta 4 reuses verified model data and starts a fresh test. The launcher reuses completed beta 4 stages on restart. Press Ctrl+C to stop. Use `START.cmd --results` or `bash start.sh --results` to see saved local results offline. The `--check` option verifies extracted files without network or GPU work. The server checks the two reference packets separately after upload.
+Beta 4.1 resumes the same Beta 4 study, including verified model files, saved stages and upload receipts. Press Ctrl+C to stop. Use `START.cmd --results` or `bash start.sh --results` to see saved results offline. The `--check` option verifies packaged files without network or GPU work.
+
+## Optional dependency setup
+
+Run `START.cmd --setup` or `bash start.sh --setup` to check for a complete environment including FLA, without enrolling, training or uploading. If needed, approve the separate download with **Y**. The installer uses a private virtual environment under `%LOCALAPPDATA%\SenecaF17` or `~/.cache/seneca-falcon-v1`. It downloads several GB of binary packages from PyTorch and PyPI, checks dependencies and probes the GPU. It leaves existing Python environments, system packages and drivers unchanged.
+
+- Use standard 64-bit x86 CPython 3.11–3.14 with venv. On Linux and WSL2, use glibc 2.28 or newer, a C compiler and Python headers. On Ubuntu the packages are typically `build-essential`, `python3-dev` and `python3-venv` for the default system Python.
+- NVIDIA on Windows, Linux or WSL2 requires a working `nvidia-smi`. The launcher selects CUDA 13.0 with driver branch 580 or newer, or CUDA 12.6 for supported pre-Blackwell GPUs on branches 560–579. Allow 22 GiB free including temporary files and the test.
+- AMD automatic setup targets supported Linux GPUs with ROCm 7.2 installed under `/opt/rocm` and access to `/dev/kfd`. Allow 32 GiB free. For AMD Windows and other configurations, use an existing compatible environment.
+
+The package check verifies the launcher files. The setup check verifies the GPU runtime and imports. Actual speed and memory use are measured only when you join the study.
 
 ## What happens
 

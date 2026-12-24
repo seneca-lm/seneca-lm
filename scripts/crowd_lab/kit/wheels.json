@@ -1,0 +1,66 @@
+{
+  "cu126/linux/cp311": {
+    "torch": "https://download.pytorch.org/whl/cu126/torch-2.14.1%2Bcu126-cp311-cp311-manylinux_2_28_x86_64.whl#sha256=acffcaa38f734dc04ba243d6192875a6ca185a2d2f19aac07fd16dc1aa7c926f"
+  },
+  "cu126/linux/cp312": {
+    "torch": "https://download.pytorch.org/whl/cu126/torch-2.14.1%2Bcu126-cp312-cp312-manylinux_2_28_x86_64.whl#sha256=75727245346d8f92224a860bf40c56bd681edcfa0456d01d7dfcb0bf6f0cf86c"
+  },
+  "cu126/linux/cp313": {
+    "torch": "https://download.pytorch.org/whl/cu126/torch-2.14.1%2Bcu126-cp313-cp313-manylinux_2_28_x86_64.whl#sha256=049cc7f36a5bc6f0f9c1e96ed5076f7b634d638a817b00bb1d882f3e172d3147"
+  },
+  "cu126/linux/cp314": {
+    "torch": "https://download.pytorch.org/whl/cu126/torch-2.14.1%2Bcu126-cp314-cp314-manylinux_2_28_x86_64.whl#sha256=eb7564fdaccd2920ed78b4e3c08ca4a180fcaf5d4b3ce3068b1968bce4f5834b"
+  },
+  "cu126/windows/cp311": {
+    "torch": "https://download.pytorch.org/whl/cu126/torch-2.14.1%2Bcu126-cp311-cp311-win_amd64.whl#sha256=4cff57ddd28c8bdf8bf2fc473f149c1b5f0063b1a6bd57593288e0bf18459adb"
+  },
+  "cu126/windows/cp312": {
+    "torch": "https://download.pytorch.org/whl/cu126/torch-2.14.1%2Bcu126-cp312-cp312-win_amd64.whl#sha256=97e3bc87ea74367518b740d912a7f5259c25a3c8115bf5916abee1d53ff115a4"
+  },
+  "cu126/windows/cp313": {
+    "torch": "https://download.pytorch.org/whl/cu126/torch-2.14.1%2Bcu126-cp313-cp313-win_amd64.whl#sha256=92d0ae66f10ae9dfaaf85d684d6794a3d6ca4ed938dcfaa25e94c54cff3764eb"
+  },
+  "cu126/windows/cp314": {
+    "torch": "https://download.pytorch.org/whl/cu126/torch-2.14.1%2Bcu126-cp314-cp314-win_amd64.whl#sha256=7297cd4c9cea15d93acb74cae927f5043705fb3570bad9e552adedc9ce2d6a77"
+  },
+  "cu130/linux/cp311": {
+    "torch": "https://download.pytorch.org/whl/cu130/torch-2.14.1%2Bcu130-cp311-cp311-manylinux_2_28_x86_64.whl#sha256=9023b6a538714e370fe9e027fc20c5c600bbe3759b79d9a1a6f07e73c40db8d0"
+  },
+  "cu130/linux/cp312": {
+    "torch": "https://download.pytorch.org/whl/cu130/torch-2.14.1%2Bcu130-cp312-cp312-manylinux_2_28_x86_64.whl#sha256=5359b255ac68c0cabb8293952b38e00f0d1a570815cd87f19b61af702c071410"
+  },
+  "cu130/linux/cp313": {
+    "torch": "https://download.pytorch.org/whl/cu130/torch-2.14.1%2Bcu130-cp313-cp313-manylinux_2_28_x86_64.whl#sha256=3a78ea0a4d6605c1e351b33ab8aabe44ddb815239cec00cc6f85555d26c0a5a5"
+  },
+  "cu130/linux/cp314": {
+    "torch": "https://download.pytorch.org/whl/cu130/torch-2.14.1%2Bcu130-cp314-cp314-manylinux_2_28_x86_64.whl#sha256=5206fa83163aa71dc0186637b2aa2ec3fb7114892039fdde3c91bf570bd23ba8"
+  },
+  "cu130/windows/cp311": {
+    "torch": "https://download.pytorch.org/whl/cu130/torch-2.14.1%2Bcu130-cp311-cp311-win_amd64.whl#sha256=e98711737150b5a6451cbbfdb425abd5d1bea77f4a1a5d29c48d5ec41cd54949"
+  },
+  "cu130/windows/cp312": {
+    "torch": "https://download.pytorch.org/whl/cu130/torch-2.14.1%2Bcu130-cp312-cp312-win_amd64.whl#sha256=0a09031e93632d14ef49553acd6211ece3ae9cdc0969a369b8c24e3cc4d15be9"
+  },
+  "cu130/windows/cp313": {
+    "torch": "https://download.pytorch.org/whl/cu130/torch-2.14.1%2Bcu130-cp313-cp313-win_amd64.whl#sha256=f064c797bb497daf2b2b5e32b6d794abef087e3f24e758e6c6f8010bd2698319"
+  },
+  "cu130/windows/cp314": {
+    "torch": "https://download.pytorch.org/whl/cu130/torch-2.14.1%2Bcu130-cp314-cp314-win_amd64.whl#sha256=e25757e423be3c107a36d7495fa5aeb021b9ab506457cd7c7e068505f0283ae0"
+  },
+  "rocm7.2/linux/cp311": {
+    "torch": "https://download.pytorch.org/whl/rocm7.2/torch-2.14.1%2Brocm7.2-cp311-cp311-manylinux_2_28_x86_64.whl#sha256=7c4fbe1c6548c1bbc81c0a36dfb6dc2521538b6e473e391a492e99ac899e2188",
+    "triton-rocm": "https://download.pytorch.org/whl/triton_rocm-3.8.0-cp311-cp311-linux_x86_64.whl#sha256=8e4dd82df949473dc2213d10a5e99246edff7d9fa7ac129162ccfaa0772a581e"
+  },
+  "rocm7.2/linux/cp312": {
+    "torch": "https://download.pytorch.org/whl/rocm7.2/torch-2.14.1%2Brocm7.2-cp312-cp312-manylinux_2_28_x86_64.whl#sha256=fc35e48fd83329f5d60ab925951d138edb5a6fce84323600703637fbc693541c",
+    "triton-rocm": "https://download.pytorch.org/whl/triton_rocm-3.8.0-cp312-cp312-linux_x86_64.whl#sha256=6318e6faa21395632defa13c57fa84fce5c42a79c531159911f227e599422eba"
+  },
+  "rocm7.2/linux/cp313": {
+    "torch": "https://download.pytorch.org/whl/rocm7.2/torch-2.14.1%2Brocm7.2-cp313-cp313-manylinux_2_28_x86_64.whl#sha256=bb976537cdda38ec55ed18452cae7adfa636a29d1609bb8e97fe8e5b6a528778",
+    "triton-rocm": "https://download.pytorch.org/whl/triton_rocm-3.8.0-cp313-cp313-linux_x86_64.whl#sha256=050527ad1be9736a6f58c7b40b1b7e3682e4ba311734cee528c2bce997504ed8"
+  },
+  "rocm7.2/linux/cp314": {
+    "torch": "https://download.pytorch.org/whl/rocm7.2/torch-2.14.1%2Brocm7.2-cp314-cp314-manylinux_2_28_x86_64.whl#sha256=e378baf90ba06c988e234449787a6fd9dac60dcd869eef35cfcc9546cd3f1f14",
+    "triton-rocm": "https://download.pytorch.org/whl/triton_rocm-3.8.0-cp314-cp314-linux_x86_64.whl#sha256=bb278907044d2d71b264d4eba205fbea1df8dcf051d37b4b34435a704971d995"
+  }
+}

@@ -7,7 +7,6 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-import time
 import urllib.request
 
 BASE=Path(__file__).resolve().parent
@@ -20,44 +19,13 @@ from study import PLAN
 from live_view import summary
 from profiles import LAB
 from benchmark import run, results
+from setup_env import choose
 
 WIN=os.name=='nt'
 WORK=(Path(os.environ['LOCALAPPDATA'])/'SenecaF17' if WIN else Path.home()/'.cache/seneca-falcon-v1')
 FOLDER=WORK/RUN/'beta4'
 SLICE='9d52d2134c9a1df87d7a65c2ed305a4c3ff0480b4b992b56b2ab39ac73e733de'
 DATA_URL=f'https://huggingface.co/datasets/CrowdGPT/CrowdGPT-v2-600B/resolve/{DATA}/chunks/chunk_0072.bin'
-
-PROBE="""
-import sys,importlib.util as u,importlib.metadata as m
-need=[k for k in ('numpy','torch','bitsandbytes','psutil','requests','safetensors','rich','einops','transformers') if not u.find_spec(k)]
-if need:sys.exit('missing '+', '.join(need))
-import torch
-if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(including_emulation=False):sys.exit('No native BF16 GPU')
-if not (torch.version.hip or torch.version.cuda):sys.exit('CUDA or ROCm required')
-print('GPU ready:',torch.cuda.get_device_name(0),round(torch.cuda.get_device_properties(0).total_memory/2**30,1),'GiB')
-"""
-
-def find_env():
-    exe='Scripts/python.exe' if WIN else 'bin/python'
-    home=Path.home()
-    install=(Path(os.environ['LOCALAPPDATA'])/'CrowdGPT' if WIN else home/'.local/share/crowdgpt')
-    paths=[WORK/'env'/exe,install/'.venv'/exe,home/'.venvs/crowdgpt'/exe,Path(sys.executable),Path(shutil.which('python') or '.')]
-    reasons=[]
-    for p in dict.fromkeys(paths):
-        if not p.is_file():
-            continue
-        try:
-            proc=subprocess.run([str(p),'-I','-B','-X','utf8','-c',PROBE],timeout=120,capture_output=True,
-                env=dict(os.environ,HF_HUB_OFFLINE='1',TRANSFORMERS_OFFLINE='1',CUDA_VISIBLE_DEVICES='0',HIP_VISIBLE_DEVICES='0'))
-            if proc.returncode==0:
-                print(proc.stdout.decode('utf-8','replace').strip(),flush=True)
-                return p
-            reasons.append(proc.stderr.decode('utf-8','replace').strip().splitlines()[-1][:160] if proc.stderr else 'GPU probe failed')
-        except (OSError,subprocess.TimeoutExpired):
-            reasons.append('Python environment failed to start')
-    raise RuntimeError('No matching GPU environment. '+ ' / '.join(dict.fromkeys(reasons))+
-        '. Use a compatible CrowdGPT Full install. No packages were changed.')
-
 
 def request(url,offset,last):
     req=urllib.request.Request(url,headers={'Range':f'bytes={offset}-{last}','User-Agent':'SENECA-Lab/1.0'})
@@ -146,9 +114,15 @@ def main():
     if sys.argv[1:]==['--results']:
         print(results(FOLDER) or summary(WORK/RUN/'adaptive2') or 'No saved test results yet.')
         return
+    if sys.argv[1:]==['--setup']:
+        FOLDER.mkdir(mode=0o700,parents=True,exist_ok=True)
+        with locked():
+            if choose(WORK, setup_only=True):
+                print('Setup ready. No training, enrollment or uploads.')
+        return
     if sys.argv[1:]:
-        raise RuntimeError('Run START without options.')
-    print('SENECA  |  Crowd-v1.7  |  GPU study   |   Beta 4\n')
+        raise RuntimeError('Use --setup, --check, --results or no arguments.')
+    print('SENECA  |  Crowd-v1.7  |  GPU study   |   Beta 4.1\n')
     if (FOLDER/'received.txt').is_file():
         print('This study was already submitted. No new test or upload is needed.')
         print(results(FOLDER) or 'No saved measurements available.')
@@ -158,14 +132,15 @@ def main():
     print('2. Train shared control weights with other testers in 3 short exchanges.')
     print('   Their clients can download the updated control weights. No raw reports are shared.')
     print('3. Compare 24 + 600 steps against the original R9700 reference.')
-    print('Up to 15 min per probe or exchange, then 30 min + 3 h. Downloads up to 2.1 GB.')
+    print('Up to 15 min per probe or exchange, then 30 min + 3 h. Model and data up to 2.1 GB.')
     print('This sends completed test updates (~170 MB total), timings, losses, GPU family,')
     print('OS family and package versions to seneca-lm.net for private evaluation.')
     print('Includes VRAM capacity, memory plan and transfer timestamps. On failure it sends')
     print('a reason code, phase and step count. No personal files, device IDs or logs.')
     print('Unused slots and raw packets expire 7 days after joining. Summaries stay private.')
     print('This test is separate from community training.')
-    print('Beta 4 starts a new test. Reopening it reuses saved stages and the original model.')
+    print('Beta 4.1 reuses saved Beta 4 stages. Dependency downloads require a separate confirmation.')
+    print('To check or install dependencies including FLA without joining, use --setup.')
     if input('Participate and send those test results automatically? [y/N] ').strip().lower() not in ('y','yes'):
         print('Cancelled.')
         return
@@ -186,7 +161,9 @@ def submit():
     ready=failed.is_file() or all(complete(FOLDER/str(n),n) for n in STEPS)
     if not ready:
         print('Checking your GPU and existing CrowdGPT install...',flush=True)
-        exe=find_env()
+        exe=choose(WORK)
+        if exe is None:
+            return
         if shutil.disk_usage(WORK).free<6*2**30:
             raise RuntimeError('Please free 6 GiB on the system disk.')
     study=call('study')
