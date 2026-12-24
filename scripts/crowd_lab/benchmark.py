@@ -64,12 +64,16 @@ def calibrate(root, launch):
     return report
 
 
-def run(root, ticket, launch):
+def run(root, ticket, launch, mode='all'):
     print('\n1/3  GPU comparison. Matched BF16, production FP32 and memory tuning.',flush=True)
     report=calibrate(root, launch)
+    if mode=='speed':
+        if not report['selected']:
+            raise RuntimeError('No BF16 probe completed.')
+        return
     send(ticket,'trials',0,json.dumps(report,sort_keys=True).encode('ascii'))
     best=report['selected']
-    if best:
+    if best and mode in ('all','controls'):
         print('\n2/3  Shared controls. Selected BF16 profile:',best,flush=True)
         for turn in range(ROUNDS):
             dest=root/f'exchange-{turn}'
@@ -79,14 +83,22 @@ def run(root, ticket, launch):
             try:
                 trial=launch(dest,8,best,relay)
             except Nope:
+                if mode=='controls':
+                    raise
                 print('Shared trial interrupted. Continuing the independent reference test.',flush=True)
                 break
             if not relay.done:
+                if mode=='controls':
+                    raise RuntimeError('Shared test incomplete.')
                 print('Shared trial incomplete:',trial['status'],flush=True)
                 break
-    else:
+    elif not best:
         print('No BF16 probe completed. Trying the smallest reference plan.',flush=True)
         best='torch-lean' if report['trials']['fla-matched']['status']=='unavailable' else 'fla-lean'
+    if mode=='controls':
+        if not report['selected']:
+            raise RuntimeError('Shared test needs BF16.')
+        return
     print('\n3/3  Fixed 24 and 600 step comparisons. Starting from the original weights.',flush=True)
     kernel=best.split('-')[0]
     for n in STEPS:

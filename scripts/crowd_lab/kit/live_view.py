@@ -1,6 +1,7 @@
 """Terminal output only. No metrics from this module are added to study returns."""
 import json
 import math
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -113,6 +114,9 @@ class LiveView:
             if not self.tty and before == self.phase and not final and elapsed-self.last < 10:
                 return
             self.last = elapsed
+            if os.environ.get('SENECA_DESKTOP') == '1' and self.frame:
+                print('LAB ' + json.dumps(dict(event='progress', total=self.total,
+                      **self.frame), allow_nan=False), flush=True)
             width = max(1, shutil.get_terminal_size().columns-1) if self.tty else 120
             line = self.line(elapsed, width)
             if self.tty and width >= len(line) and not final:
