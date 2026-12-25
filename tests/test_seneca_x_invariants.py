@@ -5,6 +5,7 @@ Run on CPU or GPU before any pretraining run:
 """
 from __future__ import annotations
 
+from contextlib import ExitStack
 import math
 import sys
 from pathlib import Path
@@ -296,7 +297,7 @@ def test_subshard_offset_progression_and_zero_waste() -> None:
     from seneca.shared.manifest import RunManifest
     from seneca.shared.models import LoopedLMConfig, SenecaLoopedLM
 
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory() as td, ExitStack() as cleanup:
         tmp = Path(td)
         # Match real E8 shard geometry: 6,291,456 tokens/shard, 80 steps * 65,536 = 5,242,880 max/lease
         manifest = RunManifest(
@@ -318,7 +319,9 @@ def test_subshard_offset_progression_and_zero_waste() -> None:
             bootstrap_manifest=manifest,
             bootstrap_shards=2,
         )
-        client = TestClient(app)
+        # Release pooled SQLite handles before Windows removes the test directory.
+        cleanup.callback(app.state.SessionLocal.kw["bind"].dispose)
+        client = cleanup.enter_context(TestClient(app))
         with app.state.SessionLocal() as db:
             for sh in db.query(DatasetShard).filter_by(run_id=manifest.run_id).all():
                 sh.num_tokens = 6_291_456
@@ -436,7 +439,7 @@ def test_pause_resume_worker_restart_end_to_end() -> None:
     from seneca.shared.manifest import RunManifest
     from seneca.shared.models import LoopedLMConfig, SenecaLoopedLM
 
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory() as td, ExitStack() as cleanup:
         tmp = Path(td)
         manifest = RunManifest(
             run_id="test-resume-run",
@@ -457,7 +460,9 @@ def test_pause_resume_worker_restart_end_to_end() -> None:
             bootstrap_manifest=manifest,
             bootstrap_shards=4,
         )
-        client = TestClient(app)
+        # Release pooled SQLite handles before Windows removes the test directory.
+        cleanup.callback(app.state.SessionLocal.kw["bind"].dispose)
+        client = cleanup.enter_context(TestClient(app))
 
         # Authenticate as anonymous Cadet (max_gpus = 1!) to prove resume does NOT hit HTTP 429
         priv = Ed25519PrivateKey.generate()
