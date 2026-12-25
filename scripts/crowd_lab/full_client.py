@@ -5,6 +5,7 @@ import shutil
 from pathlib import Path
 import tempfile
 import secrets
+from hashlib import sha256
 import urllib.error
 import urllib.request
 
@@ -156,16 +157,70 @@ def show_receipt(root,event):
         event('checks_unavailable')
 
 
-def submit_turn(root,ticket,turn,launch,check,event,epoch=None):
+def session_dir(root,ticket):
+    return root/'pilot-v3'/sha256(ticket.encode('ascii')).hexdigest()
+
+
+class AsyncPlan:
+    """Keep the winning plan and board check in memory for one activation only."""
+    def __init__(self, path, launch, check):
+        from benchmark import calibrate
+        import tune
+        self.choice=None
+        self.profile=None
+        setup=path/'placement-471'
+        if path.exists() and any(re.fullmatch('[a-f0-9]{32}',p.name) for p in path.iterdir()):
+            # Resume interrupted transfers before doing any new GPU work. Never
+            # restore device-bound choices from disk or change an existing packet.
+            if (setup/'profile.json').is_file():
+                saved=json.loads((setup/'profile.json').read_text('ascii'))['selected']
+                if saved in PROBES and saved!='torch-production':
+                    self.profile=saved
+            return
+        check()
+        setup.mkdir(parents=True,exist_ok=True)
+        report=calibrate(setup,launch)
+        self.profile=report['selected']
+        if not self.profile:
+            raise Nope('No BF16 plan')
+        # Do not reserve a model version until local probes have finished.
+        from placement_test import candidate
+        if candidate(report['trials'][self.profile]):
+            check()
+            self.choice=tune.compare(setup/'memory',launch,self.profile)
+        check()
+
+    def run(self, launch, dest, case, relay, check):
+        if self.choice and case==self.profile:
+            # A failed attempt must never leave a packet that resume could send.
+            # Stage on the same volume and publish only a completed local update.
+            with tempfile.TemporaryDirectory(dir=dest) as scratch:
+                work=Path(scratch)
+                result=launch(work,SPEC['steps'],case,relay,tuning=self.choice['plan'],
+                              extra=self.choice['extra'])
+                check()
+                if result['status']=='ok':
+                    (work/'packet.bin').replace(dest/'packet.bin')
+                    return result
+            self.choice=None
+            if result['status'] not in ('oom','failed','identity_unavailable','runtime_exit','grad_error'):
+                return result
+            print('Retrying this block with the original memory plan.',flush=True)
+            check()
+            return launch(dest,SPEC['steps'],case,relay,retry=True)
+        check()
+        return launch(dest,SPEC['steps'],case,relay)
+
+
+def submit_turn(root,ticket,turn,launch,check,event,epoch=None,placement=None):
     from benchmark import calibrate
-    from hashlib import sha256
     check()
     assignment=request(f'turn/{turn}',ticket,body=b'')
     if (not re.fullmatch('[a-f0-9]{32}',assignment['epoch'])
             or (epoch and epoch!=assignment['epoch'])):
         raise Nope('Pilot changed')
     epoch=assignment['epoch']
-    folder=root/'pilot-v3'/sha256(ticket.encode('ascii')).hexdigest()/epoch
+    folder=session_dir(root,ticket)/epoch
     folder.mkdir(parents=True,exist_ok=True)
     dest=folder/str(turn)
     packet=dest/'packet.bin'
@@ -173,14 +228,16 @@ def submit_turn(root,ticket,turn,launch,check,event,epoch=None):
         if not packet.exists():
             if assignment['offset']:
                 raise Nope('Cannot replace partially sent packet')
-            best=calibrate(folder,launch)['selected']
+            best=(placement.profile if placement else None) or calibrate(folder,launch)['selected']
             if not best:
                 raise Nope('No BF16 plan')
             event('download')
             history(folder,ticket,assignment,check)
             dest.mkdir(exist_ok=True)
             save(dest/'plan.json',dict(profile=best,block=assignment['block'],history=assignment['history'],snapshot=assignment.get('snapshot')))
-            trial=launch(dest,SPEC['steps'],best,Pilot(folder,assignment))
+            relay=Pilot(folder,assignment)
+            trial=(placement.run(launch,dest,best,relay,check) if placement else
+                   launch(dest,SPEC['steps'],best,relay))
             if trial['status']!='ok' or not packet.exists():
                 raise Nope('Incomplete local update')
         plan=json.loads((dest/'plan.json').read_text('ascii'))
@@ -212,10 +269,11 @@ def submit_turn(root,ticket,turn,launch,check,event,epoch=None):
     return folder
 
 
-def participate(root,ticket,launch,check,event):
+def participate(root,ticket,launch,check,event,*,tune_memory=False):
+    placement=AsyncPlan(session_dir(root,ticket),launch,check) if tune_memory else None
     folder=None
     for turn in range(SPEC['turns']):
-        folder=submit_turn(root,ticket,turn,launch,check,event,folder.name if folder else None)
+        folder=submit_turn(root,ticket,turn,launch,check,event,folder.name if folder else None,placement)
     for index in range(1,SPEC['versions']+1):
         (folder/f'{index}.bin').unlink(missing_ok=True)
     (folder/'snapshot.bf16').unlink(missing_ok=True)

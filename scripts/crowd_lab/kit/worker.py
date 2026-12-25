@@ -346,7 +346,7 @@ if __name__ == '__main__':
     experiment=Path(out)/'tuning.json'
     if experiment.exists():
         from placement_test import validate
-        validate(json.loads(experiment.read_text('ascii')),n,case)
+        validate(json.loads(experiment.read_text('ascii')),n,case,pilot=pilot)
     if (case not in (*PROBES,'auto-bf16') or n not in (*STEPS,TRIAL,COMPARE,8,LONG['steps'])
             or (n==COMPARE and ((not experiment.exists() and case not in ('fla-tuned','torch-tuned')) or not os.environ.get('SENECA_PAIR_KEY')))
             or ((n in STEPS or pilot) and case=='torch-production')

@@ -11,10 +11,16 @@ GUARD = 512
 TILES = (32, 64, 128, 256, 512, 1024)
 
 
-def validate(spec, n, case):
-    if (type(spec) is not dict or n not in (COMPARE,*STEPS) or
+def validate(spec, n, case, *, pilot=False):
+    valid_steps = (COMPARE,*STEPS)
+    if pilot:
+        from full_wire import LONG
+        valid_steps = (LONG['steps'],)
+    if (type(spec) is not dict or n not in valid_steps or
             case not in (*PROBES,'auto-bf16') or case=='torch-production'):
         raise ValueError('Invalid placement experiment')
+    if pilot and case=='auto-bf16':
+        raise ValueError('Async requires the calibrated BF16 profile')
     if spec.get('mode')=='live':
         if n!=COMPARE or set(spec)!={'mode','compiled'} or type(spec['compiled']) is not bool:
             raise ValueError('Fixed comparison must use the measured compilation mode')

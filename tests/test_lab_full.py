@@ -405,7 +405,8 @@ def test_long_data_windows_stay_in_bounds_and_preserve_legacy(monkeypatch):
             window_indices(b,n)
 
 
-def test_packaged_extended_client_uses_same_three_blocks(tmp_path,numeric,monkeypatch):
+@pytest.mark.parametrize('tuned',[False,True])
+def test_packaged_extended_client_uses_same_three_blocks(tmp_path,numeric,monkeypatch,tuned):
     import importlib
     from pathlib import Path
     import sys
@@ -417,7 +418,18 @@ def test_packaged_extended_client_uses_same_three_blocks(tmp_path,numeric,monkey
     monkeypatch.delitem(sys.modules,'full_client',raising=False)
     client=importlib.import_module('full_client')
     import benchmark
-    monkeypatch.setattr(benchmark,'calibrate',lambda *args:dict(selected='fla-tuned'))
+    report=dict(selected='fla-tuned',trials={'fla-tuned':dict(resident=7,serial=True,head=False,
+                chunk=128,offload=False,budget_mib=6144,peak_mib=4416)})
+    monkeypatch.setattr(benchmark,'calibrate',lambda *args:report)
+    import tune
+    comparisons=[]
+    def choose(path,launch,case):
+        assert case=='fla-tuned'
+        with j.write() as db:
+            assert db.execute('select count(*) from turns').fetchone()[0]==0
+        comparisons.append(case)
+        return dict(plan=tune.candidate(report['trials'][case]),extra={'SENECA_PAIR_KEY':'local'})
+    monkeypatch.setattr(tune,'compare',choose)
     inbox=Inbox(tmp_path/'inbox')
     j=api.Journal(inbox,long=True)
     ticket=inbox.issue()
@@ -438,8 +450,13 @@ def test_packaged_extended_client_uses_same_three_blocks(tmp_path,numeric,monkey
                 assert res.status_code==200,res.status_code
                 return io.BytesIO(res.content)
         monkeypatch.setattr(client.urllib.request,'build_opener',lambda *args:Opener())
-        def launch(dest,n,case,relay):
+        def launch(dest,n,case,relay,**kwargs):
             assert n==40 and case=='fla-tuned'
+            if tuned:
+                assert kwargs['tuning']['mode']=='candidate'
+                assert kwargs['extra']=={'SENECA_PAIR_KEY':'local'}
+            else:
+                assert not kwargs
             relay.prepare(dest)
             spec=json.loads((dest/'pilot.json').read_text())
             assert spec['block']==len(launched)
@@ -454,7 +471,8 @@ def test_packaged_extended_client_uses_same_three_blocks(tmp_path,numeric,monkey
                 assert job['steps']==40 and job['block']==len(launched)-1
                 assert api.finish(j,job,numeric(len(launched)))
         client.available()
-        client.participate(root,ticket,launch,lambda:None,event)
+        client.participate(root,ticket,launch,lambda:None,event,tune_memory=tuned)
+        assert len(comparisons)==int(tuned)
         assert events[-1][0]=='full_checks' and events[-1][1]['accepted']==3
         assert (root/'finished').is_file() and launched==[40]*3
         assert j.available()['version']==3

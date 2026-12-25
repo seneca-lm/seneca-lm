@@ -119,15 +119,23 @@ def execute(app, mode, install, check, display=None):
         app.verify(data)
         check()
 
-        def launch(dest, n, case, relay=None):
+        def launch(dest, n, case, relay=None, *, tuning=None, extra=None, retry=False):
             check()
-            notify('stage', case=case, total=n)
+            detail={}
+            options={}
+            if tuning is not None:
+                options=dict(tuning=tuning,extra=extra)
+                detail['phase']=('tuned' if relay is not None else
+                                 'baseline' if tuning['mode']=='baseline' else 'candidate')
+            elif retry:
+                detail['phase']='fallback'
+            notify('stage', case=case, total=n, **detail)
             value = app.invoke(exe, data, dest, app.WORK/'cache', n,
-                               check=check, case=case, relay=relay)
+                               check=check, case=case, relay=relay, **options)
             check()
             if isinstance(value, dict) and value.get('status') == 'ok':
                 notify('result', case=case, speed=value['tok_s'], loss=value['ce'],
-                      reserved=value['peak_mib']/1024)
+                      reserved=value['peak_mib']/1024, **detail)
             elif case == 'fla-matched' and isinstance(value, dict) and value.get('status') == 'unavailable':
                 notify('skipped', case=case, phase='unavailable')
             elif n in app.STEPS and app.complete(dest, n):
@@ -160,7 +168,7 @@ def execute(app, mode, install, check, display=None):
             ticket, reply = app.reserve(root)
         if mode == 'pilot':
             from full_client import participate
-            participate(root, ticket, launch, check, notify)
+            participate(root, ticket, launch, check, notify, tune_memory=True)
             notify('done')
             return
         if reply['state'] == 'invalid':

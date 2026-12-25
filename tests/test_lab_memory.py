@@ -225,3 +225,144 @@ def test_only_confirmed_plan_is_reused_in_reference_runs(lab,tmp_path,monkeypatc
         dest.mkdir()
     mod.run(tmp_path,None,launch,mode='reference',tune_memory=True)
     assert calls==[32,32,32,24,600]
+
+
+@pytest.fixture
+def async_lab(lab):
+    from seneca import full_wire
+    sys.modules['full_wire']=full_wire
+    lab.client=importlib.import_module('full_client')
+    return lab
+
+
+def test_only_long_pilot_allows_calibrated_placement(async_lab):
+    plan=async_lab.placement_test
+    spec=plan.candidate(probe())
+    plan.validate(spec,40,'fla-tuned',pilot=True)
+    for n,case in [(8,'fla-tuned'),(32,'fla-tuned'),(24,'fla-tuned'),(40,'auto-bf16'),(40,'torch-production')]:
+        with pytest.raises(ValueError):
+            plan.validate(spec,n,case,pilot=True)
+    for mode in ('baseline','native','live'):
+        with pytest.raises(ValueError):
+            plan.validate(dict(mode=mode),40,'fla-tuned',pilot=True)
+
+
+def test_async_compares_once_and_retries_same_block_without_residue(async_lab,tmp_path,monkeypatch):
+    lab=async_lab
+    case='fla-tuned'
+    monkeypatch.setattr(lab.benchmark,'calibrate',lambda *a:dict(selected=case,trials={case:probe()}))
+    calls=[]
+    relay=object()
+    def launch(dest,n,profile,pilot=None,**kw):
+        assert profile==case
+        calls.append(n)
+        if n==32:
+            assert pilot is None
+            if kw['tuning']['mode']=='baseline':
+                return probe()
+            return probe(resident=kw['tuning']['resident'],tok_s=1400,window_s=[47]*3,peak_mib=4700)
+        assert pilot is relay
+        if 'tuning' in kw:
+            assert kw['extra']['SENECA_EXPECT_PAIR']=='never-store-this'
+            assert dest.parent==tmp_path
+            (dest/'packet.bin').write_bytes(b'bad')
+            return dict(status='oom')
+        assert not (dest/'packet.bin').exists()
+        assert kw==({'retry':True} if len(calls)==5 else {})
+        (dest/'packet.bin').write_bytes(b'clean')
+        return dict(status='ok')
+    plan=lab.client.AsyncPlan(tmp_path/'session',launch,lambda:None)
+    assert plan.choice
+    for _ in range(2):
+        assert plan.run(launch,tmp_path,case,relay,lambda:None)['status']=='ok'
+        assert (tmp_path/'packet.bin').read_bytes()==b'clean'
+        (tmp_path/'packet.bin').unlink()
+    assert not plan.choice and calls==[32,32,32,40,40,40]
+
+
+def test_async_resume_does_not_run_probes_or_restore_a_device_choice(async_lab,tmp_path):
+    (tmp_path/('f'*32)).mkdir()
+    (tmp_path/'placement-471').mkdir()
+    (tmp_path/'placement-471/profile.json').write_text('{"selected":"torch-lean"}')
+    plan=async_lab.client.AsyncPlan(tmp_path,lambda *a:pytest.fail('GPU run on resume'),lambda:None)
+    assert plan.choice is None and plan.profile=='torch-lean'
+
+
+@pytest.mark.parametrize('reason',['cancel','time_limit'])
+def test_async_never_retries_cancellation_or_expired_budget(async_lab,tmp_path,reason):
+    plan=async_lab.client.AsyncPlan.__new__(async_lab.client.AsyncPlan)
+    plan.profile='fla-tuned'
+    plan.choice=dict(plan={},extra={})
+    def launch(dest,n,case,relay,*,tuning,extra):
+        (dest/'packet.bin').write_bytes(b'not complete')
+        return dict(status='time_limit')
+    def check():
+        if reason=='cancel':
+            raise InterruptedError
+    if reason=='cancel':
+        with pytest.raises(InterruptedError):
+            plan.run(launch,tmp_path,plan.profile,None,check)
+    else:
+        assert plan.run(launch,tmp_path,plan.profile,None,check)['status']=='time_limit'
+    assert not (tmp_path/'packet.bin').exists()
+
+
+def test_async_skips_unnecessary_comparison_on_tight_budget(async_lab,tmp_path,monkeypatch):
+    report=dict(selected='torch-lean',trials={'torch-lean':probe(peak_mib=5900)})
+    monkeypatch.setattr(async_lab.benchmark,'calibrate',lambda *a:report)
+    plan=async_lab.client.AsyncPlan(tmp_path,lambda *a:pytest.fail('no headroom'),lambda:None)
+    assert plan.choice is None
+
+
+def test_desktop_pilot_runs_private_probes_then_only_uploads_the_three_full_packets(
+        async_lab,tmp_path,monkeypatch):
+    from contextlib import nullcontext
+    desktop=importlib.import_module('desktop')
+    client=async_lab.client
+    monkeypatch.setattr(desktop.shutil,'disk_usage',lambda _:SimpleNamespace(free=16*2**30))
+    monkeypatch.setattr(client,'BASE',1)
+    ticket='k'*43
+    uploads=[]
+    events=[]
+    def request(path,auth=None,*,body=None,headers=None,**kwargs):
+        if path=='study':
+            return dict(version=0,spec=client.SPEC)
+        assert auth==ticket
+        if path=='receipt':
+            return dict(checks=[dict(turn=i,state='queued') for i in range(3)])
+        if body==b'':
+            assert path=='turn/'+str(len(uploads))
+            return dict(epoch='0'*32,block=len(uploads),state='uploading',base=0,history=[],
+                        offset=0,sha=None,profile=None)
+        assert path==f'turn/{len(uploads)}/0'
+        assert headers['X-Seneca-Profile']=='fla-tuned'
+        assert 'PAIR' not in str(headers) and 'never-store-this' not in str(headers)
+        uploads.append(body)
+        return dict(offset=len(body),state='queued')
+    monkeypatch.setattr(client,'request',request)
+    def invoke(exe,data,dest,scratch,n,*,check,case,relay,tuning=None,extra=None):
+        if n==16:
+            return probe(steps=16,compile_s=0,warmup_s=0,seconds=16,
+                         tok_s=1100 if case=='fla-tuned' else 900)
+        if n==32:
+            assert relay is None and tuning and extra['SENECA_PAIR_KEY']
+            if tuning['mode']=='baseline':
+                return probe()
+            return probe(tok_s=1400,window_s=[47]*3,resident=tuning['resident'],peak_mib=4700)
+        assert n==40 and tuning['resident']==8
+        assert extra['SENECA_EXPECT_PAIR']=='never-store-this'
+        assert relay.assignment['block']==len(uploads)
+        (dest/'packet.bin').write_bytes(b'update'+bytes([len(uploads)]))
+        return probe(steps=40)
+    def reserve(path):
+        (path/'session.token').write_text(ticket)
+        return ticket,{}
+    app=SimpleNamespace(FOLDER=tmp_path,WORK=tmp_path,locked=nullcontext,
+        choose=lambda *a,**k:'python',reserve=reserve,invoke=invoke,prepare_windows=lambda _:None,
+        verify_windows=lambda _:None,verify=lambda _:None,checkpoint=lambda:tmp_path,
+        call=lambda _:dict(assignment=desktop.PLAN,beta4=desktop.LAB))
+    desktop.execute(app,'pilot',False,lambda:None,lambda name,**d:events.append((name,d)))
+    assert uploads==[b'update'+bytes([i]) for i in range(3)]
+    phases=[x['phase'] for k,x in events if k=='stage' and 'phase' in x]
+    assert phases==['baseline','candidate','candidate','tuned','tuned','tuned']
+    assert 'never-store-this' not in str(events) and events[-1][0]=='done'

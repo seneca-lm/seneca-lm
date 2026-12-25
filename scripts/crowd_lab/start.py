@@ -131,7 +131,9 @@ def study_folder(repeat):
 
 
 def async_status(name, **d):
-    if name=='submitted':
+    if name=='stage' and d.get('phase') in ('tuned','fallback'):
+        print('Async | '+('Tuned memory plan' if d['phase']=='tuned' else 'Retry on original plan'),flush=True)
+    elif name=='submitted':
         print(f"Sent {d['steps']}/{d['total']} updates. Verification runs separately.")
     elif name=='result':
         print(f"{d['case']}  {d['speed']:,.0f} tok/s  {d['reserved']:.2f} GiB  CE {d['loss']:.4f}")
@@ -155,6 +157,8 @@ def async_test(receipt):
         from full_client import available
         available()
         print('SENECA Async | 3 x 40 microsteps plus short GPU checks. Close CrowdGPT first.')
+        print('Up to 3 extra local memory tests of 32 microsteps each, up to 30 minutes per test.')
+        print('Only faster plans that pass the memory and loss checks are used. Diagnostics stay local.')
         print('Send your BF16 profile and three compressed updates to SENECA for GPU verification.')
         print('Participants can download accepted updates and derived checkpoints. No public GPU listing.')
         print('Allow 14 GiB free after setup, up to 2.1 GB initial download, then up to 11.3 GB')
@@ -222,7 +226,7 @@ def main():
     repeat=sys.argv[1:]==['--repeat']
     if sys.argv[1:] and not repeat:
         raise RuntimeError('Use --tune, --live-compare, --async, --async-results, --compare, --send-comparison, --repeat, --setup, --check, --results or no arguments.')
-    print('SENECA  |  Crowd-v1.7  |  GPU study   |   Beta 4.7\n')
+    print('SENECA  |  Crowd-v1.7  |  GPU study   |   Beta 4.7.1\n')
     print('For a local memory test use TUNE.cmd or bash start.sh --tune.')
     print('Compare clients 4.49 and 4.52 locally with LIVE-COMPARE.cmd or bash start.sh --live-compare.')
     print('For the longer asynchronous run, use ASYNC.cmd or bash start.sh --async.')
@@ -246,7 +250,7 @@ def main():
     print('a reason code, phase and step count. No personal files, device IDs or logs.')
     print('Unused slots and raw packets expire 7 days after joining. Private by default.')
     print('This test is separate from community training.')
-    print('Beta 4.7 reuses saved Beta 4 stages. It checks FLA and Triton before testing.')
+    print('Beta 4.7.1 reuses saved Beta 4 stages. It checks FLA and Triton before testing.')
     print('Package downloads require separate approval. Use --setup to check without joining.')
     if input('Participate and send those test results automatically? [y/N] ').strip().lower() not in ('y','yes'):
         print('Cancelled.')

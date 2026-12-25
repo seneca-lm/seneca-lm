@@ -35,7 +35,9 @@ def invoke(python, cache, out, scratch, n, check=None, extra=None, *, case='auto
     trial=n in (TRIAL,COMPARE) or relay is not None
     if tuning is not None:
         from placement_test import validate
-        validate(tuning,n,case)
+        validate(tuning,n,case,pilot=relay is not None)
+        if relay is not None and not all((extra or {}).get(k) for k in ('SENECA_PAIR_KEY','SENECA_EXPECT_PAIR')):
+            raise ValueError('Missing Async device check')
     if n==COMPARE and ((tuning is None and case not in ('torch-tuned','fla-tuned')) or not (extra or {}).get('SENECA_PAIR_KEY')):
         raise ValueError('Missing local comparison settings')
     if n not in (*STEPS,TRIAL,COMPARE,8,LONG['steps']) or (n in (8,LONG['steps']))!=(relay is not None) or case not in (*PROBES,'auto-bf16'):
@@ -82,7 +84,7 @@ def invoke(python, cache, out, scratch, n, check=None, extra=None, *, case='auto
         print('ETA excludes setup and transfers. Probe estimates cover this probe only.',flush=True)
         view=LiveView(n)
         t0=time.monotonic()
-        limit=1800 if tuning is not None and trial else 900 if trial else 1800 if n==24 else 10800
+        limit=1800 if tuning is not None and n==COMPARE else 900 if trial else 1800 if n==24 else 10800
         def abort(reason):
             if not trial:
                 return stopped(out,wd,reason,time.monotonic()-t0)
