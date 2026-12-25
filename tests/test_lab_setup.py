@@ -302,6 +302,34 @@ def test_desktop_setup_never_prompts_or_installs_without_permission(env, monkeyp
     assert len(installed) == int(consent)
 
 
+def test_probe_finishes_while_desktop_cancel_pipe_stays_open(tmp_path):
+    # Exercise a real nested Python process without importing any GPU libraries.
+    (tmp_path/'gpu_check.py').write_text(
+        "import sys\nassert sys.stdin.buffer.read(1) == b''\nprint('ready')\n", encoding='ascii')
+    code = """
+import sys, threading
+from pathlib import Path
+sys.path[:0] = [sys.argv[1], str(Path(sys.argv[1])/'kit')]
+import desktop, setup_env
+setup_env.ROOT = Path(sys.argv[2])
+cancel = threading.Event()
+threading.Thread(target=desktop.watch_parent, args=(cancel,), daemon=True).start()
+assert setup_env.probe(Path(sys.executable)) == ('ready', 'ready')
+assert not cancel.is_set()
+"""
+    with subprocess.Popen([sys.executable,'-I','-B','-c',code,str(KIT),str(tmp_path)],
+                          stdin=subprocess.PIPE) as parent:
+        try:
+            assert parent.wait(timeout=12) == 0
+        finally:
+            parent.stdin.close()
+            if parent.poll() is None:
+                try:
+                    parent.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    parent.kill()
+
+
 def test_first_device_respects_existing_masks(env, monkeypatch):
     s, _ = env
     monkeypatch.setenv('CUDA_VISIBLE_DEVICES', '2,0')

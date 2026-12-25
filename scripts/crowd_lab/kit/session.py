@@ -83,7 +83,8 @@ def invoke(python, cache, out, scratch, n, check=None, extra=None, *, case='auto
         with (out/'run.log').open('wb') as log:
             own_group=os.name!='nt' and os.environ.get('SENECA_DESKTOP')!='1'
             p=subprocess.Popen([str(python),'-B','-X','utf8','offline_test.py',case,str(cache),str(wd),str(n)],
-                cwd=app,env=env,stdout=log,stderr=subprocess.STDOUT,start_new_session=own_group)
+                cwd=app,env=env,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,
+                start_new_session=own_group)
             try:
                 next_check=0
                 while p.poll() is None:

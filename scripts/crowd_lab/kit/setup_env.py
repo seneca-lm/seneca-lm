@@ -62,8 +62,9 @@ def install(target, key):
         base = [str(py), '-I', '-B', '-c', PIP_RUNNER, str(wheel), '--isolated', '--no-input',
                 '--require-virtualenv', '--disable-pip-version-check', '--no-cache-dir']
         subprocess.run([*base, 'install', '--only-binary=:all:', '--index-url', 'https://pypi.org/simple',
-                        '--timeout', '90', '--no-compile', *packages(key)], check=True, env=env)
-        subprocess.run([*base, 'check'], check=True, env=env)
+                        '--timeout', '90', '--no-compile', *packages(key)], check=True, env=env,
+                       stdin=subprocess.DEVNULL)
+        subprocess.run([*base, 'check'], check=True, env=env, stdin=subprocess.DEVNULL)
     return py
 
 
@@ -78,7 +79,9 @@ def probe(py, key='', *, require_fla=False):
     mode = 'managed' if key else 'extras' if require_fla else 'existing'
     cmd = [str(py), '-I', '-B', '-X', 'utf8', str(ROOT/'gpu_check.py'), mode, key]
     try:
-        proc = subprocess.run(cmd, timeout=120, capture_output=True,
+        # Only the desktop watcher reads stdin. Inheriting its open pipe can
+        # block Windows Python startup even when the probe never reads stdin.
+        proc = subprocess.run(cmd, timeout=120, capture_output=True, stdin=subprocess.DEVNULL,
                               env=dict(os.environ, HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1',
                                        **first_device()))
     except (OSError, subprocess.TimeoutExpired):
@@ -113,7 +116,8 @@ def device():
     if smi:
         try:
             r = subprocess.run([smi, '-i', '0', '--query-gpu=driver_version,compute_cap',
-                                '--format=csv,noheader,nounits'], capture_output=True, timeout=15)
+                                '--format=csv,noheader,nounits'], capture_output=True, timeout=15,
+                               stdin=subprocess.DEVNULL)
             if r.returncode == 0:
                 return cuda_profile(r.stdout.decode('ascii', 'replace'))
         except (OSError, subprocess.TimeoutExpired):
