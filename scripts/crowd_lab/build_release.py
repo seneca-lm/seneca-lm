@@ -7,7 +7,7 @@ import zipfile
 
 BASE=Path(__file__).resolve().parent
 sys.path.insert(0,str(BASE/'kit'))
-from protocol import RELEASE
+from protocol import RELEASE, LIVE_RELEASE
 
 CMD=r'''@echo off
 setlocal
@@ -21,6 +21,8 @@ if /I "%~1"=="--async" set "MODE=--async"
 if /I "%~1"=="--async-results" set "MODE=--async-results"
 if /I "%~1"=="--setup" set "MODE=--setup"
 if /I "%~1"=="--compare" set "MODE=--compare"
+if /I "%~1"=="--tune" set "MODE=--tune"
+if /I "%~1"=="--live-compare" set "MODE=--live-compare"
 if /I "%~1"=="--repeat" set "MODE=--repeat"
 if /I "%~1"=="--send-comparison" set "MODE=--send-comparison"
 if /I "%~1"=="--check" set "MODE=--check"
@@ -39,14 +41,14 @@ exec python3 -I -B -X utf8 start.py "$@"
 '''
 
 
-def build(repo,output):
+def client_files(repo, revision, folder):
     def git(*args):
         return subprocess.check_output(['git','-C',str(repo),*args])
-    names=git('ls-tree','-r','--name-only',RELEASE,'--','client.py','LICENSE','crowdgpt','scripts/bench_cohort_vram.py').decode().splitlines()
+    names=git('ls-tree','-r','--name-only',revision,'--','client.py','LICENSE','crowdgpt','scripts/bench_cohort_vram.py').decode().splitlines()
     if 'client.py' not in names or 'LICENSE' not in names:
         raise ValueError('Missing client')
     p=subprocess.Popen(['git','-C',str(repo),'cat-file','--batch'],stdin=subprocess.PIPE,stdout=subprocess.PIPE)
-    content,_=p.communicate(''.join(f'{RELEASE}:{n}\n' for n in names).encode())
+    content,_=p.communicate(''.join(f'{revision}:{n}\n' for n in names).encode())
     if p.returncode:
         raise RuntimeError('Client source could not be read')
     files={}
@@ -56,8 +58,16 @@ def build(repo,output):
         if kind!=b'blob' or '..' in name or name.startswith('/') or not name.endswith(('.py','.LICENSE','.txt','LICENSE')):
             raise ValueError('Unexpected client asset')
         end=int(size)
-        files['kit/src/'+name]=content[:end]
+        files['kit/'+folder+'/'+name]=content[:end]
         content=content[end+1:]
+    return files
+
+
+def build(repo,output):
+    files=client_files(repo, RELEASE, 'src')
+    files.update(client_files(repo, LIVE_RELEASE, 'live452'))
+    for name in ('kit/placement_test.py','kit/telemetry.py','tune.py'):
+        files[name]=(BASE/name).read_bytes().replace(b'\r\n',b'\n')
     files['kit/full_wire.py']=(BASE.parents[1]/'seneca/full_wire.py').read_bytes().replace(b'\r\n',b'\n')
     for name in ('full_client.py','kit/full_gpu.py','desktop.py','kit/gpu_check.py','kit/setup_env.py','kit/wheels.json','kit/session.py','kit/worker.py','kit/sketch.py','kit/protocol.py','kit/study.py','kit/live_view.py','kit/profiles.py','kit/exchange_gpu.py','start.py','benchmark.py','online.py','transfer.py','README.md','build_release.py'):
         files[name]=(BASE/name).read_bytes().replace(b'\r\n',b'\n')
@@ -65,7 +75,7 @@ def build(repo,output):
     files['START.cmd']=CMD.replace('\n','\r\n').encode('ascii')
     files['COMPARE.cmd']=(b'@echo off\r\ncall "%~dp0START.cmd" --compare\r\n'
                           b'set "RC=%ERRORLEVEL%"\r\npause\r\nexit /b %RC%\r\n')
-    for action in ('async','async-results'):
+    for action in ('async','async-results','tune','live-compare'):
         files[action.upper()+'.cmd']=files['COMPARE.cmd'].replace(b'--compare',b'--'+action.encode('ascii'))
     files['kit/compare.py']=(BASE/'kit/compare.py').read_bytes().replace(b'\r\n',b'\n')
     files['start.sh']=SH.encode('ascii')

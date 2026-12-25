@@ -66,7 +66,7 @@ def calibrate(root, launch):
     return report
 
 
-def run(root, ticket, launch, mode='all'):
+def run(root, ticket, launch, mode='all', *, tune_memory=False):
     print('\n1/3  GPU comparison. Matched BF16, production FP32 and memory tuning.',flush=True)
     report=calibrate(root, launch)
     if mode=='speed':
@@ -104,6 +104,12 @@ def run(root, ticket, launch, mode='all'):
         return
     print('\n3/3  Fixed 24 and 600 step comparisons. Starting from the original weights.',flush=True)
     kernel=best.split('-')[0]
+    choice=None
+    if tune_memory and report['selected'] and not complete(root/'24',24):
+        import tune
+        choice=tune.compare(root/'memory-4.7',launch,best)
+    elif tune_memory and complete(root/'24',24):
+        print('Resuming with the original profile. No previous tuning is applied to a different device.')
     for n in STEPS:
         dest=root/str(n)
         if complete(dest,n):
@@ -112,7 +118,16 @@ def run(root, ticket, launch, mode='all'):
             chosen=root/'24'/'profile.txt'
             if chosen.exists():
                 best=chosen.read_text('ascii')
-        ok=launch(dest,n,best)
+        if choice:
+            ok=launch(dest,n,best,tuning=choice['plan'],extra=choice['extra'])
+            if ok is False:
+                # The fixed reference starts from its original weights on every attempt.
+                # Never reuse a partial update or stale optimizer after a failed placement.
+                (root/'failure.json').replace(root/f'placement-retry-{n}.json')
+                print('Memory test plan unavailable. Retrying this stage on the original plan.',flush=True)
+                choice=None
+        if not choice:
+            ok=launch(dest,n,best)
         if ok is False:
             failure=root/'failure.json'
             event=json.loads(failure.read_text('ascii'))
@@ -128,6 +143,10 @@ def run(root, ticket, launch, mode='all'):
 
 def results(root):
     sections=[describe(root)]
+    local=root/'memory-4.7'/'comparison.json'
+    if local.is_file():
+        import tune
+        sections.append(tune.summary(json.loads(local.read_text('ascii'))))
     for turn in range(ROUNDS):
         path=root/f'exchange-{turn}'/'exchange.json'
         if path.is_file():

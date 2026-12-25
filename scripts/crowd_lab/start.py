@@ -178,11 +178,24 @@ def main():
         return
     if sys.argv[1:]==['--results']:
         import compare
+        import tune
+        for name in ('memory-4.7','live-4.7'):
+            path=WORK/name/'comparison.json'
+            if path.is_file():
+                print(tune.summary(json.loads(path.read_text('ascii'))))
         repeats = sorted(FOLDER.glob('repeat-*/received.txt'))
         last = results(repeats[-1].parent) if repeats else ''
         print('\n'.join(filter(None,[results(FOLDER) or summary(WORK/RUN/'adaptive2'),
                                      'Latest repeat\n'+last if last else '',
                                      compare.results(WORK)])) or 'No saved test results yet.')
+        return
+    if sys.argv[1:] in (['--tune'],['--live-compare']):
+        import tune
+        if not WIN:
+            os.umask(0o077)
+        FOLDER.mkdir(mode=0o700,parents=True,exist_ok=True)
+        with locked():
+            tune.standalone(sys.modules[__name__],sys.argv[1]=='--live-compare')
         return
     if sys.argv[1:] in (['--compare'],['--send-comparison']):
         import compare
@@ -208,8 +221,10 @@ def main():
         return
     repeat=sys.argv[1:]==['--repeat']
     if sys.argv[1:] and not repeat:
-        raise RuntimeError('Use --async, --async-results, --compare, --send-comparison, --repeat, --setup, --check, --results or no arguments.')
-    print('SENECA  |  Crowd-v1.7  |  GPU study   |   Beta 4.6\n')
+        raise RuntimeError('Use --tune, --live-compare, --async, --async-results, --compare, --send-comparison, --repeat, --setup, --check, --results or no arguments.')
+    print('SENECA  |  Crowd-v1.7  |  GPU study   |   Beta 4.7\n')
+    print('For a local memory test use TUNE.cmd or bash start.sh --tune.')
+    print('Compare clients 4.49 and 4.52 locally with LIVE-COMPARE.cmd or bash start.sh --live-compare.')
     print('For the longer asynchronous run, use ASYNC.cmd or bash start.sh --async.')
     print('For a separate local before/after FLA test, use COMPARE.cmd or bash start.sh --compare.')
     if (FOLDER/'received.txt').is_file() and not repeat:
@@ -222,7 +237,8 @@ def main():
     print('1. Compare BF16 Torch, compatible FLA 0.6.2 and FP32. Test memory settings.')
     print('2. Train shared control weights with other testers in 3 short exchanges.')
     print('   Their clients can download the updated control weights. No raw reports are shared.')
-    print('3. Compare 24 + 600 steps against the original R9700 reference.')
+    print('3. Test placement locally before the 24 + 600 reference steps.')
+    print('   Up to 3 extra 32-step probes (30 min each max). PCIe and driver readings stay local.')
     print('Up to 15 min per probe or exchange, then 30 min + 3 h. Model and data up to 2.1 GB.')
     print('This sends completed test updates (~170 MB total), timings, losses, GPU family,')
     print('OS family and package versions to seneca-lm.net for private evaluation.')
@@ -230,7 +246,7 @@ def main():
     print('a reason code, phase and step count. No personal files, device IDs or logs.')
     print('Unused slots and raw packets expire 7 days after joining. Private by default.')
     print('This test is separate from community training.')
-    print('Beta 4.6 reuses saved Beta 4 stages. It checks FLA and Triton before testing.')
+    print('Beta 4.7 reuses saved Beta 4 stages. It checks FLA and Triton before testing.')
     print('Package downloads require separate approval. Use --setup to check without joining.')
     if input('Participate and send those test results automatically? [y/N] ').strip().lower() not in ('y','yes'):
         print('Cancelled.')
@@ -268,9 +284,9 @@ def submit(folder=None, *, publish=False):
             verify_windows(WORK/'windows.bin')
             data=checkpoint()
             verify(data)
-            def launch(dest,n,case,relay=None):
-                return invoke(exe,data,dest,WORK/'cache',n,case=case,relay=relay)
-            run(folder,ticket,launch)
+            def launch(dest,n,case,relay=None,**options):
+                return invoke(exe,data,dest,WORK/'cache',n,case=case,relay=relay,**options)
+            run(folder,ticket,launch,tune_memory=True)
         print('Packing verified updates...',flush=True)
         archive=package(folder)
         reply=upload(ticket,archive,publish=publish and not failed.exists())

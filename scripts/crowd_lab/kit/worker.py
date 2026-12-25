@@ -72,11 +72,17 @@ def run(case,cache,out,n):
     if torch.cuda.device_count()!=1:
         return dict(status='unexpected_gpu')
     d = torch.device('cuda',0)
-    if n==COMPARE:
+    experiment=out/'tuning.json'
+    spec=json.loads(experiment.read_text('ascii')) if experiment.exists() else None
+    optimizing=spec is not None and spec['mode']=='candidate'
+    native=spec is not None and spec['mode']=='native'
+    if n==COMPARE or spec is not None:
         try:
             pair = device_check(torch.cuda.get_device_properties(0), backend)
         except (OSError, AttributeError, RuntimeError, KeyError):
             return dict(status='identity_unavailable')
+        if n!=COMPARE and pair!=os.environ.get('SENECA_EXPECT_PAIR'):
+            return dict(status='failed')
     bf = case!='torch-production'
     if not bf:
         torch.backends.cuda.matmul.allow_tf32=False
@@ -114,8 +120,20 @@ def run(case,cache,out,n):
         c.vram_budget.apply_vram_override(budget)
     c.device_state.memory_config['ram_gb']=budget
     # Both sides use the same plan, including on 32 GiB ROCm devices.
+    if spec is not None and case=='auto-bf16':
+        case=kind+'-tuned'
     policy=(schedule(budget,total,kind,backend,gpu) if case=='auto-bf16'
-            else settings('torch-tuned' if n==COMPARE else case,budget,total,gpu,backend))
+            else settings('torch-tuned' if n==COMPARE and not spec else case,budget,total,gpu,backend))
+    if native:
+        policy=dict(serial=False,compile=True,chunk=None,ckpt=None)
+    if spec and spec['mode']=='live':
+        # 4.52 enables compilation on some ROCm GPUs where 4.49 ran eager.
+        # Match the measured baseline here and test the new defaults separately.
+        policy['compile']=spec['compiled']
+    if optimizing:
+        if int(budget*1024)<spec['required_mib']:
+            return dict(status='oom')
+        policy.update(serial=spec['serial'],chunk=spec['chunk'])
     if case.endswith('-lean'):
         c.device_state.memory_config['ram_gb']=budget*0.78
     plan.update(kernel=kind,budget_mib=int(budget*1024),serial=policy['serial'])
@@ -150,11 +168,17 @@ def run(case,cache,out,n):
     forced = forced or policy['serial']
     width = 2 if bf else 4
     offload = c.offload_plan.decide(backend,d,opt,2,4096,width,emit)
+    if optimizing and offload:
+        return dict(status='failed')
     attention = c.kernel_select._select_attention(d,4096,(bf,dtype),emit)
     progress['phase'] = 'model'
     snapshot(out)
     model = c.crowd_v17.CrowdV17(backend,d,deltanet_kernel=kind,bs=2,sl=4096,
+                gpu_layers=0 if optimizing else None,
                 u8_override=True,act_bytes_override=width,force_head_cpu=forced,optim_offload=offload)
+    if optimizing:
+        from placement_test import place
+        place(model,spec)
     if policy['serial']:
         model.serial_cohort_rows=True
         model.loss_chunk_hint=min(model.loss_chunk_hint,policy['chunk'])
@@ -198,10 +222,17 @@ def run(case,cache,out,n):
     if policy['chunk']:
         ladder.loss_chunk=policy['chunk']
     plan.update(chunk=ladder.loss_chunk)
-    print(f"Plan serial={serial}, checkpointed={model.ckpt_blocks}/28, loss chunk={ladder.loss_chunk}",flush=True)
+    print(f"Plan resident={model.gpu_layers}/20, head_gpu={model.head_on_gpu}, serial={serial}, "
+          f"checkpointed={model.ckpt_blocks}/28, loss chunk={ladder.loss_chunk}",flush=True)
     times,ce,objective,alloc,reserved = [],[],[],[],[]
+    monitor=None
+    if spec and n==COMPARE:
+        from telemetry import Monitor
+        monitor=Monitor(backend,torch.cuda.get_device_properties(0))
     for w in range(n//8):
         prefix = []
+        if monitor and w==1:
+            monitor.start()
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
         start = time.monotonic()
@@ -262,6 +293,10 @@ def run(case,cache,out,n):
         first=0 if n==8 else 1
         if n==COMPARE:
             import hashlib
+            if monitor:
+                plan.update(diagnostics=monitor.report(torch,d),
+                            block_ids=sorted(model.gpu_layer_set),
+                            placement_case=case,client_mode=spec['mode'])
             try:
                 import triton
                 triton_version = triton.__version__
@@ -308,8 +343,12 @@ if __name__ == '__main__':
     n = int(count)
     pilot = (Path(out)/'pilot.json').exists()
     controls = (Path(out)/'base.bin').exists()
+    experiment=Path(out)/'tuning.json'
+    if experiment.exists():
+        from placement_test import validate
+        validate(json.loads(experiment.read_text('ascii')),n,case)
     if (case not in (*PROBES,'auto-bf16') or n not in (*STEPS,TRIAL,COMPARE,8,LONG['steps'])
-            or (n==COMPARE and (case not in ('fla-tuned','torch-tuned') or not os.environ.get('SENECA_PAIR_KEY')))
+            or (n==COMPARE and ((not experiment.exists() and case not in ('fla-tuned','torch-tuned')) or not os.environ.get('SENECA_PAIR_KEY')))
             or ((n in STEPS or pilot) and case=='torch-production')
             or (n in (8,LONG['steps']))!=(pilot or controls) or (controls and (pilot or n!=8))):
         raise ValueError('Unexpected test')

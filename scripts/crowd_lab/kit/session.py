@@ -17,7 +17,7 @@ def stopped(out,wd,reason,elapsed):
     tmp=dest.with_suffix('.tmp')
     tmp.write_text(json.dumps(event,allow_nan=False),encoding='ascii')
     tmp.replace(dest)
-    print(f"Stopped at {event['steps']}/{event['n']} microsteps ({reason}). Sending limited diagnostics.",flush=True)
+    print(f"Stopped at {event['steps']}/{event['n']} microsteps ({reason}).",flush=True)
     return False
 
 def complete(out, n):
@@ -29,11 +29,14 @@ def complete(out, n):
     except (OSError,ValueError,TypeError,KeyError):
         return False
 
-def invoke(python, cache, out, scratch, n, check=None, extra=None, *, case='auto-bf16', relay=None):
+def invoke(python, cache, out, scratch, n, check=None, extra=None, *, case='auto-bf16', relay=None, tuning=None):
     from setup_env import first_device
     from full_wire import LONG
     trial=n in (TRIAL,COMPARE) or relay is not None
-    if n==COMPARE and (case not in ('torch-tuned','fla-tuned') or not (extra or {}).get('SENECA_PAIR_KEY')):
+    if tuning is not None:
+        from placement_test import validate
+        validate(tuning,n,case)
+    if n==COMPARE and ((tuning is None and case not in ('torch-tuned','fla-tuned')) or not (extra or {}).get('SENECA_PAIR_KEY')):
         raise ValueError('Missing local comparison settings')
     if n not in (*STEPS,TRIAL,COMPARE,8,LONG['steps']) or (n in (8,LONG['steps']))!=(relay is not None) or case not in (*PROBES,'auto-bf16'):
         raise ValueError('Unknown measurement')
@@ -45,9 +48,12 @@ def invoke(python, cache, out, scratch, n, check=None, extra=None, *, case='auto
     with tempfile.TemporaryDirectory(dir=scratch,ignore_cleanup_errors=True) as temp:
         wd=Path(temp)
         app=wd/'app'
-        shutil.copytree(ROOT/'src',app)
+        live = tuning is not None and tuning['mode'] in ('live', 'native')
+        shutil.copytree(ROOT/('live452' if live else 'src'),app)
+        if tuning is not None:
+            (wd/'tuning.json').write_text(json.dumps(tuning,allow_nan=False),'ascii')
         shutil.copyfile(scratch.parent/'windows.bin', app/'windows.bin')
-        for script in ('protocol.py','sketch.py','study.py','live_view.py','profiles.py','exchange_gpu.py','full_gpu.py','full_wire.py'):
+        for script in ('protocol.py','sketch.py','study.py','live_view.py','profiles.py','exchange_gpu.py','full_gpu.py','full_wire.py','placement_test.py','telemetry.py'):
             shutil.copyfile(ROOT/script,app/script)
         shutil.copyfile(ROOT/'worker.py',app/'offline_test.py')
         env={k:v for k,v in os.environ.items() if not k.upper().startswith(
@@ -76,7 +82,7 @@ def invoke(python, cache, out, scratch, n, check=None, extra=None, *, case='auto
         print('ETA excludes setup and transfers. Probe estimates cover this probe only.',flush=True)
         view=LiveView(n)
         t0=time.monotonic()
-        limit=900 if trial else 1800 if n==24 else 10800
+        limit=1800 if tuning is not None and trial else 900 if trial else 1800 if n==24 else 10800
         def abort(reason):
             if not trial:
                 return stopped(out,wd,reason,time.monotonic()-t0)

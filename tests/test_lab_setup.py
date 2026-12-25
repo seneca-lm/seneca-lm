@@ -177,8 +177,11 @@ def test_release_includes_setup_and_wheel_manifest(env, monkeypatch, tmp_path):
     build.build(tmp_path, path)
     with zipfile.ZipFile(path) as z:
         assert b'--setup' in z.read('SENECA-Lab/START.cmd')
+        for action in ('tune','live-compare'):
+            assert ('--'+action).encode() in z.read('SENECA-Lab/'+action.upper()+'.cmd')
         checks = z.read('SENECA-Lab/kit/SHA256SUMS').decode()
-        for name in ('gpu_check.py', 'setup_env.py', 'wheels.json'):
+        for name in ('gpu_check.py', 'setup_env.py', 'wheels.json','placement_test.py','telemetry.py',
+                     'src/client.py','live452/client.py'):
             assert hashlib.sha256(z.read('SENECA-Lab/kit/'+name)).hexdigest()+'  '+name in checks
 
 

@@ -1,6 +1,25 @@
-# SENECA Lab beta 4.6
+# SENECA Lab beta 4.7
 
 Compare Crowd-v1.7 GPU settings, contribute three short asynchronous updates and run a fixed cross-check against a Radeon AI PRO R9700. The whole session runs separately from community training.
+
+## Memory tuning and client comparison
+
+Extract the ZIP to a new folder. Close other GPU applications. These two local tests work even if you have already submitted the full study. They use the first visible GPU. They never join CrowdGPT, submit reports or change your installed client.
+
+| Test | Windows | Linux or WSL2 |
+|---|---|---|
+| Compare memory settings | `TUNE.cmd` | `bash start.sh --tune` |
+| Compare client implementations | `LIVE-COMPARE.cmd` | `bash start.sh --live-compare` |
+
+Each test runs up to three 32-microstep passes. The first 8 warm up the GPU. The final 24 measure training including optimizer steps. Allow up to 30 minutes per pass plus setup. All passes use the same verified checkpoint, fixed data, BF16, batch of two, 4096 tokens per sequence and eight-way accumulation. The kernel stays fixed across a comparison. The launcher checks the device locally using a per-run random key. Speed differences are estimates from short samples.
+
+**Memory.** Start with the original 4.49 plan. For partly resident models the planner gives preference to the eight shared blocks used twice per forward pass. It accounts for serial execution, the actual loss tile, head placement, weights, gradients and optimizer state. It combines those estimates with the previous peak reservation and leaves at least 512 MiB inside the training budget. It tests at most two alternatives, each in a fresh process. Fully resident cards can compare loss tile sizes. When no safe alternative fits, only the baseline runs.
+
+Selection requires at least 3% faster throughput, a faster median window, comparable execution settings and next-token loss within 0.02 in each timed window. These checks filter candidates before the reference test. Only the server verifies submitted updates. Fresh standalone studies run the comparison automatically after the controls. A placement failure retries the affected stage from the original weights on the original profile. Existing completed stages stay intact. A resumed 600-step stage uses the original profile if the temporary GPU match has expired. Async, the integrated client and the separate Triton installation comparison keep their original plans.
+
+**Versions.** Test the reference client (4.49), the 4.52 implementation with lab settings, then 4.52 using its own placement and loss tile defaults. This is a local reproduction of training code. It does not model matchmaking, live task settings, uploads or other users. A changed execution plan is not a controlled comparison of the loss implementation alone.
+
+**Diagnostics.** Run `START.cmd --results` or `bash start.sh --results` to see local reports again. Transfer measurements use pinned host memory after the timed windows. Sampled GPU activity, clocks, power, limits, temperature and PCIe counters depend on driver support. Missing counters are omitted. The diagnostic report stays local even when a standard study is shared. Only its normal measurements and compressed updates go to SENECA under the existing consent choices.
 
 ## Extended Async run
 
@@ -28,13 +47,13 @@ The report stays local by default. After reading it, type **SEND** to contribute
 
 To repeat a completed study on the same PC, open the extracted folder in a terminal and use `.\START.cmd --repeat` on Windows or `bash start.sh --repeat` on Linux or WSL2. This keeps the original receipt and model cache, recalibrates the GPU, and asks for fresh participation and publication consent. An interrupted repeat resumes with the same command. If the original is unfinished, it resumes first. Enrollment limits still apply.
 
-1. Close CrowdGPT and games. Download **SENECA-Lab.zip** from the [release](https://github.com/seneca-lm/seneca-lm/releases/tag/lab-v1.0.0-beta.4.6) and extract it to a new folder. [Terminal instructions](https://seneca-lm.net/#install) are also available.
+1. Close CrowdGPT and games. Download **SENECA-Lab.zip** from the [release](https://github.com/seneca-lm/seneca-lm/releases/tag/lab-v1.0.0-beta.4.7) and extract it to a new folder. [Terminal instructions](https://seneca-lm.net/#install) are also available.
 2. On Windows, double-click **START.cmd**. On Linux or WSL2, run `bash start.sh` from the extracted folder.
 3. Read the notice and press **Y** to participate. In the separate publication prompt, press Enter to keep results private or type **PUBLIC** to list your summary after both reference checks pass. The launcher checks FLA and Triton automatically before GPU work. If it offers a separate install, press **Y** to install or **Enter** to keep using Torch. Without a usable Torch environment, Enter exits before registration. Leave the console open until the receipt appears.
 
 You need a native BF16 GPU and a compatible driver. Allow 6 GiB free for the test with an existing GPU PyTorch environment such as CrowdGPT Full. SENECA checks for bitsandbytes AdamW8bit, fla-core 0.6.2 and Triton 3.3.0 or later (3.7.1 on Blackwell). It checks the Gated DeltaNet import and prefers a compatible installation even when it finds Torch alone first. If setup is unavailable or fails, a working Torch environment can still run the study. The short benchmarks measure which kernel works best.
 
-Beta 4.6 resumes the same Beta 4 study, including verified model files, saved stages and upload receipts. A saved benchmark profile stays fixed for that run. If you already finished, no new study run is needed. Press Ctrl+C to stop. Use `START.cmd --results` or `bash start.sh --results` to see saved results offline. The `--check` option verifies packaged files without network or GPU work.
+Beta 4.7 resumes the same Beta 4 study, including verified model files, saved stages and upload receipts. A saved benchmark profile stays fixed for that run. If you already finished, no new study run is needed. Press Ctrl+C to stop. Use `START.cmd --results` or `bash start.sh --results` to see saved results offline. The `--check` option verifies packaged files without network or GPU work.
 
 ## Optional CrowdGPT desktop entry
 
