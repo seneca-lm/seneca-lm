@@ -1,16 +1,32 @@
-# SENECA Lab beta 4.4
+# SENECA Lab beta 4.5
 
 Compare Crowd-v1.7 GPU settings, contribute three short asynchronous updates and run a fixed cross-check against a Radeon AI PRO R9700. The whole session runs separately from community training.
 
-## Start
+## Compare Triton and FLA on one GPU
 
-1. Close CrowdGPT and games. Download **SENECA-Lab.zip** from the [release](https://github.com/seneca-lm/seneca-lm/releases/tag/lab-v1.0.0-beta.4.4) and extract it to a new folder. [Terminal instructions](https://seneca-lm.net/#install) are also available.
+Close other GPU apps, extract **SENECA-Lab.zip**, then double-click **COMPARE.cmd** on Windows or run `bash start.sh --compare` on Linux or WSL2. Use this **before** running setup. It also works if you finished the long study. Allow up to 15 minutes per run plus setup. You can decline package downloads.
+
+1. Measure the current BF16 Torch path, preferring the CrowdGPT installation.
+2. Measure Torch again in the accelerated environment, then measure FLA there. If FLA already works in the first environment, the launcher runs a two-way kernel comparison without reinstalling anything.
+3. Check tokens/s, peak reserved VRAM, next-token loss, compilation time, warm-up and the percentage change. The full setup change can include a different PyTorch version, Triton, compilation or a different memory plan. The second Torch run helps separate those effects from FLA. If the memory plan changes, compare complete configurations only.
+
+With no usable installation, an isolated setup first installs a Torch baseline. Linux PyTorch requires Triton. The Windows baseline omits the optional triton-windows package. Only after the first measurement does the launcher add the missing acceleration packages. A previously prepared Lab runtime can be reused. No packages are removed from CrowdGPT.
+
+Each process checks the same physical GPU locally and uses the same fixed Crowd-v1.7 checkpoint, seed, 4,096-token sequences, batch of two, AdamW8bit and accumulation of eight. Each run drops eight warm-up microsteps, then times three windows of eight microsteps (196,608 tokens). The measured rate includes optimizer steps. Compilation can also occur during warm-up. The comparison never submits model updates or changes the saved study. An incomplete run, GPU mismatch or kernel fallback yields no speedup.
+
+The report stays local by default. After reading it, type **SEND** to contribute a private timing summary to SENECA. Enter keeps it local. Shared fields are GPU family, backend, OS family, library versions, compiler and memory settings, timings, peak VRAM, loss and fixed workload identifiers. No hardware identifiers, paths, logs or weights are sent. The server uses a keyed network hash for rate limiting. On a subsequent submission it clears rate keys older than a day and removes reports older than 30 days. These client-reported results stay separate from verified community scores. Use `--results` to read the latest report or `--send-comparison` to review and optionally retry it.
+
+## Run the full study
+
+To repeat a completed study on the same PC, open the extracted folder in a terminal and use `.\START.cmd --repeat` on Windows or `bash start.sh --repeat` on Linux or WSL2. This keeps the original receipt and model cache, recalibrates the GPU, and asks for fresh participation and publication consent. An interrupted repeat resumes with the same command. If the original is unfinished, it resumes first. Enrollment limits still apply.
+
+1. Close CrowdGPT and games. Download **SENECA-Lab.zip** from the [release](https://github.com/seneca-lm/seneca-lm/releases/tag/lab-v1.0.0-beta.4.5) and extract it to a new folder. [Terminal instructions](https://seneca-lm.net/#install) are also available.
 2. On Windows, double-click **START.cmd**. On Linux or WSL2, run `bash start.sh` from the extracted folder.
 3. Read the notice and press **Y** to participate. In the separate publication prompt, press Enter to keep results private or type **PUBLIC** to list your summary after both reference checks pass. The launcher checks FLA and Triton automatically before GPU work. If it offers a separate install, press **Y** to install or **Enter** to keep using Torch. Without a usable Torch environment, Enter exits before registration. Leave the console open until the receipt appears.
 
 You need a native BF16 GPU and a compatible driver. Allow 6 GiB free for the test with an existing GPU PyTorch environment such as CrowdGPT Full. SENECA checks for bitsandbytes AdamW8bit, fla-core 0.6.2 and Triton 3.3.0 or later (3.7.1 on Blackwell). It checks the Gated DeltaNet import and prefers a compatible installation even when it finds Torch alone first. If setup is unavailable or fails, a working Torch environment can still run the study. The short benchmarks measure which kernel works best.
 
-Beta 4.4 resumes the same Beta 4 study, including verified model files, saved stages and upload receipts. A saved benchmark profile stays fixed for that run. If you already finished, no new run is needed. Press Ctrl+C to stop. Use `START.cmd --results` or `bash start.sh --results` to see saved results offline. The `--check` option verifies packaged files without network or GPU work.
+Beta 4.5 resumes the same Beta 4 study, including verified model files, saved stages and upload receipts. A saved benchmark profile stays fixed for that run. If you already finished, no new study run is needed. Press Ctrl+C to stop. Use `START.cmd --results` or `bash start.sh --results` to see saved results offline. The `--check` option verifies packaged files without network or GPU work.
 
 ## Optional CrowdGPT desktop entry
 

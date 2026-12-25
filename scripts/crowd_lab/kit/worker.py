@@ -6,7 +6,7 @@ from protocol import ROOT, CASES, STEPS, INPUT, SHORT, REV, RELEASE, DATA, RUN
 from sketch import measure
 from study import hardware, schedule
 from live_view import publish, rate
-from profiles import PROBES, TRIAL, settings
+from profiles import PROBES, TRIAL, COMPARE, settings
 
 progress = dict(phase='startup',steps=0)
 plan = {}
@@ -45,6 +45,23 @@ def version(package):
     except md.PackageNotFoundError:
         return 'absent'
 
+def device_check(props, backend):
+    """Local match only. Never log or store the raw GPU identifier."""
+    import hashlib
+    import ctypes
+    identity = getattr(props, 'uuid', None)
+    if not identity or not str(identity).lower().removeprefix('gpu-').strip('0-'):
+        # Some ROCm builds expose no UUID. Match device zero by PCI address.
+        if backend != 'ROCM':
+            raise RuntimeError('No GPU identifier available')
+        hip = ctypes.CDLL('libamdhip64.so')
+        buf = ctypes.create_string_buffer(64)
+        if hip.hipDeviceGetPCIBusId(buf, len(buf), 0) or not buf.value:
+            raise RuntimeError('No GPU address available')
+        identity = buf.value.decode('ascii')
+    return hashlib.sha256((os.environ['SENECA_PAIR_KEY'] + str(identity)).encode()).hexdigest()
+
+
 def run(case,cache,out,n):
     import torch
     import numpy as np
@@ -55,6 +72,11 @@ def run(case,cache,out,n):
     if torch.cuda.device_count()!=1:
         return dict(status='unexpected_gpu')
     d = torch.device('cuda',0)
+    if n==COMPARE:
+        try:
+            pair = device_check(torch.cuda.get_device_properties(0), backend)
+        except (OSError, AttributeError, RuntimeError, KeyError):
+            return dict(status='identity_unavailable')
     bf = case!='torch-production'
     if not bf:
         torch.backends.cuda.matmul.allow_tf32=False
@@ -91,8 +113,9 @@ def run(case,cache,out,n):
         torch.cuda.set_per_process_memory_fraction(min(cap,limit,total)/total, d)
         c.vram_budget.apply_vram_override(budget)
     c.device_state.memory_config['ram_gb']=budget
+    # Both sides use the same plan, including on 32 GiB ROCm devices.
     policy=(schedule(budget,total,kind,backend,gpu) if case=='auto-bf16'
-            else settings(case,budget,total,gpu,backend))
+            else settings('torch-tuned' if n==COMPARE else case,budget,total,gpu,backend))
     if case.endswith('-lean'):
         c.device_state.memory_config['ram_gb']=budget*0.78
     plan.update(kernel=kind,budget_mib=int(budget*1024),serial=policy['serial'])
@@ -219,7 +242,7 @@ def run(case,cache,out,n):
         publish('training',len(ce),torch.cuda.memory_reserved()/2**30,rate(len(ce),times),ce[-1])
     if not all(map(math.isfinite,ce+objective)):
         return dict(status='grad_error')
-    if n==TRIAL or exchange or pilot:
+    if n in (TRIAL,COMPARE) or exchange or pilot:
         if exchange:
             progress['phase']='exchange'
             snapshot(out)
@@ -236,6 +259,17 @@ def run(case,cache,out,n):
             finally:
                 Path(path).unlink(missing_ok=True)
         first=0 if exchange or pilot else 1
+        if n==COMPARE:
+            import hashlib
+            try:
+                import triton
+                triton_version = triton.__version__
+            except Exception:
+                triton_version = 'unavailable'
+            plan.update(pair=pair,torch=version('torch'),bits=version('bitsandbytes'),
+                        triton=triton_version,fla=version('fla-core'),
+                        input_sha256=hashlib.sha256(steps.astype('<u2').tobytes()).hexdigest(),
+                        window_s=times[1:],window_ce=[sum(ce[i:i+8])/8 for i in range(8,n,8)])
         plan.update(ckpt=int(model.ckpt_blocks),chunk=ladder.loss_chunk,serial=bool(model.serial_cohort_rows))
         return dict(**plan,status='ok',steps=n,precision='bf16' if bf else 'fp32',
                     tok_s=round((n-first*8)*8192/sum(times[first:]),2),
@@ -270,7 +304,8 @@ def run(case,cache,out,n):
 if __name__ == '__main__':
     case,cache,out,count = sys.argv[1:]
     n = int(count)
-    if (case not in (*PROBES,'auto-bf16') or n not in (*STEPS,TRIAL,8)
+    if (case not in (*PROBES,'auto-bf16') or n not in (*STEPS,TRIAL,COMPARE,8)
+            or (n==COMPARE and (case not in ('fla-tuned','torch-tuned') or not os.environ.get('SENECA_PAIR_KEY')))
             or (n in STEPS and case=='torch-production') or (n==8)!=((Path(out)/'base.bin').exists() or (Path(out)/'pilot.json').exists())):
         raise ValueError('Unexpected test')
     sys.argv = ['worker.py']
@@ -289,4 +324,6 @@ if __name__ == '__main__':
             result = dict(status='oom')
             progress['phase'] = progress.pop('first_oom')
         result = failure(result['status'])
+    if n==COMPARE and result['status']!='ok':
+        result.pop('pair',None)
     (out/'result.json').write_text(json.dumps(result,allow_nan=False))

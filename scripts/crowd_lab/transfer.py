@@ -1,4 +1,4 @@
-"""Fixed-host SENECA transport. Only the two measured updates and their JSON go out."""
+"""Fixed-host SENECA transport for study packets and opt-in comparisons."""
 import hashlib
 import json
 import os
@@ -38,7 +38,7 @@ def call(action, ticket=None, data=None, extra=None):
         headers['Authorization']='Bearer '+ticket
     if extra:
         headers.update(extra)
-    method={'join':'POST','receipt':'GET','part':'PUT','study':'GET'}[action]
+    method={'join':'POST','receipt':'GET','part':'PUT','study':'GET','compare':'POST'}[action]
     req=urllib.request.Request(SITE+'/'+action, data=data, headers=headers, method=method)
     try:
         with urllib.request.build_opener(NoRedirect()).open(req, timeout=100) as f:

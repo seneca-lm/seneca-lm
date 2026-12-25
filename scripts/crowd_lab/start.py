@@ -115,6 +115,21 @@ def ask_public():
     return input('Type PUBLIC to publish if both checks pass, or press Enter for private: ').strip().upper() == 'PUBLIC'
 
 
+def study_folder(repeat):
+    """Keep receipts, tickets and calibration separate. Caller holds the common lock."""
+    if not repeat or not (FOLDER/'received.txt').is_file():
+        return FOLDER
+    seq = 1
+    while True:
+        folder = FOLDER/f'repeat-{seq:04d}'
+        if folder.is_symlink():
+            raise RuntimeError('Unexpected study folder.')
+        if not (folder/'received.txt').is_file():
+            folder.mkdir(mode=0o700,exist_ok=True)
+            return folder
+        seq += 1
+
+
 def main():
     check_kit()
     if sys.argv[1:2]==['--desktop']:
@@ -125,7 +140,28 @@ def main():
         print('Package verified. No GPU work, enrollment or uploads.')
         return
     if sys.argv[1:]==['--results']:
-        print(results(FOLDER) or summary(WORK/RUN/'adaptive2') or 'No saved test results yet.')
+        import compare
+        repeats = sorted(FOLDER.glob('repeat-*/received.txt'))
+        last = results(repeats[-1].parent) if repeats else ''
+        print('\n'.join(filter(None,[results(FOLDER) or summary(WORK/RUN/'adaptive2'),
+                                     'Latest repeat\n'+last if last else '',
+                                     compare.results(WORK)])) or 'No saved test results yet.')
+        return
+    if sys.argv[1:] in (['--compare'],['--send-comparison']):
+        import compare
+        if not WIN:
+            os.umask(0o077)
+        FOLDER.mkdir(mode=0o700,parents=True,exist_ok=True)
+        with locked():
+            if sys.argv[1]=='--send-comparison':
+                path=WORK/'compare-4.5'/'latest.json'
+                if not path.is_file():
+                    raise RuntimeError('Run --compare first.')
+                report=json.loads(path.read_text('ascii'))
+                print(compare.summary(report))
+                compare.offer_return(sys.modules[__name__],report)
+            else:
+                compare.run(sys.modules[__name__])
         return
     if sys.argv[1:]==['--setup']:
         FOLDER.mkdir(mode=0o700,parents=True,exist_ok=True)
@@ -133,13 +169,17 @@ def main():
             if choose(WORK, setup_only=True):
                 print('Setup ready. No training, enrollment or uploads.')
         return
-    if sys.argv[1:]:
-        raise RuntimeError('Use --setup, --check, --results or no arguments.')
-    print('SENECA  |  Crowd-v1.7  |  GPU study   |   Beta 4.4\n')
-    if (FOLDER/'received.txt').is_file():
-        print('This study was already submitted. No new test or upload is needed.')
+    repeat=sys.argv[1:]==['--repeat']
+    if sys.argv[1:] and not repeat:
+        raise RuntimeError('Use --compare, --send-comparison, --repeat, --setup, --check, --results or no arguments.')
+    print('SENECA  |  Crowd-v1.7  |  GPU study   |   Beta 4.5\n')
+    print('For a separate local before/after FLA test, use COMPARE.cmd or bash start.sh --compare.')
+    if (FOLDER/'received.txt').is_file() and not repeat:
+        print('This study was already submitted. Use --repeat for a new full study.')
         print(results(FOLDER) or 'No saved measurements available.')
         return
+    if repeat:
+        print('Repeat the full study after a receipt, or resume unfinished work. Enrollment limits apply.')
     print('Close CrowdGPT and games. Keep this window open until the receipt appears.')
     print('1. Compare BF16 Torch, compatible FLA 0.6.2 and FP32. Test memory settings.')
     print('2. Train shared control weights with other testers in 3 short exchanges.')
@@ -152,7 +192,7 @@ def main():
     print('a reason code, phase and step count. No personal files, device IDs or logs.')
     print('Unused slots and raw packets expire 7 days after joining. Private by default.')
     print('This test is separate from community training.')
-    print('Beta 4.4 reuses saved Beta 4 stages. It checks FLA and Triton before testing.')
+    print('Beta 4.5 reuses saved Beta 4 stages. It checks FLA and Triton before testing.')
     print('Package downloads require separate approval. Use --setup to check without joining.')
     if input('Participate and send those test results automatically? [y/N] ').strip().lower() not in ('y','yes'):
         print('Cancelled.')
@@ -161,17 +201,19 @@ def main():
         os.umask(0o077)
     FOLDER.mkdir(mode=0o700,parents=True,exist_ok=True)
     with locked():
+        folder=study_folder(repeat)
         try:
-            submit(publish=ask_public())
+            submit(folder,publish=ask_public())
         finally:
-            report=results(FOLDER)
+            report=results(folder)
             if report:
                 print('\n'+report)
 
 
-def submit(*, publish=False):
-    failed=FOLDER/'failure.json'
-    ready=failed.is_file() or all(complete(FOLDER/str(n),n) for n in STEPS)
+def submit(folder=None, *, publish=False):
+    folder=folder or FOLDER
+    failed=folder/'failure.json'
+    ready=failed.is_file() or all(complete(folder/str(n),n) for n in STEPS)
     if not ready:
         exe=choose(WORK)
         if exe is None:
@@ -181,7 +223,7 @@ def submit(*, publish=False):
     study=call('study')
     if study.get('assignment')!=PLAN or study.get('beta4')!=LAB:
         raise RuntimeError('Study assignment changed. Check the SENECA page for the current launcher.')
-    ticket,reply=reserve(FOLDER)
+    ticket,reply=reserve(folder)
     if reply['state'] in ('waiting','uploading'):
         if not ready:
             prepare_windows(exe)
@@ -190,13 +232,13 @@ def submit(*, publish=False):
             verify(data)
             def launch(dest,n,case,relay=None):
                 return invoke(exe,data,dest,WORK/'cache',n,case=case,relay=relay)
-            run(FOLDER,ticket,launch)
+            run(folder,ticket,launch)
         print('Packing verified updates...',flush=True)
-        archive=package(FOLDER)
+        archive=package(folder)
         reply=upload(ticket,archive,publish=publish and not failed.exists())
     if reply['state']=='invalid':
         raise RuntimeError('Server validation failed. Please contact the study organizer.')
-    (FOLDER/'received.txt').write_text(reply['sha256'][:12],encoding='ascii')
+    (folder/'received.txt').write_text(reply['sha256'][:12],encoding='ascii')
     print('\nSubmission received. Receipt',reply['sha256'][:12],'-',reply['state'])
     if failed.is_file():
         print('Incomplete test. Private diagnostic received. No files to send.')

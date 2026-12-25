@@ -4,6 +4,7 @@ from pathlib import Path
 
 PROBES = ('torch-matched','fla-matched','torch-production','fla-tuned','torch-tuned','fla-lean','torch-lean')
 TRIAL = 16
+COMPARE = 32  # Local only. One warm-up and three timed optimizer windows.
 ROUNDS = 3
 CONTROL_COUNT = 151441
 LAB = dict(version=4, probes=TRIAL, controls=CONTROL_COUNT, exchanges=ROUNDS,

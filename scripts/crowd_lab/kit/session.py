@@ -4,7 +4,7 @@ from pathlib import Path
 from protocol import ROOT, RUN, STEPS, sha
 from study import check_event
 from live_view import LiveView
-from profiles import TRIAL, PROBES
+from profiles import TRIAL, PROBES, COMPARE
 
 def stopped(out,wd,reason,elapsed):
     source=wd/('result.json' if (wd/'result.json').is_file() else 'progress.json')
@@ -31,8 +31,10 @@ def complete(out, n):
 
 def invoke(python, cache, out, scratch, n, check=None, extra=None, *, case='auto-bf16', relay=None):
     from setup_env import first_device
-    trial=n==TRIAL or relay is not None
-    if n not in (*STEPS,TRIAL,8) or (n==8)!=(relay is not None) or case not in (*PROBES,'auto-bf16'):
+    trial=n in (TRIAL,COMPARE) or relay is not None
+    if n==COMPARE and (case not in ('torch-tuned','fla-tuned') or not (extra or {}).get('SENECA_PAIR_KEY')):
+        raise ValueError('Missing local comparison settings')
+    if n not in (*STEPS,TRIAL,COMPARE,8) or (n==8)!=(relay is not None) or case not in (*PROBES,'auto-bf16'):
         raise ValueError('Unknown measurement')
     if not trial and complete(out,n):
         print(f'{n} steps already saved, skipping.',flush=True)

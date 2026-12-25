@@ -45,11 +45,23 @@ def packages(key):
     return [*pins, *PACKAGES]
 
 
-def install(target, key):
+def install(target, key, *, baseline=False):
     """target must be a new, private directory. No global pip or ensurepip needed."""
     import venv
     venv.EnvBuilder(with_pip=False).create(target)
+    return install_packages(target, key, baseline=baseline)
+
+
+def install_packages(target, key, *, baseline=False, extras_only=False):
+    """Only for a new SENECA runtime, never the participant's interpreter."""
     py = target / EXE
+    pins = packages(key)
+    if baseline:
+        # Linux PyTorch itself requires Triton. Never break that dependency.
+        pins = [p for p in pins if not p.startswith(('fla-core==','triton-windows=='))]
+    elif extras_only:
+        # Do not fetch a multi-GB PyTorch URL a second time.
+        pins = [p for p in pins if p.startswith(('fla-core==','triton-windows=='))]
     with tempfile.TemporaryDirectory(dir=target) as scratch:
         wheel = Path(scratch) / PIP_URL.rsplit('/', 1)[1]
         with urllib.request.urlopen(PIP_URL, timeout=60) as response:
@@ -62,7 +74,7 @@ def install(target, key):
         base = [str(py), '-I', '-B', '-c', PIP_RUNNER, str(wheel), '--isolated', '--no-input',
                 '--require-virtualenv', '--disable-pip-version-check', '--no-cache-dir']
         subprocess.run([*base, 'install', '--only-binary=:all:', '--index-url', 'https://pypi.org/simple',
-                        '--timeout', '90', '--no-compile', *packages(key)], check=True, env=env,
+                        '--timeout', '90', '--no-compile', *pins], check=True, env=env,
                        stdin=subprocess.DEVNULL)
         subprocess.run([*base, 'check'], check=True, env=env, stdin=subprocess.DEVNULL)
     return py
@@ -174,12 +186,20 @@ def candidates(work):
         yield Path(shutil.which('python'))
 
 
-def create_runtime(work, key):
+def create_runtime(work, key, *, before=None):
     """Only point to a new runtime after the full install and GPU probe succeed."""
     target = Path(tempfile.mkdtemp(prefix='runtime-', dir=work))
     pointer = work/'runtime-4.1.txt'
     try:
-        py = install(target, key)
+        if before is None:
+            py = install(target, key)
+        else:
+            py = install(target, key, baseline=True)
+            state, reason = probe(py)
+            if state != 'torch':
+                raise RuntimeError('No valid Torch baseline. '+reason)
+            before(py)
+            install_packages(target, key, extras_only=True)
         state, reason = probe(py, key)
         if state != 'ready':
             raise RuntimeError('GPU check failed. '+reason)
@@ -233,7 +253,7 @@ def choose(work, setup_only=False, *, install=None):
     return fallback
 
 
-def offer_setup(work, can_continue, install=None):
+def offer_setup(work, can_continue, install=None, *, before=None):
     # The desktop supplies a per-run choice. Its stdin is the cancellation pipe.
     if install is False:
         return None
@@ -252,6 +272,8 @@ def offer_setup(work, can_continue, install=None):
         return None
     print('Installing packages. Large downloads can take several minutes.', flush=True)
     try:
+        if before is not None:
+            return create_runtime(work, key, before=before)
         return create_runtime(work, key)
     except (OSError, subprocess.CalledProcessError) as exc:
         raise RuntimeError('Dependency setup failed. Check the connection, disk space and messages above. '

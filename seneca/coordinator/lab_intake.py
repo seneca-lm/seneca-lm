@@ -221,6 +221,7 @@ def routes(inbox: Inbox, salt: str):
             publication = choices[0] if len(choices) == 1 else None
             result = await asyncio.to_thread(inbox.append, key, total, req.headers.get('x-result-sha256',''), offset, payload, publication)
         return answer(result)
-    from seneca.coordinator import lab_async
+    from seneca.coordinator import lab_async, lab_install_compare
     lab_async.register(router,inbox,auth,buffer_slots)
+    lab_install_compare.register(router,inbox,salt,answer)
     return router

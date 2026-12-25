@@ -18,6 +18,9 @@ if not exist "%PY%" set "PY=%USERPROFILE%\.venvs\crowdgpt\Scripts\python.exe"
 if not exist "%PY%" set "PY=python"
 set "MODE="
 if /I "%~1"=="--setup" set "MODE=--setup"
+if /I "%~1"=="--compare" set "MODE=--compare"
+if /I "%~1"=="--repeat" set "MODE=--repeat"
+if /I "%~1"=="--send-comparison" set "MODE=--send-comparison"
 if /I "%~1"=="--check" set "MODE=--check"
 if /I "%~1"=="--results" set "MODE=--results"
 if not "%~1"=="" if not defined MODE exit /b 2
@@ -58,6 +61,9 @@ def build(repo,output):
         files[name]=(BASE/name).read_bytes().replace(b'\r\n',b'\n')
     files['LICENSE']=files['kit/src/LICENSE']
     files['START.cmd']=CMD.replace('\n','\r\n').encode('ascii')
+    files['COMPARE.cmd']=(b'@echo off\r\ncall "%~dp0START.cmd" --compare\r\n'
+                          b'set "RC=%ERRORLEVEL%"\r\npause\r\nexit /b %RC%\r\n')
+    files['kit/compare.py']=(BASE/'kit/compare.py').read_bytes().replace(b'\r\n',b'\n')
     files['start.sh']=SH.encode('ascii')
     files['kit/SHA256SUMS']=''.join(f'{hashlib.sha256(data).hexdigest()}  {name[4:]}\n'
         for name,data in sorted(files.items()) if name.startswith('kit/')).encode()
