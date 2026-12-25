@@ -267,6 +267,91 @@ def test_prefix_safety_and_corrupted_packet(pilot,numeric):
     assert j.available()['version']==0
 
 
+def test_long_fla_replay_plans_only_retry_local_failures(tmp_path,numeric):
+    from seneca.coordinator.lab_replay_worker import replay_env
+    j = api.Journal(Inbox(tmp_path),long=True)
+    key = digest(j.inbox.issue())
+    j.assign(key,0)
+    data = numeric()
+    j.append(key,0,0,len(data),hashlib.sha256(data).hexdigest(),data,'fla-tuned')
+    for attempt,cap in enumerate(('16','16','24'),1):
+        job = api.claim(j)
+        assert job['attempt'] == attempt
+        assert job['block'] == job['base'] == 0 and not job['history']
+        assert job['steps'] == 40 and job['case'] == 'fla-tuned'
+        env = replay_env(job,1)
+        assert env['HIP_VISIBLE_DEVICES'] == env['CUDA_VISIBLE_DEVICES'] == '1'
+        assert env.get('SENECA_DESKTOP_CAP') == cap
+        assert env.get('SENECA_VERIFIER_FP32_MOMENTS') == ('1' if attempt > 1 else None)
+        assert api.finish(j,job, None if attempt<3 else data)
+    assert j.available()['version'] == 1
+    for other in (dict(steps=8,case='fla-tuned'),dict(case='fla-tuned'),
+                  dict(steps=40,case='torch-tuned'),dict(steps=40,case='fla-matched')):
+        assert replay_env(dict(other,attempt=2),0) == dict(HIP_VISIBLE_DEVICES='0', CUDA_VISIBLE_DEVICES='0')
+
+
+def test_long_replay_never_relaxes_centroid_or_retries_a_mismatch(tmp_path,numeric):
+    j = api.Journal(Inbox(tmp_path),long=True)
+    key = digest(j.inbox.issue())
+    j.assign(key,0)
+    def upload(data):
+        return j.append(key,0,0,len(data),hashlib.sha256(data).hexdigest(),data,'fla-tuned')
+    # One FP16 centroid from a failed 40-step verifier replay.
+    with pytest.raises(HTTPException) as exc:
+        upload(numeric(0.0102386474609375 / .0001))
+    assert exc.value.status_code == 422 and api.claim(j) is None
+    assert upload(numeric())['state'] == 'queued'
+    assert api.finish(j,api.claim(j))  # A local encode failure.
+    job = api.claim(j)
+    assert job['attempt'] == 2 and api.finish(j,job,numeric(-1))
+    result = j.receipt(key)['checks'][0]
+    assert result['state'] == 'rejected' and not result['metrics']['sparse']['passed']
+    assert api.claim(j) is None and j.available()['version'] == 0
+
+
+def test_replay_busy_gpu_does_not_consume_attempts(tmp_path,numeric,monkeypatch):
+    from seneca.coordinator import lab_replay_worker as worker
+    j = api.Journal(Inbox(tmp_path),long=True)
+    key = digest(j.inbox.issue())
+    submit(j,key,numeric())
+    devices = [(0,'busy'),(1,'free')]
+    handles = []
+    def lock(handle):
+        handles.append(handle)
+        return handle.name.endswith('gpu1.lock')
+    monkeypatch.setattr(worker,'try_lock',lock)
+    monkeypatch.setattr(worker,'idle',lambda _:False)
+    def run(ready):
+        return worker.once(j,devices,compute,time.monotonic()+10,api,locks=tmp_path,ready=ready)
+    seen = []
+    def compute(job,index,path,check):
+        seen.append((job['attempt'],index,handles[-1].closed))
+        return numeric()
+    assert not run({0,1})  # Second card became busy between samples.
+    monkeypatch.setattr(worker,'idle',lambda _:True)
+    for _ in range(api.ATTEMPTS+1):
+        assert not run({0})  # Idle but locked by another process.
+    assert not seen and j.receipt(key)['checks'][0]['state']=='queued'
+    assert run({0,1})
+    assert seen == [(1,1,False)] and all(h.closed for h in handles)
+    assert j.available()['version']==1
+
+
+def test_replay_diagnostic_keeps_only_safe_stage_and_status(capsys):
+    from seneca.coordinator.lab_replay_worker import check_result
+    job = dict(block=7, owner='private-owner', sha='private-digest')
+    check_result(dict(status='ok', backend='ROCM'), job, 0)
+    assert not capsys.readouterr().out
+    for data, expected in [
+        (dict(status='failed', phase='encode'), 'phase=encode status=failed'),
+        (dict(status='ok', backend='CUDA'), 'phase=unknown status=unexpected_backend'),
+        (dict(status='private-message', phase='private-trace'), 'phase=unknown status=unknown'),
+    ]:
+        with pytest.raises(RuntimeError, match='GPU recomputation failed'):
+            check_result(data, job, 1)
+        assert capsys.readouterr().out.strip() == f"GPU replay failed gpu=1 block=7 {expected}"
+
+
 def test_full_worker_reassignment_and_blind_three_block_replay(pilot,numeric,monkeypatch,tmp_path):
     from seneca.coordinator import lab_replay_worker as worker
     import json

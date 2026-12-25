@@ -1,5 +1,6 @@
 """Opt-in, single-host verifier for idle Linux ROCm cards. Run separately."""
 import argparse
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -86,38 +87,95 @@ class FullReplay:
         pass
 
 
-def once(store, devices, compute, deadline, queue=lab_replay):
+def check_result(result, job, index):
+    """Keep the failure stage after the temporary GPU directory is removed."""
+    status = result.get('status')
+    if status == 'ok' and result.get('backend') == 'ROCM':
+        return
+    phase = result.get('phase')
+    if phase not in ('startup', 'model', 'compile', 'optimizer', 'forward_backward',
+                     'encode', 'exchange'):
+        phase = 'unknown'
+    if status == 'ok':
+        status = 'unexpected_backend'
+    elif status not in ('oom', 'failed', 'dependency', 'grad_error', 'kernel_fallback',
+                        'runtime_exit', 'time_limit', 'unavailable', 'needs_adam8',
+                        'low_budget', 'no_bf16', 'no_gpu', 'unexpected_gpu'):
+        status = 'unknown'
+    # Never echo the assignment, user identifiers, exception text or child logs.
+    print(f"GPU replay failed gpu={index} block={job['block']} phase={phase} status={status}",
+          flush=True)
+    raise RuntimeError('GPU recomputation failed')
+
+
+def replay_env(job, index):
+    from seneca.full_wire import LONG
+    env = dict(HIP_VISIBLE_DEVICES=str(index), CUDA_VISIBLE_DEVICES=str(index))
+    if job.get('steps') == LONG['steps'] and job['case'] == 'fla-tuned':
+        # On the R9700 the large eager plan can exceed the centroid bound
+        # after 40 steps. Start with the 256-token loss tiles. Only a
+        # failed local replay can retry with higher precision Adam moments.
+        # A completed comparison is final, including a rejected update.
+        env['SENECA_DESKTOP_CAP'] = '16' if job['attempt'] < 3 else '24'
+        if job['attempt'] > 1:
+            env['SENECA_VERIFIER_FP32_MOMENTS'] = '1'
+    return env
+
+
+def try_lock(handle):
+    import fcntl
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    return True
+
+
+def once(store, devices, compute, deadline, queue=lab_replay, *, locks=None, ready=None):
     for index,path in devices:
-        if not idle(path):
+        if ready is not None and index not in ready:
             continue
-        job = queue.claim(store)
-        if job is None:
-            return False
-        try:
-            heartbeat = 0
-            def check():
-                nonlocal heartbeat
-                now = time.monotonic()
-                if now>=deadline:
-                    raise TimeoutError('Worker budget reached')
-                if now>=heartbeat:
-                    if not queue.renew(store,job):
-                        raise InterruptedError('Lease lost')
-                    heartbeat = now+30
-            check()
-            delta = compute(job,index,path,check)
-            check()
-            if delta is None or not queue.finish(store,job,delta):
-                raise RuntimeError('No valid replay')
-            print('Replay comparison recorded',flush=True)
-        except Exception as exc:
-            queue.finish(store,job)
-            print('Replay unavailable:',type(exc).__name__,flush=True)
-        finally:
-            # Give another device first choice after a failure.
-            devices.append(devices.pop(devices.index((index,path))))
-        return True
+        with ExitStack() as held:
+            # Never spend a replay attempt on an occupied card. Check idle
+            # again under the lock and keep it through the comparison.
+            if locks is not None:
+                handle = held.enter_context((locks/f'gpu{index}.lock').open('a'))
+                if not try_lock(handle):
+                    continue
+            if not idle(path) or time.monotonic() >= deadline:
+                continue
+            job = queue.claim(store)
+            if job is None:
+                return False
+            try:
+                run_claim(store, job, index, path, compute, deadline, queue)
+            finally:
+                devices.append(devices.pop(devices.index((index,path))))
+            return True
     return False
+
+
+def run_claim(store, job, index, path, compute, deadline, queue):
+    try:
+        heartbeat = 0
+        def check():
+            nonlocal heartbeat
+            now = time.monotonic()
+            if now>=deadline:
+                raise TimeoutError('Worker budget reached')
+            if now>=heartbeat:
+                if not queue.renew(store,job):
+                    raise InterruptedError('Lease lost')
+                heartbeat = now+30
+        check()
+        delta = compute(job,index,path,check)
+        check()
+        if delta is None or not queue.finish(store,job,delta):
+            raise RuntimeError('No valid replay')
+        print('Replay comparison recorded',flush=True)
+    except Exception as exc:
+        queue.finish(store,job)
+        print('Replay unavailable:',type(exc).__name__,flush=True)
 
 
 def checkpoint(journal, model):
@@ -225,23 +283,20 @@ def main():
         if case not in lab_async.PROBES or case=='torch-production':
             raise ValueError('Invalid test profile')
         relay = FullReplay(store,job) if args.full else Replay(job)
-        with (locks/f'gpu{index}.lock').open('a') as gpu_lock, tempfile.TemporaryDirectory(dir=args.cache) as temp:
-            fcntl.flock(gpu_lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        with tempfile.TemporaryDirectory(dir=args.cache) as temp:
             def guard():
                 check()
                 if (locks/'STOP').exists() or (home/'STOP').exists():
                     raise InterruptedError('Stop requested')
-            # Confirm a second idle sample immediately before spawning. Only
-            # trusted local code and an allowlisted case reach the GPU child.
-            time.sleep(3)
-            if not idle(path):
-                raise InterruptedError('GPU in use')
+            guard()
+            extra = replay_env(job, index)
+            if 'SENECA_VERIFIER_FP32_MOMENTS' in extra:
+                print(f"GPU replay retry gpu={index} block={job['block']} Adam moments=FP32",flush=True)
             result = invoke(sys.executable,args.model,Path(temp),args.cache/'replay-cache',
                             (job['steps'] if args.full else lab_async.SPEC['steps_per_exchange']),
                             case=case,relay=relay,check=guard,
-                            extra={'HIP_VISIBLE_DEVICES':str(index),'CUDA_VISIBLE_DEVICES':str(index)})
-            if result.get('status')!='ok' or result.get('backend')!='ROCM':
-                raise RuntimeError('GPU recomputation failed')
+                            extra=extra)
+            check_result(result, job, index)
             if args.full:
                 return (Path(temp)/'packet.bin').read_bytes()
             return relay.result
@@ -266,9 +321,16 @@ def main():
                     next_snapshot = time.monotonic()+120
                     print('Snapshot delayed:',type(exc).__name__,flush=True)
             candidates = ([primary]+batches if prefer_long else batches+[primary])
+        # Take one initial sample across all queues, without reserving
+        # an idle card while waiting for the second sample.
+        ready = {i for i,path in devices if idle(path)}
+        if ready:
+            time.sleep(3)
+        if (locks/'STOP').exists() or (home/'STOP').exists():
+            return
         for store in candidates:
             try:
-                if once(store,devices,compute,deadline,queue):
+                if once(store,devices,compute,deadline,queue,locks=locks,ready=ready):
                     remaining -= 1
                     if expanded:
                         prefer_long = store is not primary

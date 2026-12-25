@@ -1,10 +1,11 @@
 """Replay the accepted journal on CPU before loading the local model."""
 import gzip
 import json
+import os
 import struct
 import shutil
 
-from full_wire import BASE, decode, weight, LONG, SNAP_BYTES
+from full_wire import BASE, decode, weight, LONG, MODEL, SNAP_BYTES
 from protocol import sha
 
 
@@ -17,6 +18,11 @@ def protect_controls(optimizers, steps, control_size):
     """
     if steps != LONG['steps']:
         return
+    # session.invoke strips inherited SENECA_* flags. Only the trusted
+    # verifier sets this in the GPU child, after a failed local replay.
+    # Keep the AdamW update, LR and all wire bounds unchanged.
+    if os.environ.get('SENECA_VERIFIER_FP32_MOMENTS') == '1':
+        control_size = MODEL
     for opt in optimizers:
         if '8bit' not in type(opt).__name__:
             continue

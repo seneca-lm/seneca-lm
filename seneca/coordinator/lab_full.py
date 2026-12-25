@@ -245,6 +245,7 @@ def claim(journal):
             db.execute("""UPDATE turns SET state='running',owner=?,until=?,attempts=attempts+1
                           WHERE id=?""",(owner,time.time()+LEASE,r['id']))
             return dict(owner=owner,block=r['id']-1,case=r['profile'],base=r['base'],
+                        attempt=r['attempts']+1,
                         snapshot=journal.snapshot(db,r['base']),steps=journal.spec['steps'],
                         history=journal.history(db,r['base']),sha=r['sha'],size=r['size'])
 

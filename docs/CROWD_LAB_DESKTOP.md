@@ -25,6 +25,12 @@ python -m seneca.coordinator.lab_replay_worker --full --kit /path/to/SENECA-Lab 
 
 The service allows one replay at a time and requires unmasked HIP indices, readable Linux PCI counters and AMD GPUs with at least 30 GiB. It checks twice for less than 512 MiB in use and at most 5% activity. Other local schedulers should honour the same `gpuN.lock` files. An idle sample alone cannot reserve a GPU against unrelated programs. A `STOP` file in the lock directory or inbox cooperatively stops the worker. The time and attempt limits bound each invocation. Pending checks remain until another invocation or ticket expiry.
 
+### Extended 40-microstep verifier
+
+For the extended queue (`SENECA_LAB_ASYNC_46=1`), build a separate local verifier kit from the same commit as the coordinator and point `--kit` at its extracted `SENECA-Lab` directory. The published 4.7.1 client ZIP and its pinned digest stay unchanged. Its original verifier kit lacks the higher-precision retry.
+
+The worker locks an idle GPU before claiming an upload. Contention consumes no attempts. On a 40-step `fla-tuned` replay the first attempt uses a 16 GiB budget and the normal control protection. If local recomputation fails, the second attempt keeps the dense AdamW moments in FP32 under the same budget. The last attempt allows 24 GiB. The input checkpoint, training windows, BF16 computation, optimizer settings, SPK3/Q4 bounds and five acceptance tests stay fixed. A completed mismatch is final. Only the original submitted packet can enter the journal.
+
 ## What gets verified
 
 1. The desktop checks `GET /v1/lab/full/study` for protocol 2. A ticket-authenticated `POST /v1/lab/full/turn/{turn}` fixes a data block and the current verified model version. Clients reconstruct that version from a pinned initial checkpoint and the ordered, hashed updates available through `GET /v1/lab/full/packet/{version}/{pos}`.

@@ -235,7 +235,7 @@ def async_lab(lab):
     return lab
 
 
-def test_extended_pilot_protects_controls_only_before_first_step(async_lab):
+def test_extended_pilot_protects_controls_only_before_first_step(async_lab,monkeypatch):
     gpu=importlib.import_module('full_gpu')
     class AdamW8bit:
         def __init__(self, cutoff):
@@ -249,6 +249,12 @@ def test_extended_pilot_protects_controls_only_before_first_step(async_lab):
     assert [o.args.min_8bit_size for o in opts[:2]]==[6145,8192]
     with pytest.raises(ValueError):
         gpu.protect_controls([AdamW8bit(None)],40,6144)
+    monkeypatch.setenv('SENECA_VERIFIER_FP32_MOMENTS','1')
+    replay=AdamW8bit(4096)
+    gpu.protect_controls([replay],8,6144)
+    assert replay.args.min_8bit_size==4096
+    gpu.protect_controls([replay],40,6144)
+    assert replay.args.min_8bit_size>gpu.MODEL
 
 
 def test_only_long_pilot_allows_calibrated_placement(async_lab):
