@@ -51,6 +51,9 @@ def finish(out, model, controls, iw, ie, root, chunk):
     temp = out/'delta.tmp'
     temp.write_bytes(delta.numpy().astype('<f4').tobytes())
     temp.replace(out/'delta.bin')
+    if (out/'replay').is_file():
+        # A local verifier never submits or applies its recomputation.
+        return
     # Restore the common, pinned non-control parameters before comparing versions.
     model.load_base_weights(iw)
     model.engram.table.weight.copy_(ie.view_as(model.engram.table.weight))

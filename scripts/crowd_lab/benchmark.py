@@ -72,7 +72,7 @@ def run(root, ticket, launch, mode='all'):
     if mode=='speed':
         if not report['selected']:
             raise RuntimeError('No BF16 probe completed.')
-        return
+        return report['selected']
     send(ticket,'trials',0,json.dumps(report,sort_keys=True).encode('ascii'))
     best=report['selected']
     if best and mode in ('all','controls'):
@@ -82,6 +82,7 @@ def run(root, ticket, launch, mode='all'):
             if (dest/'exchange.json').exists():
                 continue
             relay=Relay(ticket,dest,turn)
+            relay.request_replay = mode=='controls'
             try:
                 trial=launch(dest,8,best,relay)
             except Nope:

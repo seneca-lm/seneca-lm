@@ -217,6 +217,8 @@ def choose(work, setup_only=False, *, install=None):
         print('Torch BF16 is available. The FLA comparison needs fla-core 0.6.2 and compatible Triton.')
     try:
         selected = offer_setup(work, fallback is not None, install)
+    except InterruptedError:
+        raise
     except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
         if fallback is None:
             raise
@@ -239,6 +241,8 @@ def offer_setup(work, can_continue, install=None):
     minimum = 32 if key.startswith('rocm') else 22
     if shutil.disk_usage(work).free < minimum*2**30:
         raise RuntimeError(f'Allow {minimum} GiB free on the SENECA cache drive for setup and testing.')
+    if callable(install) and not install(can_continue, minimum):
+        return None
     print('Optional setup |', key, '| allow', minimum, 'GiB free for setup and testing')
     print('Download several GB of binary packages from PyTorch and PyPI, including')
     print('GPU PyTorch, bitsandbytes, Triton and FLA. Create a private environment under', work)

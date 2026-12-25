@@ -14,14 +14,12 @@ Beta 4.3 resumes the same Beta 4 study, including verified model files, saved st
 
 ## Optional CrowdGPT desktop entry
 
-Choose **SENECA Lab** in a compatible desktop client. **Run local test** compares speed and memory on your GPU. It downloads missing model and sample files. Results stay on your computer. Each online test requires a separate sharing confirmation. Open **Options** to set a time limit, schedule the test or allow a separate installation of missing packages. The desktop uses the first visible GPU with your selected memory budget.
+Open **SENECA Lab** in the desktop app. The client checks your GPU, Triton and FLA at the start of either test. When a compatible setup is missing, you can approve a separate installation on supported systems. Choose **Use Torch only** if available or cancel. Open **Options** to schedule a test or limit monthly usage. The desktop uses the first visible GPU and your selected memory budget.
 
-* **Delayed updates** submits calibration results and exchanges three small updates. Other participants can receive the updated control weights.
-* **Compare with the R9700** submits calibration and the two private reference packets, skipping shared controls. A receipt confirms the upload. The cross-check follows separately.
-* **Full SENECA study** includes both. Run this first if you want both checks on one enrollment. Desktop and standalone share saved stages and the reference receipt.
-* **Full model pilot** requires a separate, explicitly enabled SENECA study. Participants receive model updates from earlier turns. The pilot has no peer verification, production tasks or leaderboard credit. It sends up to three compressed numeric updates (340 MB total) and can fetch up to 570 MB of previous updates. Allow 8 GiB free before setup.
+* **Speed** compares GPU settings and recommends a BF16 profile with its measured speed, peak reserved memory and next-token loss. Files may download on first use. Your results stay on this computer.
+* **Async** sends calibration results and three small control updates after you agree. Other testers can receive the updated control weights. SENECA can queue an independent GPU replay of each update after applying it. **Check last Async result** retrieves the latest receipt when training is stopped. A completed check describes similarity on the control parameters only. It does not validate the full model. Without concurrent updates, the delay count can be zero.
 
-Stopping ends local work. It cannot retract uploads. A partially sent transfer resumes from its saved offset on a later launch. Only the desktop enforces the monthly time limit.
+Stopping ends local work. It cannot retract uploads. The desktop uses a separate Async ticket and allows a new test after completion, subject to study capacity. Use the standalone study for the longer 24 and 600 step comparisons. Only the desktop enforces the monthly time limit.
 
 ## Optional dependency setup
 

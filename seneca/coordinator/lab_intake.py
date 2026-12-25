@@ -163,7 +163,12 @@ def routes(inbox: Inbox, salt: str):
 
     @router.get('/receipt')
     def receipt(req: Request):
-        return answer(inbox.status(auth(req)))
+        from seneca.coordinator import lab_replay
+        key = auth(req)
+        status = inbox.status(key)
+        with inbox.db() as db:
+            status['replays'] = lab_replay.summary(db,key)
+        return answer(status)
 
     @router.put('/part')
     async def part(req: Request):

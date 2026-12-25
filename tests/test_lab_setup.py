@@ -408,3 +408,89 @@ def test_desktop_cancel_before_setup(env,monkeypatch):
         raise InterruptedError
     with pytest.raises(InterruptedError):
         desktop.execute(app,'all',True,check)
+
+
+@pytest.mark.parametrize('fallback,choice',[(True,b'n'),(True,b'y'),(False,b'n'),(False,b'y')])
+def test_desktop_offer_after_probe(env,monkeypatch,fallback,choice):
+    import queue
+    s, app = env
+    desktop = importlib.import_module('desktop')
+    replies = queue.Queue()
+    replies.put(choice)
+    events = []
+    monkeypatch.setattr(desktop,'event',lambda name,**kw:events.append((name,kw)))
+    py = Path(sys.executable)
+    monkeypatch.setattr(s,'candidates',lambda w:[py])
+    monkeypatch.setattr(s,'probe',lambda *a,**kw:('torch' if fallback else 'failed','unused'))
+    monkeypatch.setattr(s,'profile',lambda:'cu130/windows/cp312')
+    monkeypatch.setattr(s.shutil,'disk_usage',lambda w:SimpleNamespace(free=50*2**30))
+    installed = []
+    monkeypatch.setattr(s,'create_runtime',lambda *a:installed.append(True) or 'isolated')
+    def offer(can_continue, minimum):
+        return desktop.ask(replies,lambda:None,can_continue,minimum)
+    if not fallback and choice==b'n':
+        with pytest.raises(InterruptedError):
+            s.choose(app.WORK,install=offer)
+    else:
+        assert s.choose(app.WORK,install=offer)==('isolated' if choice==b'y' else py)
+    assert events[0]==('offer',dict(phase='torch' if fallback else 'required',space=22))
+    assert bool(installed)==(choice==b'y')
+
+
+def test_refresh_never_enrolls_or_uses_gpu(env,monkeypatch):
+    _, app = env
+    desktop = importlib.import_module('desktop')
+    events = []
+    monkeypatch.setattr(desktop,'event',lambda name,**kw:events.append((name,kw)))
+    monkeypatch.setattr(app,'choose',lambda *a,**kw:pytest.fail('setup'))
+    monkeypatch.setattr(app,'reserve',lambda *a:pytest.fail('enrollment'))
+    def receipt(action,ticket):
+        assert action=='receipt' and ticket=='x'*43
+        return dict(replays=[dict(state='checked',cosine=.999),dict(state='waiting'),dict(state='failed')])
+    monkeypatch.setattr(app,'call',receipt)
+    desktop.execute(app,'receipt',False,lambda:None)
+    assert events[0][0]=='checks_unavailable'
+    (app.FOLDER/'desktop-async'/'session.token').write_text('x'*43,'ascii')
+    desktop.execute(app,'receipt',False,lambda:None)
+    assert events[-2]==('checks',dict(total=3,steps=1,pending=1,failed=1,cosine=.999))
+
+
+def test_desktop_replay_header_only_on_opted_in_deltas(env,monkeypatch):
+    online = importlib.import_module('online')
+    sent = []
+    def capture(req,timeout):
+        response = io.BytesIO(bytes(2*online.SIZE if '/delta/' in req.full_url else online.SIZE))
+        response.headers = {}
+        sent.append(req.get_header('X-seneca-replay'))
+        return response
+    monkeypatch.setattr(online.urllib.request,'build_opener',lambda *a:SimpleNamespace(open=capture))
+    relay = online.Relay('ticket',None,0)
+    relay.request('delta')
+    relay.request_replay = True
+    relay.request('base')
+    relay.request('delta')
+    assert sent==[None,None,'controls-v1']
+
+
+def test_new_async_run_keeps_old_receipt_if_enrollment_fails(env,monkeypatch):
+    _, app = env
+    desktop = importlib.import_module('desktop')
+    root = app.FOLDER/'desktop-async'
+    root.mkdir(parents=True)
+    (root/'finished').touch()
+    (root/'session.token').write_text('x'*43)
+    monkeypatch.setattr(app,'choose',lambda *a,**kw:sys.executable)
+    monkeypatch.setattr(app,'call',lambda *a:dict(assignment=app.PLAN,beta4=app.LAB))
+    monkeypatch.setattr(app,'prepare_windows',lambda *a:None)
+    monkeypatch.setattr(app,'verify_windows',lambda *a:None)
+    monkeypatch.setattr(app,'checkpoint',lambda:app.WORK)
+    monkeypatch.setattr(app,'verify',lambda *a:None)
+    monkeypatch.setattr(desktop.shutil,'disk_usage',lambda d:SimpleNamespace(free=20*2**30))
+    def reject(where):
+        assert where!=root
+        raise desktop.Nope('full')
+    monkeypatch.setattr(app,'reserve',reject)
+    with pytest.raises(desktop.Nope,match='full'):
+        desktop.execute(app,'controls',False,lambda:None)
+    assert (root/'session.token').read_text()=='x'*43
+    assert (root/'finished').is_file()
