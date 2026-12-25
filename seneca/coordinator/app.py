@@ -226,7 +226,7 @@ def create_app(
         public = os.getenv("SENECA_LAB_ACCESS", "invite") == "open"
         inbox = Inbox(lab_dir, public=public)
         app.include_router(routes(inbox, os.getenv("SENECA_LAB_SALT") or secrets.token_hex(32)))
-        if os.getenv("SENECA_LAB_FULL_PILOT") == "1":
+        if os.getenv("SENECA_LAB_FULL_PILOT") == "1" and os.getenv("SENECA_LAB_REPLAY") == "1":
             from seneca.coordinator.lab_full import routes as full_routes
             app.include_router(full_routes(inbox))
 

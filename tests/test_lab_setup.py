@@ -494,3 +494,31 @@ def test_new_async_run_keeps_old_receipt_if_enrollment_fails(env,monkeypatch):
         desktop.execute(app,'controls',False,lambda:None)
     assert (root/'session.token').read_text()=='x'*43
     assert (root/'finished').is_file()
+
+
+def test_desktop_full_receipt_without_enrollment_or_gpu(env, monkeypatch):
+    from seneca import full_wire
+    monkeypatch.setitem(sys.modules, 'full_wire', full_wire)
+    import desktop
+    import full_client
+    _, app = env
+    events = []
+    monkeypatch.setattr(desktop, 'event', lambda name, **data: events.append((name, data)))
+    monkeypatch.setattr(app, 'choose', lambda *a, **k: pytest.fail('GPU preparation'))
+    root = app.FOLDER / 'full-study'
+    root.mkdir(parents=True)
+    (root / 'session.token').write_text('a' * 43)
+    metrics = {k: dict(cosine=.98, ratio=1.1) for k in ('controls','sparse','engram','spk3','all')}
+    checks = [dict(turn=0,state='accepted',lag=1,metrics=metrics),
+              dict(turn=1,state='rejected',lag=None,metrics={**metrics,'controls':dict(cosine=-1.,ratio=1.5)}),
+              dict(turn=2,state='running')]
+    def request(path, ticket):
+        assert path == 'receipt' and ticket == 'a' * 43
+        return dict(checks=checks)
+    monkeypatch.setattr(full_client, 'request', request)
+    desktop.execute(app, 'pilot_receipt', 'ask', lambda: None)
+    assert events == [('full_checks',dict(total=3,accepted=1,rejected=1,pending=1,failed=0,
+                                           delayed=1,cosine=-1.,ratio=1.5)), ('done', {})]
+    checks[0]['metrics']['all']['cosine'] = float('nan')
+    desktop.execute(app, 'pilot_receipt', 'ask', lambda: None)
+    assert events[-2:] == [('checks_unavailable', {}), ('done', {})]

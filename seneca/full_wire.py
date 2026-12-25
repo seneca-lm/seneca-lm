@@ -14,8 +14,9 @@ LAYOUT = '4c422274e2b2d4f754664c1a5d03599ed083872ca3251a007f655e26cd8095ab'
 BUCKETS = 683_593
 BASE = 8 + 992 + CONTROLS * 4 + 24 + ROWS * 584
 LIMIT = BASE + (BUCKETS // 10) * 268
-SPEC = dict(protocol=1, pilot='v17-spk3-q4-8-v1', turns=3, steps=8, versions=6,
-            half_steps=32, part=4*1024**2, lifetime=86400)
+SPEC = dict(protocol=2, pilot='v17-spk3-q4-8-verified', turns=3, steps=8, versions=6,
+            half_steps=32, part=4*1024**2, lifetime=86400,
+            min_cosine=0.5, max_norm_ratio=4.0)
 
 
 def weight(lag):
@@ -32,6 +33,13 @@ def bounded(x, limit):
 
 def decode(file, add=None):
     """Emit disjoint sparse slices in model order. Discard local tensors on any error."""
+    for is_table, ix, values in slices(file, indices=add is not None):
+        if add:
+            add(is_table, ix, values)
+
+
+def slices(file, indices=True):
+    """Consume to exhaustion to validate the entire packet, including its Q4 tail."""
     import numpy as np
     size = file.seek(0, 2)
     file.seek(0)
@@ -47,11 +55,11 @@ def decode(file, add=None):
     bounded(ctrl, .002)
     spans = np.frombuffer(layout, '<u4').reshape(-1,2).astype(np.int64)
     ends = np.cumsum(spans[:,1])
-    if ends[-1] != CONTROLS or np.linalg.norm(ctrl) > .12:
+    if ends[-1] != CONTROLS or not 0 < np.linalg.norm(ctrl) <= .12:
         raise ValueError('Invalid controls')
-    if add:
+    if indices:
         for (start, length), end in zip(spans, ends):
-            add(False, slice(start, start+length), ctrl[end-length:end])
+            yield False, slice(start, start+length), ctrl[end-length:end]
     if file.read(24) != struct.pack('<4s5I', b'SPK2', 4096, ROWS, ROWS*4096, 256, 256):
         raise ValueError('Wrong base geometry')
     # Compact offsets skip every control span, including adjacent spans.
@@ -69,9 +77,9 @@ def decode(file, add=None):
         codes = ((block[:,512:576,None] >> np.array([0,2,4,6], 'u1')) & 3).reshape(n,256)
         values = np.take_along_axis(cents, codes, axis=1)
         energy += float(np.sum(values*values, dtype='d'))
-        if add:
+        if indices:
             compact = (idx + np.arange(offset,offset+n,dtype=np.int64)[:,None]*4096).ravel()
-            add(False, compact + shifts[np.searchsorted(cuts, compact, side='right')], values.ravel())
+            yield False, compact + shifts[np.searchsorted(cuts, compact, side='right')], values.ravel()
     if not 0 < energy <= 16:
         raise ValueError('Invalid base norm')
     rows = np.frombuffer(file.read(count*4), '<u4').astype(np.int64)
@@ -88,7 +96,7 @@ def decode(file, add=None):
             raise ValueError('Invalid Q4')
         values = ((codes.astype('f')-8)*scale[:,:,None]).reshape(n,512)
         energy += float(np.sum(values*values, dtype='d'))
-        if add:
-            add(True, rows[offset:offset+n], values)
-    if energy > 16 or file.read(1):
+        if indices:
+            yield True, rows[offset:offset+n], values
+    if not 0 < energy <= 16 or file.read(1):
         raise ValueError('Invalid Engram norm')

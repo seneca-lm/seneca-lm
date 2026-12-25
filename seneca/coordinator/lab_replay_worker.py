@@ -1,5 +1,6 @@
 """Opt-in, single-host verifier for idle Linux ROCm cards. Run separately."""
 import argparse
+import json
 import os
 from pathlib import Path
 import re
@@ -62,11 +63,28 @@ class Replay:
             self.result = path.read_bytes()
 
 
-def once(store, devices, compute, deadline):
+class FullReplay:
+    """The GPU receives the verified prefix and block, never the candidate."""
+    def __init__(self,journal,job):
+        self.journal = journal
+        self.job = job
+
+    def prepare(self,folder):
+        for item in self.job['history']:
+            with (folder/f"{item['version']}.bin").open('xb') as f:
+                self.journal.copy_packet(f,'version',item['version'],item['sha'],item['size'])
+        spec = dict(block=self.job['block'],history=self.job['history'])
+        (folder/'pilot.json').write_text(json.dumps(spec),'ascii')
+
+    def pump(self,folder):
+        pass
+
+
+def once(store, devices, compute, deadline, queue=lab_replay):
     for index,path in devices:
         if not idle(path):
             continue
-        job = lab_replay.claim(store)
+        job = queue.claim(store)
         if job is None:
             return False
         try:
@@ -77,17 +95,17 @@ def once(store, devices, compute, deadline):
                 if now>=deadline:
                     raise TimeoutError('Worker budget reached')
                 if now>=heartbeat:
-                    if not lab_replay.renew(store,job):
+                    if not queue.renew(store,job):
                         raise InterruptedError('Lease lost')
                     heartbeat = now+30
             check()
             delta = compute(job,index,path,check)
             check()
-            if delta is None or not lab_replay.finish(store,job,delta):
+            if delta is None or not queue.finish(store,job,delta):
                 raise RuntimeError('No valid replay')
-            print('Control replay recorded',flush=True)
+            print('Replay comparison recorded',flush=True)
         except Exception as exc:
-            lab_replay.finish(store,job)
+            queue.finish(store,job)
             print('Replay unavailable:',type(exc).__name__,flush=True)
         finally:
             # Give another device first choice after a failure.
@@ -102,6 +120,7 @@ def main():
     p.add_argument('--kit',type=Path,required=True,help='Reviewed extracted SENECA-Lab directory')
     p.add_argument('--cache',type=Path,required=True,help='Private directory with windows.bin')
     p.add_argument('--model',type=Path,required=True,help='Frozen BF16 checkpoint directory')
+    p.add_argument('--full',action='store_true',help='Verify full SPK3 + Q4 updates instead of controls')
     p.add_argument('--devices',type=int,nargs='+',required=True,help='Allowed HIP indices')
     p.add_argument('--locks',type=Path,help='Directory shared with other local GPU jobs')
     p.add_argument('--minutes',type=int,default=60)
@@ -120,10 +139,22 @@ def main():
     locks = args.locks or args.cache
     lock = (home/'replay.lock').open('a+b')
     fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-    lab_async.init(store)
+    queue = lab_replay
+    if args.full:
+        from seneca.coordinator import lab_full
+        if os.getenv('SENECA_LAB_FULL_PILOT')!='1' or not (home/'full-v2.sqlite3').is_file():
+            p.error('Start the verified pilot first and explicitly enable full replays')
+        queue = lab_full
+        store = lab_full.Journal(store)
+    else:
+        lab_async.init(store)
     sys.path.insert(0,str(args.kit.resolve()/'kit'))
     from protocol import verify, verify_windows
     from session import invoke
+    if args.full:
+        import full_wire
+        if full_wire.SPEC!=queue.SPEC:
+            p.error('Wrong GPU kit protocol')
     verify(args.model)
     verify_windows(args.cache/'windows.bin')
     devices = [(i,pci_address(i)) for i in dict.fromkeys(args.devices)]
@@ -134,7 +165,7 @@ def main():
         case = job['case']
         if case not in lab_async.PROBES or case=='torch-production':
             raise ValueError('Invalid test profile')
-        relay = Replay(job)
+        relay = FullReplay(store,job) if args.full else Replay(job)
         with (locks/f'gpu{index}.lock').open('a') as gpu_lock, tempfile.TemporaryDirectory(dir=args.cache) as temp:
             fcntl.flock(gpu_lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
             def guard():
@@ -147,10 +178,13 @@ def main():
             if not idle(path):
                 raise InterruptedError('GPU in use')
             result = invoke(sys.executable,args.model,Path(temp),args.cache/'replay-cache',
-                            lab_async.SPEC['steps_per_exchange'],case=case,relay=relay,check=guard,
+                            (queue.SPEC['steps'] if args.full else lab_async.SPEC['steps_per_exchange']),
+                            case=case,relay=relay,check=guard,
                             extra={'HIP_VISIBLE_DEVICES':str(index),'CUDA_VISIBLE_DEVICES':str(index)})
             if result.get('status')!='ok' or result.get('backend')!='ROCM':
                 raise RuntimeError('GPU recomputation failed')
+            if args.full:
+                return (Path(temp)/'packet.bin').read_bytes()
             return relay.result
 
     deadline = time.monotonic()+args.minutes*60
@@ -158,7 +192,7 @@ def main():
     while remaining and time.monotonic()<deadline:
         if (locks/'STOP').exists() or (home/'STOP').exists():
             return
-        if once(store,devices,compute,deadline):
+        if once(store,devices,compute,deadline,queue):
             remaining -= 1
         else:
             time.sleep(10)

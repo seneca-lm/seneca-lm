@@ -8,6 +8,7 @@ import urllib.request
 from full_wire import SPEC, BASE, LIMIT, weight
 from online import save
 from protocol import RUN, sha
+from profiles import PROBES
 from transfer import SITE, NoRedirect, Nope
 
 
@@ -77,50 +78,105 @@ class Pilot:
         pass  # The worker must exit before the numerical packet is submitted.
 
 
-def participate(root, ticket, launch, check, event):
+
+def show_receipt(root,event):
+    try:
+        ticket=(root/'session.token').read_text('ascii').strip()
+        if not re.fullmatch('[A-Za-z0-9_-]{43}',ticket):
+            raise ValueError
+        data=request('receipt',ticket)
+        rows=data['checks']
+        if not isinstance(rows,list) or not 1<=len(rows)<=SPEC['turns']:
+            raise ValueError
+        counts=dict(accepted=0,rejected=0,pending=0,failed=0,delayed=0)
+        cosines=[]
+        ratios=[]
+        for i,row in enumerate(rows):
+            if row['turn']!=i:
+                raise ValueError
+            state=row['state']
+            if state in ('accepted','rejected'):
+                counts[state]+=1
+                if state=='accepted' and row['lag']>0:
+                    counts['delayed']+=1
+                for name in ('controls','sparse','spk3','engram','all'):
+                    metric=row['metrics'][name]
+                    cosine,ratio=metric['cosine'],metric['ratio']
+                    if not -1<=cosine<=1 or not 1<=ratio<=1e9:
+                        raise ValueError
+                    cosines.append(cosine)
+                    ratios.append(ratio)
+            elif state in ('queued','running'):
+                counts['pending']+=1
+            elif state in ('closed','failed','uploading'):
+                counts['failed']+=1
+            else:
+                raise ValueError
+        event('full_checks',total=len(rows),cosine=min(cosines,default=None),
+              ratio=max(ratios,default=None),**counts)
+    except (OSError,ValueError,TypeError,KeyError,AttributeError,Nope):
+        event('checks_unavailable')
+
+
+def submit_turn(root,ticket,turn,launch,check,event,epoch=None):
     from benchmark import calibrate
-    # A new ticket must never resume another participant's partially sent update.
     from hashlib import sha256
-    folder = None
+    check()
+    assignment=request(f'turn/{turn}',ticket,body=b'')
+    if (not re.fullmatch('[a-f0-9]{32}',assignment['epoch'])
+            or (epoch and epoch!=assignment['epoch'])):
+        raise Nope('Pilot changed')
+    epoch=assignment['epoch']
+    folder=root/'pilot-v2'/sha256(ticket.encode('ascii')).hexdigest()/epoch
+    folder.mkdir(parents=True,exist_ok=True)
+    dest=folder/str(turn)
+    packet=dest/'packet.bin'
+    if assignment['state']=='uploading':
+        if not packet.exists():
+            if assignment['offset']:
+                raise Nope('Cannot replace partially sent packet')
+            best=calibrate(folder,launch)['selected']
+            if not best:
+                raise Nope('No BF16 plan')
+            history(folder,ticket,assignment,check)
+            dest.mkdir(exist_ok=True)
+            save(dest/'plan.json',dict(profile=best,block=assignment['block'],history=assignment['history']))
+            trial=launch(dest,SPEC['steps'],best,Pilot(folder,assignment))
+            if trial['status']!='ok' or not packet.exists():
+                raise Nope('Incomplete local update')
+        plan=json.loads((dest/'plan.json').read_text('ascii'))
+        best=plan['profile']
+        size=packet.stat().st_size
+        digest=sha(packet)
+        if (best not in PROBES or best=='torch-production' or
+                plan['block']!=assignment['block'] or plan['history']!=assignment['history']
+                or assignment['profile'] not in (None,best)
+                or assignment['sha'] not in (None,digest) or not BASE<size<=LIMIT
+                or not 0<=assignment['offset']<size or assignment['offset']%SPEC['part']):
+            raise Nope('Saved assignment changed')
+        event('upload')
+        with packet.open('rb') as f:
+            f.seek(assignment['offset'])
+            while f.tell()<size:
+                check()
+                reply=request(f'turn/{turn}/{f.tell()}',ticket,body=f.read(SPEC['part']),
+                    headers={'X-Pilot-Epoch':epoch,'X-Packet-Size':str(size),'X-Packet-SHA256':digest,
+                             'X-Seneca-Profile':best,'Content-Type':'application/octet-stream'})
+                if reply['offset']!=f.tell():
+                    raise Nope('Upload position changed')
+        if reply['state'] not in ('queued','running','accepted','rejected','failed'):
+            raise Nope('Missing verification receipt')
+    elif assignment['state'] not in ('queued','running','accepted','rejected','failed'):
+        raise Nope('Pilot closed')
+    packet.unlink(missing_ok=True)
+    event('submitted',steps=turn+1,total=SPEC['turns'])
+    return folder
+
+
+def participate(root,ticket,launch,check,event):
+    folder=None
     for turn in range(SPEC['turns']):
-        check()
-        assignment = request(f'turn/{turn}',ticket,body=b'')
-        epoch = assignment['epoch']
-        if not re.fullmatch('[a-f0-9]{32}',epoch) or (folder and epoch != folder.name):
-            raise Nope('Pilot changed')
-        folder = root/'pilot-v1'/sha256(ticket.encode('ascii')).hexdigest()/epoch
-        folder.mkdir(parents=True,exist_ok=True)
-        version = assignment['accepted']
-        dest = folder/str(turn)
-        packet = dest/'packet.bin'
-        if version is None:
-            if not packet.exists():
-                if assignment['offset']:
-                    raise Nope('Cannot replace partially sent packet')
-                best = calibrate(folder,launch)['selected']
-                if not best:
-                    raise Nope('No BF16 plan')
-                history(folder,ticket,assignment,check)
-                trial = launch(dest,8,best,Pilot(folder,assignment))
-                if trial['status']!='ok' or not packet.exists():
-                    raise Nope('Incomplete local update')
-            size = packet.stat().st_size
-            digest = sha(packet)
-            if assignment['sha'] not in (None,digest) or not BASE < size <= LIMIT:
-                raise Nope('Saved packet changed')
-            event('upload')
-            with packet.open('rb') as f:
-                f.seek(assignment['offset'])
-                while f.tell()<size:
-                    check()
-                    reply = request(f'turn/{turn}/{f.tell()}',ticket,body=f.read(SPEC['part']),
-                                    headers={'X-Pilot-Epoch':epoch,'X-Packet-Size':str(size),'X-Packet-SHA256':digest,
-                                             'Content-Type':'application/octet-stream'})
-                    if reply['offset']!=f.tell():
-                        raise Nope('Upload position changed')
-                    version = reply['accepted']
-        lag = version-1-assignment['base']
-        event('exchange',lag=lag,weight=weight(lag))
-        packet.unlink(missing_ok=True)
+        folder=submit_turn(root,ticket,turn,launch,check,event,folder.name if folder else None)
     for index in range(1,SPEC['versions']+1):
         (folder/f'{index}.bin').unlink(missing_ok=True)
+    show_receipt(root,event)

@@ -77,6 +77,11 @@ def execute(app, mode, install, check):
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     with app.locked():
         check()
+        if mode=='pilot_receipt':
+            from full_client import show_receipt
+            show_receipt(root/'full-study',event)
+            event('done')
+            return
         if mode in ('controls','receipt'):
             root = root/'desktop-async'
             root.mkdir(mode=0o700,exist_ok=True)
@@ -182,7 +187,7 @@ def execute(app, mode, install, check):
 
 
 def main(app, args):
-    if (len(args) != 3 or args[0] not in (*MODES,'receipt') or args[1] not in ('existing','install','ask')
+    if (len(args) != 3 or args[0] not in (*MODES,'receipt','pilot_receipt') or args[1] not in ('existing','install','ask')
             or args[2] != 'consent-v1'):
         raise SystemExit(2)
     if os.name != 'nt':

@@ -17,9 +17,10 @@ Beta 4.3 resumes the same Beta 4 study, including verified model files, saved st
 Open **SENECA Lab** in the desktop app. The client checks your GPU, Triton and FLA at the start of either test. When a compatible setup is missing, you can approve a separate installation on supported systems. Choose **Use Torch only** if available or cancel. Open **Options** to schedule a test or limit monthly usage. The desktop uses the first visible GPU and your selected memory budget.
 
 * **Speed** compares GPU settings and recommends a BF16 profile with its measured speed, peak reserved memory and next-token loss. Files may download on first use. Your results stay on this computer.
-* **Async** sends calibration results and three small control updates after you agree. Other testers can receive the updated control weights. SENECA can queue an independent GPU replay of each update after applying it. **Check last Async result** retrieves the latest receipt when training is stopped. A completed check describes similarity on the control parameters only. It does not validate the full model. Without concurrent updates, the delay count can be zero.
+* **Async** trains three short blocks. Each sends your BF16 profile and the full compressed SPK3 and Q4 update to SENECA for independent GPU verification. The next block can start as soon as the upload finishes. Other enrolled testers can download verified updates. Budget up to 340 MB up and 570 MB down in addition to setup.
+* **Check last Async result** retrieves your receipt without running a GPU job. Pending means the verifier has not finished. Only verified updates count toward the shared test model. A delayed update passed after another update was accepted.
 
-Stopping ends local work. It cannot retract uploads. The desktop uses a separate Async ticket and allows a new test after completion, subject to study capacity. Use the standalone study for the longer 24 and 600 step comparisons. Only the desktop enforces the monthly time limit.
+Stopping ends local work. It cannot retract uploads. The pilot has a separate ticket and a three-block limit per ticket. Resume interrupted uploads with the same ticket. The standalone study below retains the original controls experiment and the 24 and 600 step comparisons. Only the desktop enforces the monthly time limit.
 
 ## Optional dependency setup
 
