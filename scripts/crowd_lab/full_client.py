@@ -163,26 +163,41 @@ def session_dir(root,ticket):
 
 class AsyncPlan:
     """Keep the winning plan and board check in memory for one activation only."""
-    def __init__(self, path, launch, check):
-        from benchmark import calibrate
-        import tune
+    def __init__(self, path, launch, check, *, cache=None, optimize=True, direct=False):
         self.choice=None
         self.profile=None
-        setup=path/'placement-471'
+        self.cache=cache
+        self.path=path
+        self.optimize=optimize
+        self.direct=direct
         if path.exists() and any(re.fullmatch('[a-f0-9]{32}',p.name) for p in path.iterdir()):
-            # Resume interrupted transfers before doing any new GPU work. Never
-            # restore device-bound choices from disk or change an existing packet.
-            if (setup/'profile.json').is_file():
-                saved=json.loads((setup/'profile.json').read_text('ascii'))['selected']
-                if saved in PROBES and saved!='torch-production':
-                    self.profile=saved
+            # Resume pending transfers first. Only probe if a new block needs computing.
             return
+        self.prepare(launch,check)
+
+    def prepare(self, launch, check):
+        if self.profile:
+            return self.profile
+        if not self.optimize:
+            self.profile=self.cache.quick(self.path,launch,check,direct=self.direct)
+            return self.profile
         check()
-        setup.mkdir(parents=True,exist_ok=True)
+        # A forced benchmark always measures this activation, including after a retry.
+        self.path.mkdir(parents=True,exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=self.path) as temp:
+            self.calibrate(Path(temp),launch,check)
+        if self.cache:
+            self.cache.remember(self.profile)
+        return self.profile
+
+    def calibrate(self, setup, launch, check):
+        from benchmark import calibrate
+        import tune
         report=calibrate(setup,launch)
         self.profile=report['selected']
         if not self.profile:
-            raise Nope('No BF16 plan')
+            from async_profile import ProfileFailed
+            raise ProfileFailed('No BF16 plan')
         # Do not reserve a model version until local probes have finished.
         from placement_test import candidate
         if candidate(report['trials'][self.profile]):
@@ -228,7 +243,7 @@ def submit_turn(root,ticket,turn,launch,check,event,epoch=None,placement=None):
         if not packet.exists():
             if assignment['offset']:
                 raise Nope('Cannot replace partially sent packet')
-            best=(placement.profile if placement else None) or calibrate(folder,launch)['selected']
+            best=placement.prepare(launch,check) if placement else calibrate(folder,launch)['selected']
             if not best:
                 raise Nope('No BF16 plan')
             event('download')
@@ -239,7 +254,14 @@ def submit_turn(root,ticket,turn,launch,check,event,epoch=None,placement=None):
             trial=(placement.run(launch,dest,best,relay,check) if placement else
                    launch(dest,SPEC['steps'],best,relay))
             if trial['status']!='ok' or not packet.exists():
+                if placement and placement.cache and trial['status']!='time_limit':
+                    from async_profile import ProfileFailed
+                    placement.cache.forget()
+                    raise ProfileFailed('GPU block failed. Try Optimize or check your VRAM limit.')
                 raise Nope('Incomplete local update')
+            if placement and placement.cache and placement.direct:
+                # Direct has no local probe. Only remember a completed GPU block.
+                placement.cache.remember(best)
         plan=json.loads((dest/'plan.json').read_text('ascii'))
         best=plan['profile']
         size=packet.stat().st_size
@@ -269,8 +291,9 @@ def submit_turn(root,ticket,turn,launch,check,event,epoch=None,placement=None):
     return folder
 
 
-def participate(root,ticket,launch,check,event,*,tune_memory=False):
-    placement=AsyncPlan(session_dir(root,ticket),launch,check) if tune_memory else None
+def participate(root,ticket,launch,check,event,*,tune_memory=False,cache=None,direct=False):
+    placement=(AsyncPlan(session_dir(root,ticket),launch,check,cache=cache,optimize=tune_memory,direct=direct)
+               if tune_memory or cache is not None else None)
     folder=None
     for turn in range(SPEC['turns']):
         folder=submit_turn(root,ticket,turn,launch,check,event,folder.name if folder else None,placement)

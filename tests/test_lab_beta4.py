@@ -225,13 +225,41 @@ def test_exchange_rejects_bad_payloads(joined):
 def test_tuning_excludes_fp32_and_high_pressure(tmp_path,beta):
     def run(folder,n,case):
         assert n==16
+        assert case!='torch-production'
         speed={'torch-production':16000,'fla-matched':7000,'fla-tuned':8500}.get(case,2000)
         return trial(tok_s=speed,peak=13699 if case=='fla-tuned' else 9000)
     report=beta.calibrate(tmp_path,run)
     assert report['selected']=='fla-matched'
+    assert report['trials']['torch-production']['status']=='unavailable'
+    assert report['trials']['torch-production']['steps']==0
+    assert not (tmp_path/'torch-production').exists()
     assert 'fla-lean' in report['trials']
     service.validate_trials(report)
     assert beta.calibrate(tmp_path,None)==report
+
+
+def test_fp32_only_after_all_bf16_options_failed(tmp_path,beta):
+    calls=[]
+    def run(folder,n,case):
+        calls.append(case)
+        return trial(status='ok' if case=='torch-production' else 'oom')
+    report=beta.calibrate(tmp_path,run)
+    assert calls[-1]=='torch-production' and calls.count('torch-production')==1
+    assert report['selected'] is None
+    service.validate_trials(report)
+    assert beta.calibrate(tmp_path,None)==report
+
+
+def test_preserve_old_fp32_receipt_without_running_it_again(tmp_path,beta):
+    old=tmp_path/'torch-production'
+    old.mkdir()
+    (old/'trial.json').write_text(json.dumps(trial(tok_s=1234)))
+    def run(folder,n,case):
+        assert case!='torch-production'
+        return trial()
+    report=beta.calibrate(tmp_path,run)
+    assert report['trials']['torch-production']['tok_s']==1234
+    service.validate_trials(report)
 
 
 def test_retry_missing_fla_only_before_profile_is_saved(tmp_path,beta):

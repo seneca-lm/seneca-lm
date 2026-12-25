@@ -66,7 +66,7 @@ def client_files(repo, revision, folder):
 def build(repo,output):
     files=client_files(repo, RELEASE, 'src')
     files.update(client_files(repo, LIVE_RELEASE, 'live452'))
-    for name in ('kit/placement_test.py','kit/telemetry.py','tune.py'):
+    for name in ('kit/placement_test.py','kit/telemetry.py','tune.py','async_profile.py'):
         files[name]=(BASE/name).read_bytes().replace(b'\r\n',b'\n')
     files['kit/full_wire.py']=(BASE.parents[1]/'seneca/full_wire.py').read_bytes().replace(b'\r\n',b'\n')
     for name in ('full_client.py','kit/full_gpu.py','desktop.py','kit/gpu_check.py','kit/setup_env.py','kit/wheels.json','kit/session.py','kit/worker.py','kit/sketch.py','kit/protocol.py','kit/study.py','kit/live_view.py','kit/profiles.py','kit/exchange_gpu.py','start.py','benchmark.py','online.py','transfer.py','README.md','build_release.py'):

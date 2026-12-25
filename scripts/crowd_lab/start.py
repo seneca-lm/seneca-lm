@@ -151,21 +151,31 @@ def async_status(name, **d):
 
 def async_test(receipt):
     import desktop
+    mode='pilot_receipt' if receipt else 'pilot'
     if not WIN:
         os.umask(0o077)
     if not receipt:
         from full_client import available
         available()
-        print('SENECA Async | 3 x 40 microsteps plus short GPU checks. Close CrowdGPT first.')
-        print('Up to 3 extra local memory tests of 32 microsteps each, up to 30 minutes per test.')
-        print('Only faster plans that pass the memory and loss checks are used. Diagnostics stay local.')
+        print('SENECA Async | 3 x 40 microsteps. Close CrowdGPT first.')
         print('Send your BF16 profile and three compressed updates to SENECA for GPU verification.')
         print('Participants can download accepted updates and derived checkpoints. No public GPU listing.')
         print('Allow 14 GiB free after setup, up to 2.1 GB initial download, then up to 11.3 GB')
         print('of verified history per run and 340 MB upload. Setup may need additional space.')
         if input('Join this test and share the updates? [y/N] ').strip().lower() not in ('y','yes'):
             return
-    desktop.execute(sys.modules[__name__], 'pilot_receipt' if receipt else 'pilot',None,lambda:None,async_status)
+        print('[Enter] Quick     Use a saved profile or run one 16-microstep check.')
+        print('[D]     Direct    Skip all benchmarks and start the first block.')
+        print('[O]     Optimize  Compare profiles and run up to 3 extra local memory tests')
+        print('                  of 32 microsteps each (up to 30 minutes each).')
+        modes={'':'pilot','q':'pilot','quick':'pilot','d':'pilot_direct','direct':'pilot_direct',
+               'o':'pilot_optimize','optimize':'pilot_optimize'}
+        while True:
+            answer=input('Choose Quick, Direct or Optimize [Enter/D/O] ').strip().lower()
+            if answer in modes:
+                mode=modes[answer]
+                break
+    desktop.execute(sys.modules[__name__],mode,None,lambda:None,async_status)
 
 
 def main():
@@ -226,7 +236,7 @@ def main():
     repeat=sys.argv[1:]==['--repeat']
     if sys.argv[1:] and not repeat:
         raise RuntimeError('Use --tune, --live-compare, --async, --async-results, --compare, --send-comparison, --repeat, --setup, --check, --results or no arguments.')
-    print('SENECA  |  Crowd-v1.7  |  GPU study   |   Beta 4.7.1\n')
+    print('SENECA  |  Crowd-v1.7  |  GPU study   |   Beta 4.8\n')
     print('For a local memory test use TUNE.cmd or bash start.sh --tune.')
     print('Compare clients 4.49 and 4.52 locally with LIVE-COMPARE.cmd or bash start.sh --live-compare.')
     print('For the longer asynchronous run, use ASYNC.cmd or bash start.sh --async.')
@@ -238,7 +248,7 @@ def main():
     if repeat:
         print('Repeat the full study after a receipt, or resume unfinished work. Enrollment limits apply.')
     print('Close CrowdGPT and games. Keep this window open until the receipt appears.')
-    print('1. Compare BF16 Torch, compatible FLA 0.6.2 and FP32. Test memory settings.')
+    print('1. Compare BF16 Torch and compatible FLA 0.6.2. Test memory settings.')
     print('2. Train shared control weights with other testers in 3 short exchanges.')
     print('   Their clients can download the updated control weights. No raw reports are shared.')
     print('3. Test placement locally before the 24 + 600 reference steps.')
@@ -250,7 +260,7 @@ def main():
     print('a reason code, phase and step count. No personal files, device IDs or logs.')
     print('Unused slots and raw packets expire 7 days after joining. Private by default.')
     print('This test is separate from community training.')
-    print('Beta 4.7.1 reuses saved Beta 4 stages. It checks FLA and Triton before testing.')
+    print('Beta 4.8 reuses saved Beta 4 stages. It checks FLA and Triton before testing.')
     print('Package downloads require separate approval. Use --setup to check without joining.')
     if input('Participate and send those test results automatically? [y/N] ').strip().lower() not in ('y','yes'):
         print('Cancelled.')
@@ -290,7 +300,8 @@ def submit(folder=None, *, publish=False):
             verify(data)
             def launch(dest,n,case,relay=None,**options):
                 return invoke(exe,data,dest,WORK/'cache',n,case=case,relay=relay,**options)
-            run(folder,ticket,launch,tune_memory=True)
+            from async_profile import ProfileCache
+            run(folder,ticket,launch,tune_memory=True,cache=ProfileCache(WORK,exe))
         print('Packing verified updates...',flush=True)
         archive=package(folder)
         reply=upload(ticket,archive,publish=publish and not failed.exists())

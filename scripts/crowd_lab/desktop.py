@@ -15,7 +15,7 @@ from profiles import LAB
 from study import PLAN
 from transfer import Nope
 
-MODES = ('speed', 'controls', 'reference', 'all', 'pilot')
+MODES = ('speed', 'controls', 'reference', 'all', 'pilot', 'pilot_direct', 'pilot_optimize')
 
 
 def event(name, **fields):
@@ -74,6 +74,10 @@ def show_checks(app, root):
 
 def execute(app, mode, install, check, display=None):
     notify = display or event
+    optimize = mode == 'pilot_optimize'
+    direct = mode == 'pilot_direct'
+    if optimize or direct:
+        mode = 'pilot'
     root = app.FOLDER
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     with app.locked():
@@ -145,9 +149,10 @@ def execute(app, mode, install, check, display=None):
             return value
 
         if mode == 'speed':
+            from async_profile import ProfileCache
             # Do not reuse stale calibration, register, or consume an online study slot.
             with tempfile.TemporaryDirectory(dir=root) as folder:
-                selected = run(Path(folder), None, launch, mode)
+                selected = run(Path(folder), None, launch, mode, cache=ProfileCache(app.WORK, exe))
                 notify('recommended', case=selected)
             notify('done')
             return
@@ -167,8 +172,10 @@ def execute(app, mode, install, check, display=None):
         else:
             ticket, reply = app.reserve(root)
         if mode == 'pilot':
+            from async_profile import ProfileCache
             from full_client import participate
-            participate(root, ticket, launch, check, notify, tune_memory=True)
+            participate(root, ticket, launch, check, notify, tune_memory=optimize,
+                        cache=ProfileCache(app.WORK, exe), direct=direct)
             notify('done')
             return
         if reply['state'] == 'invalid':
@@ -199,6 +206,7 @@ def execute(app, mode, install, check, display=None):
 
 
 def main(app, args):
+    from async_profile import ProfileFailed
     if (len(args) != 3 or args[0] not in (*MODES,'receipt','pilot_receipt') or args[1] not in ('existing','install','ask')
             or args[2] != 'consent-v1'):
         raise SystemExit(2)
@@ -222,6 +230,9 @@ def main(app, args):
     except InterruptedError:
         event('cancelled')
         sys.exit(2)
+    except ProfileFailed:
+        event('profile_failed')
+        sys.exit(3)
     except Nope:
         event('unavailable')
         sys.exit(3)

@@ -43,7 +43,7 @@ def calibrate(root, launch):
         print(case, r['status'], flush=True)
         return results[case]
 
-    for case in ('fla-matched','torch-matched','torch-production'):
+    for case in ('fla-matched','torch-matched'):
         probe(case)
     for kernel in ('fla','torch'):
         base=results[kernel+'-matched']
@@ -57,6 +57,13 @@ def calibrate(root, launch):
                 or min(r['budget_mib']-r['peak_mib'] for r in (base,tuned))<256):
             probe(kernel+'-lean')
     options=rank(results)
+    if not options or (root/'torch-production'/'trial.json').is_file():
+        # Preserve a historical result when resuming an existing upload.
+        probe('torch-production')
+    else:
+        # Beta 4's wire format requires this slot. No synthetic measurements.
+        results['torch-production']=collect(dict(status='unavailable',phase='startup'))
+        print('BF16 succeeded. Skipping the FP32 comparison.',flush=True)
     if not gpu:
         raise RuntimeError('Device could not be identified. Check your GPU environment.')
     report=dict(gpu=gpu,os='Windows' if os.name=='nt' else 'Linux',trials=results,
@@ -66,9 +73,13 @@ def calibrate(root, launch):
     return report
 
 
-def run(root, ticket, launch, mode='all', *, tune_memory=False):
-    print('\n1/3  GPU comparison. Matched BF16, production FP32 and memory tuning.',flush=True)
+def run(root, ticket, launch, mode='all', *, tune_memory=False, cache=None):
+    print('\nGPU comparison. Matched BF16 and memory tuning.',flush=True)
+    # Never attribute a resumed study's unkeyed trials to the current GPU.
+    fresh = cache is not None and not any(root.glob('*/trial.json'))
     report=calibrate(root, launch)
+    if fresh and report['selected']:
+        cache.remember(report['selected'])
     if mode=='speed':
         if not report['selected']:
             raise RuntimeError('No BF16 probe completed.')

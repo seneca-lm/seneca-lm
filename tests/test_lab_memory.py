@@ -17,7 +17,8 @@ def lab(monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT/'kit'))
     monkeypatch.syspath_prepend(str(ROOT))
     names=('placement_test','tune','protocol','profiles','telemetry','session','benchmark','online',
-           'live_view','study','transfer','setup_env','start','full_client','desktop','full_wire','full_gpu')
+           'live_view','study','transfer','setup_env','start','full_client','desktop','full_wire','full_gpu',
+           'async_profile')
     previous={k:sys.modules.pop(k) for k in names if k in sys.modules}
     try:
         yield SimpleNamespace(**{k:importlib.import_module(k) for k in names[:4]+('telemetry','benchmark','start')})
@@ -307,7 +308,7 @@ def test_async_resume_does_not_run_probes_or_restore_a_device_choice(async_lab,t
     (tmp_path/'placement-471').mkdir()
     (tmp_path/'placement-471/profile.json').write_text('{"selected":"torch-lean"}')
     plan=async_lab.client.AsyncPlan(tmp_path,lambda *a:pytest.fail('GPU run on resume'),lambda:None)
-    assert plan.choice is None and plan.profile=='torch-lean'
+    assert plan.choice is None and plan.profile is None  # pre-4.8 profile has no device binding
 
 
 @pytest.mark.parametrize('reason',['cancel','time_limit'])
@@ -336,8 +337,9 @@ def test_async_skips_unnecessary_comparison_on_tight_budget(async_lab,tmp_path,m
     assert plan.choice is None
 
 
+@pytest.mark.parametrize('startup',['quick','cached','direct','optimize'])
 def test_desktop_pilot_runs_private_probes_then_only_uploads_the_three_full_packets(
-        async_lab,tmp_path,monkeypatch):
+        async_lab,tmp_path,monkeypatch,startup):
     from contextlib import nullcontext
     desktop=importlib.import_module('desktop')
     client=async_lab.client
@@ -346,6 +348,12 @@ def test_desktop_pilot_runs_private_probes_then_only_uploads_the_three_full_pack
     ticket='k'*43
     uploads=[]
     events=[]
+    profile=importlib.import_module('async_profile')
+    monkeypatch.setattr(profile,'selected_device',lambda exe:('a'*64,16384,True))
+    cache=profile.ProfileCache(tmp_path,'python')
+    if startup in ('cached','optimize'):
+        cache.remember('fla-tuned')
+    stages=[]
     def request(path,auth=None,*,body=None,headers=None,**kwargs):
         if path=='study':
             return dict(version=0,spec=client.SPEC)
@@ -363,6 +371,7 @@ def test_desktop_pilot_runs_private_probes_then_only_uploads_the_three_full_pack
         return dict(offset=len(body),state='queued')
     monkeypatch.setattr(client,'request',request)
     def invoke(exe,data,dest,scratch,n,*,check,case,relay,tuning=None,extra=None):
+        stages.append(n)
         if n==16:
             return probe(steps=16,compile_s=0,warmup_s=0,seconds=16,
                          tok_s=1100 if case=='fla-tuned' else 900)
@@ -371,8 +380,12 @@ def test_desktop_pilot_runs_private_probes_then_only_uploads_the_three_full_pack
             if tuning['mode']=='baseline':
                 return probe()
             return probe(tok_s=1400,window_s=[47]*3,resident=tuning['resident'],peak_mib=4700)
-        assert n==40 and tuning['resident']==8
-        assert extra['SENECA_EXPECT_PAIR']=='never-store-this'
+        assert n==40
+        if startup=='optimize':
+            assert tuning['resident']==8
+            assert extra['SENECA_EXPECT_PAIR']=='never-store-this'
+        else:
+            assert tuning is None and extra is None
         assert relay.assignment['block']==len(uploads)
         (dest/'packet.bin').write_bytes(b'update'+bytes([len(uploads)]))
         return probe(steps=40)
@@ -383,8 +396,108 @@ def test_desktop_pilot_runs_private_probes_then_only_uploads_the_three_full_pack
         choose=lambda *a,**k:'python',reserve=reserve,invoke=invoke,prepare_windows=lambda _:None,
         verify_windows=lambda _:None,verify=lambda _:None,checkpoint=lambda:tmp_path,
         call=lambda _:dict(assignment=desktop.PLAN,beta4=desktop.LAB))
-    desktop.execute(app,'pilot',False,lambda:None,lambda name,**d:events.append((name,d)))
+    mode={'optimize':'pilot_optimize','direct':'pilot_direct'}.get(startup,'pilot')
+    desktop.execute(app,mode,False,lambda:None,lambda name,**d:events.append((name,d)))
+    assert cache.read()=='fla-tuned'
     assert uploads==[b'update'+bytes([i]) for i in range(3)]
     phases=[x['phase'] for k,x in events if k=='stage' and 'phase' in x]
-    assert phases==['baseline','candidate','candidate','tuned','tuned','tuned']
+    if startup=='optimize':
+        assert phases==['baseline','candidate','candidate','tuned','tuned','tuned']
+        assert stages.count(16)==4
+    else:
+        assert not phases and stages==([16] if startup=='quick' else [])+[40]*3
     assert 'never-store-this' not in str(events) and events[-1][0]=='done'
+
+
+@pytest.mark.parametrize('answer,mode',[('','pilot'),('d','pilot_direct'),('O','pilot_optimize')])
+def test_async_launcher_choice_only_after_consent(async_lab,monkeypatch,answer,mode):
+    desktop=importlib.import_module('desktop')
+    monkeypatch.setattr(async_lab.client,'available',lambda:None)
+    calls=[]
+    monkeypatch.setattr(desktop,'execute',lambda app,selected,*args:calls.append(selected))
+    answers=iter(['n','y',answer])
+    monkeypatch.setattr('builtins.input',lambda _:next(answers))
+    async_lab.start.async_test(False)
+    assert not calls
+    async_lab.start.async_test(False)
+    async_lab.start.async_test(True)
+    assert calls==[mode,'pilot_receipt']
+
+
+def test_async_profile_binds_runtime_device_cap_and_acceleration(lab,tmp_path,monkeypatch):
+    profile=importlib.import_module('async_profile')
+    gpu=importlib.import_module('gpu_check')
+    props=SimpleNamespace(uuid='private-first-card',name='RTX5080',total_memory=16*2**30)
+    torch=SimpleNamespace(__version__='2.14',version=SimpleNamespace(cuda='13',hip=None),
+        cuda=SimpleNamespace(get_device_properties=lambda _:props,get_device_capability=lambda _:(12,0)))
+    def device():
+        return (*gpu.device_key(torch,True,'Triton 3.8'),True)
+    monkeypatch.setattr(profile,'selected_device',lambda _:device())
+    monkeypatch.setenv('SENECA_DESKTOP','1')
+    monkeypatch.setenv('SENECA_DESKTOP_CAP','14')
+    def cache():
+        return profile.ProfileCache(tmp_path,'chosen')
+    saved=cache()
+    saved.remember('fla-matched')
+    assert cache().read()=='fla-matched'
+    assert json.loads(saved.file.read_text())==dict(key=saved.key,profile='fla-matched')
+    assert 'private' not in saved.file.read_text()
+    props.uuid='another-card'
+    assert cache().read() is None
+    props.uuid='private-first-card'
+    torch.__version__='2.15'
+    assert cache().read() is None
+    torch.__version__='2.14'
+    monkeypatch.setenv('SENECA_DESKTOP_CAP','8')
+    assert cache().read() is None and cache().small
+    monkeypatch.setenv('SENECA_DESKTOP_CAP','14')
+    for bad in ['bad json','[]',json.dumps(dict(key=saved.key,profile='torch-production')),
+                json.dumps(dict(key=saved.key,profile='unknown')),json.dumps(dict(key='bad',profile='torch-lean'))]:
+        saved.file.write_text(bad)
+        assert cache().read() is None
+    saved.forget()
+    assert not saved.file.exists()
+
+
+def test_quick_torch_only_small_card_and_no_reuse_after_failure(async_lab,tmp_path,monkeypatch):
+    profile=importlib.import_module('async_profile')
+    monkeypatch.setattr(profile,'selected_device',lambda _:('a'*64,8000,False))
+    cache=profile.ProfileCache(tmp_path,'python')
+    cache.remember('fla-tuned')
+    assert cache.read() is None
+    def failed(path,n,case):
+        assert (n,case)==(16,'torch-lean')
+        return dict(status='oom')
+    with pytest.raises(profile.ProfileFailed):
+        cache.quick(tmp_path,failed,lambda:None)
+    assert cache.read() is None
+    def run(path,n,case):
+        return probe(steps=n,kernel='torch')
+    assert cache.quick(tmp_path,run,lambda:None)=='torch-lean'
+    monkeypatch.setattr(async_lab.client,'request',lambda *a,**k:
+        dict(epoch='0'*32,state='uploading',offset=0,history=[],block=0))
+    monkeypatch.setattr(async_lab.client,'history',lambda *a:None)
+    def bad_block(path,n,case,relay):
+        assert n==40 and case=='torch-lean'
+        return dict(status='oom')
+    with pytest.raises(profile.ProfileFailed):
+        async_lab.client.participate(tmp_path,'x'*43,bad_block,lambda:None,lambda *a,**kw:None,cache=cache)
+    assert cache.read() is None
+
+
+def test_direct_no_identity_and_pending_receipt_never_probe(async_lab,tmp_path,monkeypatch):
+    profile=importlib.import_module('async_profile')
+    monkeypatch.setattr(profile,'selected_device',lambda _:(None,0,False))
+    cache=profile.ProfileCache(tmp_path,'python')
+    cache.remember('torch-lean')
+    assert not cache.file.exists()
+    def forbidden(*args,**kwargs):
+        pytest.fail('unexpected GPU job')
+    assert cache.quick(tmp_path,forbidden,lambda:None,direct=True)=='torch-lean'
+    client=async_lab.client
+    ticket='k'*43
+    (client.session_dir(tmp_path,ticket)/('f'*32)).mkdir(parents=True)
+    monkeypatch.setattr(client,'request',lambda *a,**k:dict(epoch='f'*32,state='queued'))
+    monkeypatch.setattr(client,'show_receipt',lambda *a:None)
+    client.participate(tmp_path,ticket,forbidden,lambda:None,lambda *a,**k:None,cache=cache)
+    assert (tmp_path/'finished').exists()

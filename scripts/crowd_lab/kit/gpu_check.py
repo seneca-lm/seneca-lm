@@ -1,10 +1,42 @@
 """Local startup check, run in a separate process with the candidate interpreter."""
 import importlib.metadata
 import importlib.util
+import hashlib
+import json
+import os
+import platform
 import re
 import sys
 
 TORCH_ONLY = 42
+
+
+def device_key(torch, ready, detail):
+    """Hash local device and runtime details inside the selected interpreter."""
+    props = torch.cuda.get_device_properties(0)
+    identity = getattr(props, 'uuid', None)
+    if not identity or not str(identity).lower().removeprefix('gpu-').strip('0-'):
+        # ROCm sometimes exposes a zero UUID. Match the same PCI slot as the worker.
+        if not torch.version.hip:
+            raise RuntimeError('No GPU identifier available')
+        import ctypes
+        hip = ctypes.CDLL('libamdhip64.so')
+        buf = ctypes.create_string_buffer(64)
+        if hip.hipDeviceGetPCIBusId(buf, len(buf), 0) or not buf.value:
+            raise RuntimeError('No GPU address available')
+        identity = buf.value.decode('ascii')
+    fields = [platform.system(), platform.release(), sys.version, sys.prefix,
+              props.name, props.total_memory, str(identity),
+              getattr(props, 'gcnArchName', ''), torch.cuda.get_device_capability(0),
+              torch.__version__, torch.version.cuda, torch.version.hip, ready, detail]
+    for var in ('CUDA_VISIBLE_DEVICES', 'HIP_VISIBLE_DEVICES', 'ROCR_VISIBLE_DEVICES'):
+        fields.append(os.environ.get(var))
+    for package in ('bitsandbytes', 'fla-core', 'triton', 'triton-windows', 'pytorch-triton-rocm'):
+        try:
+            fields.append(importlib.metadata.version(package))
+        except importlib.metadata.PackageNotFoundError:
+            fields.append(None)
+    return hashlib.sha256(json.dumps(fields).encode()).hexdigest(), props.total_memory // 2**20
 
 
 def check_acceleration(torch):
@@ -77,6 +109,10 @@ def main(mode, key):
         if not torch.version.cuda and key.startswith('cu'):
             sys.exit('Expected CUDA PyTorch')
     ready, detail = check_acceleration(torch)
+    try:
+        print('SENECA_DEVICE', *device_key(torch, ready, detail))
+    except Exception:
+        pass  # Missing optional device metadata disables reuse, never startup.
     print('GPU:', torch.cuda.get_device_name(0), '| PyTorch', torch.__version__, '|', detail)
     return 0 if ready else TORCH_ONLY
 

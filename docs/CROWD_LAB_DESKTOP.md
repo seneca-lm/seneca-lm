@@ -9,6 +9,12 @@
 
 The desktop offers two tests. **Speed** benchmarks locally without enrollment. **Async** requires consent to share compressed model updates and the selected BF16 profile. Each test checks the runtime before offering an isolated installation. Each prompt accepts one answer bound to that request. Closing the input pipe requests cancellation. Only numeric progress and allowlisted events from lines starting with `LAB ` belong in the dashboard. The benchmark subprocess runs with the desktop user's OS permissions and receives no SENECA ticket.
 
+### Beta 4.8 startup
+
+The default desktop mode `pilot` reuses a successful device and runtime specific BF16 profile or runs one 16-microstep compatibility check. `pilot_direct` skips all benchmarks, including on first use. `pilot_optimize` compares profiles and eligible memory plans. All three send the same three 40-microstep updates under the same consent. A pending transfer always resumes from its saved packet. The selection applies only to blocks that still need computation.
+
+The Beta 4 trials schema requires a production slot. When BF16 succeeds, a new report marks the unused FP32 slot as `unavailable` at startup with zero steps and no measurements. Existing FP32 measurements remain available on resume. This has no effect on SPK3 control precision.
+
 ## Enabling Async in an isolated lab
 
 Run the coordinator and verifier on one Linux host. Set `SENECA_LAB_INBOX` to the private study directory and enable **both** `SENECA_LAB_FULL_PILOT=1` and `SENECA_LAB_REPLAY=1` on both processes. Start the coordinator first. Otherwise the desktop fails before enrollment on a missing or incompatible pilot. The verifier must run separately. No public client may claim a job or supply a verdict.

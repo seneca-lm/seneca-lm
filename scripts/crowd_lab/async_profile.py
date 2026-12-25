@@ -1,0 +1,82 @@
+"""Only the name of a working BF16 profile may survive a Lab activation."""
+from hashlib import sha256
+import json
+import math
+import os
+from pathlib import Path
+import tempfile
+
+from online import save
+from profiles import LAB, PROBES, TRIAL
+from protocol import RELEASE, REV
+from setup_env import selected_device
+from transfer import Nope
+
+
+class ProfileFailed(Nope):
+    """Local setup failed before a valid update could be uploaded."""
+
+
+class ProfileCache:
+    def __init__(self, work, exe):
+        device, memory, self.fla = selected_device(exe)
+        cap = os.getenv('SENECA_DESKTOP_CAP') if os.getenv('SENECA_DESKTOP') == '1' else None
+        self.small = memory < 15 * 1024 or (cap is not None and float(cap) < 13.13)
+        key = ['async-bf16-v1', RELEASE, REV, LAB['profile'], device, memory, self.fla, cap]
+        self.key = sha256(json.dumps(key).encode()).hexdigest() if device else None
+        self.file = work/'async-profiles'/f'{self.key}.json'
+
+    def valid(self, case):
+        return (case in PROBES and case != 'torch-production'
+                and (self.fla or case.startswith('torch-')))
+
+    def read(self):
+        if self.key:
+            try:
+                if self.file.stat().st_size <= 256:
+                    record = json.loads(self.file.read_text('ascii'))
+                    if (isinstance(record, dict) and record.get('key') == self.key
+                            and self.valid(record.get('profile'))):
+                        return record['profile']
+            except (OSError, ValueError, RecursionError):
+                pass
+
+    def remember(self, case):
+        if self.key and self.valid(case):
+            try:
+                self.file.parent.mkdir(mode=0o700, exist_ok=True)
+                save(self.file, dict(key=self.key, profile=case))
+            except OSError:
+                print('Unable to save the local Async profile.', flush=True)
+
+    def forget(self):
+        if self.key:
+            try:
+                self.file.unlink(missing_ok=True)
+            except OSError:
+                print('Unable to clear the local Async profile.', flush=True)
+
+    def quick(self, path, launch, check, *, direct=False):
+        check()
+        case = self.read()
+        if case:
+            print('Async | Reusing local BF16 profile', case, flush=True)
+            return case
+        kernel = 'fla' if self.fla else 'torch'
+        case = kernel + ('-lean' if self.small else '-tuned')
+        if direct:
+            print('Async | Starting directly with', case, flush=True)
+            return case
+        print('Async | One local compatibility check', case, flush=True)
+        path.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=path) as temp:
+            trial = launch(Path(temp), TRIAL, case)
+            check()
+        if (trial.get('status') != 'ok' or trial.get('steps') != TRIAL
+                or trial.get('kernel') != kernel or trial.get('precision') != 'bf16'
+                or not math.isfinite(trial.get('ce', math.nan))
+                or not math.isfinite(trial.get('tok_s', math.nan)) or trial['tok_s'] <= 0):
+            print('Compatibility check failed. Reopen Async and select performance optimization.', flush=True)
+            raise ProfileFailed('No working BF16 profile')
+        self.remember(case)
+        return case
