@@ -5,6 +5,7 @@ import shutil
 from pathlib import Path
 import tempfile
 import secrets
+import time
 from hashlib import sha256
 import urllib.error
 import urllib.request
@@ -13,7 +14,7 @@ from full_wire import LONG as SPEC, BASE, LIMIT, SNAP_BYTES, weight
 from online import save
 from protocol import RUN, sha
 from profiles import PROBES
-from transfer import SITE, NoRedirect, Nope
+from transfer import SITE, EnrollmentFull, NoRedirect, Nope
 
 
 def request(path, ticket=None, *, body=None, headers=None, length=None):
@@ -28,12 +29,15 @@ def request(path, ticket=None, *, body=None, headers=None, length=None):
         path='receipt'
     req = urllib.request.Request(SITE+prefix+path, data=body, headers=headers, method=method)
     try:
-        with urllib.request.build_opener(NoRedirect()).open(req, timeout=60) as reply:
+        with urllib.request.build_opener(NoRedirect()).open(req, timeout=6 if path=='receipt' else 60) as reply:
             raw = reply.read((length or 8192)+1)
             if length is None:
                 return json.loads(raw)
             if len(raw)==length:
                 return raw
+    except urllib.error.HTTPError as error:
+        if error.code in (410,429) and (path=='study' or method=='POST'):
+            raise EnrollmentFull('No more Async assignments available.') from None
     except (OSError, ValueError):
         pass
     raise Nope('Pilot unavailable, closed or interrupted')
@@ -41,8 +45,10 @@ def request(path, ticket=None, *, body=None, headers=None, length=None):
 
 def available():
     info = request('study')
-    if info.get('spec') != SPEC or info['version'] >= SPEC['versions']:
+    if info.get('spec') != SPEC:
         raise Nope('Extended Async run closed or package incompatible.')
+    if info['version'] >= SPEC['versions']:
+        raise EnrollmentFull('Extended Async run closed.')
 
 
 def history(folder, ticket, assignment, check):
@@ -118,41 +124,53 @@ class Pilot:
 
 
 
+def read_checks(ticket, *, legacy=False, count=None):
+    data=request('legacy-receipt' if legacy else 'receipt',ticket)
+    rows=data['checks']
+    if count is not None:
+        if not isinstance(rows,list) or len(rows)<count:
+            raise ValueError
+        rows=rows[:count]
+    if not isinstance(rows,list) or not 1<=len(rows)<=SPEC['turns']:
+        raise ValueError
+    counts=dict(accepted=0,rejected=0,pending=0,failed=0,delayed=0)
+    cosines=[]
+    ratios=[]
+    for i,row in enumerate(rows):
+        if row['turn']!=i:
+            raise ValueError
+        state=row['state']
+        if state in ('accepted','rejected'):
+            counts[state]+=1
+            if state=='accepted' and row['lag']>0:
+                counts['delayed']+=1
+            for name in ('controls','sparse','spk3','engram','all'):
+                metric=row['metrics'][name]
+                cosine,ratio=metric['cosine'],metric['ratio']
+                if not -1<=cosine<=1 or not 1<=ratio<=1e9:
+                    raise ValueError
+                cosines.append(cosine)
+                ratios.append(ratio)
+        elif state in ('queued','running'):
+            counts['pending']+=1
+        elif state in ('closed','failed','uploading'):
+            counts['failed']+=1
+        else:
+            raise ValueError
+    if count is not None:
+        # One letter per submitted block. Never forward receipt IDs or server text.
+        labels={'accepted':'A','rejected':'R','queued':'P','running':'P'}
+        counts['phase']=''.join(labels.get(row['state'],'F') for row in rows)
+    return dict(total=len(rows),cosine=min(cosines,default=None),
+                ratio=max(ratios,default=None),**counts)
+
+
 def show_receipt(root,event):
     try:
         ticket=(root/'session.token').read_text('ascii').strip()
         if not re.fullmatch('[A-Za-z0-9_-]{43}',ticket):
             raise ValueError
-        data=request('legacy-receipt' if root.name=='full-study' else 'receipt',ticket)
-        rows=data['checks']
-        if not isinstance(rows,list) or not 1<=len(rows)<=SPEC['turns']:
-            raise ValueError
-        counts=dict(accepted=0,rejected=0,pending=0,failed=0,delayed=0)
-        cosines=[]
-        ratios=[]
-        for i,row in enumerate(rows):
-            if row['turn']!=i:
-                raise ValueError
-            state=row['state']
-            if state in ('accepted','rejected'):
-                counts[state]+=1
-                if state=='accepted' and row['lag']>0:
-                    counts['delayed']+=1
-                for name in ('controls','sparse','spk3','engram','all'):
-                    metric=row['metrics'][name]
-                    cosine,ratio=metric['cosine'],metric['ratio']
-                    if not -1<=cosine<=1 or not 1<=ratio<=1e9:
-                        raise ValueError
-                    cosines.append(cosine)
-                    ratios.append(ratio)
-            elif state in ('queued','running'):
-                counts['pending']+=1
-            elif state in ('closed','failed','uploading'):
-                counts['failed']+=1
-            else:
-                raise ValueError
-        event('full_checks',total=len(rows),cosine=min(cosines,default=None),
-              ratio=max(ratios,default=None),**counts)
+        event('full_checks',**read_checks(ticket,legacy=root.name=='full-study'))
     except (OSError,ValueError,TypeError,KeyError,AttributeError,Nope):
         event('checks_unavailable')
 
@@ -227,7 +245,7 @@ class AsyncPlan:
         return launch(dest,SPEC['steps'],case,relay)
 
 
-def submit_turn(root,ticket,turn,launch,check,event,epoch=None,placement=None):
+def submit_turn(root,ticket,turn,launch,check,event,epoch=None,placement=None,monitor=None):
     from benchmark import calibrate
     check()
     assignment=request(f'turn/{turn}',ticket,body=b'')
@@ -246,11 +264,14 @@ def submit_turn(root,ticket,turn,launch,check,event,epoch=None,placement=None):
             best=placement.prepare(launch,check) if placement else calibrate(folder,launch)['selected']
             if not best:
                 raise Nope('No BF16 plan')
+            if monitor:
+                monitor.block(turn,best)
             event('download')
             history(folder,ticket,assignment,check)
             dest.mkdir(exist_ok=True)
             save(dest/'plan.json',dict(profile=best,block=assignment['block'],history=assignment['history'],snapshot=assignment.get('snapshot')))
             relay=Pilot(folder,assignment)
+            started=time.monotonic()
             trial=(placement.run(launch,dest,best,relay,check) if placement else
                    launch(dest,SPEC['steps'],best,relay))
             if trial['status']!='ok' or not packet.exists():
@@ -262,6 +283,8 @@ def submit_turn(root,ticket,turn,launch,check,event,epoch=None,placement=None):
             if placement and placement.cache and placement.direct:
                 # Direct has no local probe. Only remember a completed GPU block.
                 placement.cache.remember(best)
+            if monitor:
+                monitor.cache.measure(best,time.monotonic()-started)
         plan=json.loads((dest/'plan.json').read_text('ascii'))
         best=plan['profile']
         size=packet.stat().st_size
@@ -291,17 +314,27 @@ def submit_turn(root,ticket,turn,launch,check,event,epoch=None,placement=None):
     return folder
 
 
-def participate(root,ticket,launch,check,event,*,tune_memory=False,cache=None,direct=False):
-    placement=(AsyncPlan(session_dir(root,ticket),launch,check,cache=cache,optimize=tune_memory,direct=direct)
-               if tune_memory or cache is not None else None)
+def participate(root,ticket,launch,check,event,*,tune_memory=False,cache=None,direct=False,monitor=None):
+    placement=monitor.plan if monitor else None
+    if placement is None and (tune_memory or cache is not None):
+        placement=AsyncPlan(session_dir(root,ticket),launch,check,cache=cache,optimize=tune_memory,direct=direct)
+        if monitor:
+            monitor.plan=placement
     folder=None
     for turn in range(SPEC['turns']):
-        folder=submit_turn(root,ticket,turn,launch,check,event,folder.name if folder else None,placement)
+        check()
+        if monitor and monitor.stopping():
+            return False
+        folder=submit_turn(root,ticket,turn,launch,check,event,folder.name if folder else None,placement,monitor)
+        if monitor:
+            monitor.submitted(turn+1)
     for index in range(1,SPEC['versions']+1):
         (folder/f'{index}.bin').unlink(missing_ok=True)
     (folder/'snapshot.bf16').unlink(missing_ok=True)
     (root/'finished').touch()
-    show_receipt(root,event)
+    if monitor is None:
+        show_receipt(root,event)
+    return True
 
 
 def study_folder(root, start):

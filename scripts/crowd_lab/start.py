@@ -131,7 +131,23 @@ def study_folder(repeat):
 
 
 def async_status(name, **d):
-    if name=='stage' and d.get('phase') in ('tuned','fallback'):
+    if name=='session':
+        if not d.get('case'):
+            print(f"Async | Session {d['session']}",flush=True)
+        else:
+            print(f"Block {d['steps']+1}/{d['total']} | {d['case']}",flush=True)
+            if d.get('eta'):
+                print(f"Estimated GPU time left this session: ~{(d['eta']+59)//60} min (excludes transfers).",flush=True)
+    elif name=='verification':
+        print(f"Checked so far | {d['accepted']} passed, {d['pending']} pending, "
+              f"{d['rejected']} mismatched, {d['failed']} incomplete.",flush=True)
+    elif name=='finishing':
+        print('Stop requested. Any active block will finish uploading.',flush=True)
+    elif name=='paused':
+        print('Stopped at a block boundary. Reopen Async to continue.',flush=True)
+    elif name=='enrollment_limit':
+        print('No more public slots available or daily limit reached. Previous uploads are saved.',flush=True)
+    elif name=='stage' and d.get('phase') in ('tuned','fallback'):
         print('Async | '+('Tuned memory plan' if d['phase']=='tuned' else 'Retry on original plan'),flush=True)
     elif name=='submitted':
         print(f"Sent {d['steps']}/{d['total']} updates. Verification runs separately.")
@@ -151,6 +167,8 @@ def async_status(name, **d):
 
 def async_test(receipt):
     import desktop
+    import async_run
+    repeat=False
     mode='pilot_receipt' if receipt else 'pilot'
     if not WIN:
         os.umask(0o077)
@@ -162,20 +180,28 @@ def async_test(receipt):
         print('Participants can download accepted updates and derived checkpoints. No public GPU listing.')
         print('Allow 14 GiB free after setup, up to 2.1 GB initial download, then up to 11.3 GB')
         print('of verified history per run and 340 MB upload. Setup may need additional space.')
-        if input('Join this test and share the updates? [y/N] ').strip().lower() not in ('y','yes'):
+        print('REPEAT requests another session after each set of 3 uploads. Transfer limits apply')
+        print('per session. Public enrollment allows 2 new tickets per network in 24 hours.')
+        choice=input('Share updates? Y for one session, REPEAT until stopped or limited, Enter to cancel: ').strip().lower()
+        if choice not in ('y','yes','repeat'):
             return
-        print('[Enter] Quick     Use a saved profile or run one 16-microstep check.')
+        repeat=choice=='repeat'
+        print('[Q]     Quick     Use a saved profile or run one 16-microstep check.')
         print('[D]     Direct    Skip all benchmarks and start the first block.')
         print('[O]     Optimize  Compare profiles and run up to 3 extra local memory tests')
         print('                  of 32 microsteps each (up to 30 minutes each).')
-        modes={'':'pilot','q':'pilot','quick':'pilot','d':'pilot_direct','direct':'pilot_direct',
+        saved=async_run.preference(WORK)
+        label={'pilot':'Quick','pilot_direct':'Direct','pilot_optimize':'Optimize'}[saved]
+        modes={'':saved,'q':'pilot','quick':'pilot','d':'pilot_direct','direct':'pilot_direct',
                'o':'pilot_optimize','optimize':'pilot_optimize'}
         while True:
-            answer=input('Choose Quick, Direct or Optimize [Enter/D/O] ').strip().lower()
+            answer=input(f'Choose Q, D or O. Enter selects {label}. Only this choice is remembered: ').strip().lower()
             if answer in modes:
                 mode=modes[answer]
                 break
-    desktop.execute(sys.modules[__name__],mode,None,lambda:None,async_status)
+    desktop.execute(sys.modules[__name__],mode,None,lambda:None,async_status,repeat=repeat)
+    if not receipt:
+        print('Check the latest receipt with ASYNC-RESULTS.cmd or bash start.sh --async-results.')
 
 
 def main():
@@ -236,7 +262,7 @@ def main():
     repeat=sys.argv[1:]==['--repeat']
     if sys.argv[1:] and not repeat:
         raise RuntimeError('Use --tune, --live-compare, --async, --async-results, --compare, --send-comparison, --repeat, --setup, --check, --results or no arguments.')
-    print('SENECA  |  Crowd-v1.7  |  GPU study   |   Beta 4.8\n')
+    print('SENECA  |  Crowd-v1.7  |  GPU study   |   Beta 4.9\n')
     print('For a local memory test use TUNE.cmd or bash start.sh --tune.')
     print('Compare clients 4.49 and 4.52 locally with LIVE-COMPARE.cmd or bash start.sh --live-compare.')
     print('For the longer asynchronous run, use ASYNC.cmd or bash start.sh --async.')
@@ -260,7 +286,7 @@ def main():
     print('a reason code, phase and step count. No personal files, device IDs or logs.')
     print('Unused slots and raw packets expire 7 days after joining. Private by default.')
     print('This test is separate from community training.')
-    print('Beta 4.8 reuses saved Beta 4 stages. It checks FLA and Triton before testing.')
+    print('Beta 4.9 reuses saved Beta 4 stages. It checks FLA and Triton before testing.')
     print('Package downloads require separate approval. Use --setup to check without joining.')
     if input('Participate and send those test results automatically? [y/N] ').strip().lower() not in ('y','yes'):
         print('Cancelled.')

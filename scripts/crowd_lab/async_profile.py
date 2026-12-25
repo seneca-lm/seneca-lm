@@ -53,8 +53,35 @@ class ProfileCache:
         if self.key:
             try:
                 self.file.unlink(missing_ok=True)
+                self.file.with_suffix('.timing.json').unlink(missing_ok=True)
             except OSError:
                 print('Unable to clear the local Async profile.', flush=True)
+
+    def seconds(self, case):
+        """A separate local estimate for a full block on this exact configuration."""
+        if self.key and self.valid(case):
+            try:
+                path = self.file.with_suffix('.timing.json')
+                if path.stat().st_size <= 256:
+                    row = json.loads(path.read_text('ascii'))
+                    value = row['seconds']
+                    if (row['profile'] == case and row['key'] == self.key
+                            and type(value) in (float, int) and 0 < value <= 3600):
+                        return value
+            except (OSError, ValueError, KeyError, TypeError, RecursionError):
+                pass
+
+    def measure(self, case, seconds):
+        if self.key and self.valid(case) and 0 < seconds <= 3600:
+            previous = self.seconds(case)
+            if previous:
+                seconds = (previous + seconds) / 2
+            try:
+                self.file.parent.mkdir(mode=0o700, exist_ok=True)
+                save(self.file.with_suffix('.timing.json'),
+                     dict(key=self.key, profile=case, seconds=round(seconds, 3)))
+            except OSError:
+                pass
 
     def quick(self, path, launch, check, *, direct=False):
         check()

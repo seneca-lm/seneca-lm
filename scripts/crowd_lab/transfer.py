@@ -32,6 +32,10 @@ class Nope(RuntimeError):
     pass
 
 
+class EnrollmentFull(Nope):
+    """Public enrollment or the network's daily allowance has been reached."""
+
+
 def call(action, ticket=None, data=None, extra=None):
     headers = {'User-Agent':'SENECA-Lab/1.0', 'X-Seneca-Study':RUN, 'Cache-Control':'no-store'}
     if ticket:
@@ -44,8 +48,10 @@ def call(action, ticket=None, data=None, extra=None):
         with urllib.request.build_opener(NoRedirect()).open(req, timeout=100) as f:
             reply=json.loads(f.read(4096))
     except urllib.error.HTTPError as error:
+        if error.code==429 and action=='join':
+            raise EnrollmentFull('No enrollment slot available. Please try again later.') from None
         if error.code==429:
-            raise Nope('No enrollment slot available. Please try again later.') from None
+            raise Nope('Request limit reached. Please try again later.') from None
         if error.code in (401,403):
             raise Nope('Access declined or expired. Check the study page.') from None
         if error.code in (400,404,413,422):
