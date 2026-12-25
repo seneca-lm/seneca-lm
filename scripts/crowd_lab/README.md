@@ -1,4 +1,4 @@
-# SENECA Lab beta 4.8
+# SENECA Lab beta 4.9
 
 Compare Crowd-v1.7 GPU settings, contribute three short asynchronous updates and run a fixed cross-check against a Radeon AI PRO R9700. The whole session runs separately from community training.
 
@@ -23,15 +23,21 @@ Selection requires at least 3% faster throughput, a faster median window, compar
 
 ## Extended Async run
 
-Choose a startup mode after consenting to share the three Async updates.
+Enter **Y** for one session or **REPEAT** to request another session after each set of three uploads. Press Enter to cancel. Transfer allowances apply per session. A public network can obtain up to two new tickets in 24 hours. An unfinished ticket can resume. Repeat stops at a limit, on error or when you stop it.
 
-* **Quick (Enter)** reuses a saved BF16 profile. If none matches, one local 16-microstep check runs first.
+During Async, type **S** and press Enter to finish uploading the current block and stop before the next one. Ctrl+C cancels immediately and can discard work. In CrowdGPT, use **Stop after this block** or **Cancel now**. The app's monthly time limit still applies.
+
+Check results update during the run. Pending means the verifier has yet to decide. Use the receipt option later for the latest session. Once a block has completed on this GPU and profile, the next block shows an approximate remaining compute time for this session. Downloads, uploads and verification are extra.
+
+Enter selects the last startup mode you chose on this installation, initially Quick. Each run asks again for upload and repeat permission.
+
+* **Quick (Q)** reuses a saved BF16 profile. If none matches, one local 16-microstep check runs first.
 * **Direct (D)** skips every benchmark, even on the first run. It uses a matching saved profile or a BF16 default based on available acceleration and GPU memory. The first 40-microstep block is real work. If it fails, try Optimize.
 * **Optimize (O)** compares BF16 profiles and, if another plan fits, runs up to three extra local tests of 32 microsteps each (up to 30 minutes per test). These local probes count towards the app's time allowance and never produce uploads.
 
 All three modes check dependencies, verify the input files and require native BF16. On a matching setup, Quick and Direct can reuse a successful local profile from Speed, a fresh study calibration or Async. A new GPU, runtime, package version or VRAM cap can require a new check. The local cache contains a hash and an allowed BF16 profile name. The raw device ID, model updates and temporary memory plans stay out of it. If the device cannot be identified, reuse is disabled.
 
-With Optimize the three blocks share the winning settings for this session. A placement failure starts that block over in a fresh process with the original profile, identical starting weights and input order. Later blocks keep that profile. Resuming an interrupted assignment keeps saved packets and drops the device-specific optimization. Stopping or reaching the time limit does not trigger a retry.
+With Optimize the blocks share the winning settings until the launcher exits. A placement failure starts that block over in a fresh process with the original profile, identical starting weights and input order. Later blocks keep that profile. Resuming an interrupted assignment keeps saved packets and drops the device-specific optimization. Stopping or reaching the time limit does not trigger a retry.
 
 The verifier repeats each 40-microstep block independently with its own memory plan. The server still checks the full SPK3 and Q4 update. The request format and acceptance thresholds are unchanged. Only the original profile and update go to SENECA. Device matching keys and probe diagnostics stay local.
 
@@ -67,7 +73,7 @@ To repeat a completed study on the same PC, open the extracted folder in a termi
 
 You need a native BF16 GPU and a compatible driver. Allow 6 GiB free for the test with an existing GPU PyTorch environment such as CrowdGPT Full. SENECA checks for bitsandbytes AdamW8bit, fla-core 0.6.2 and Triton 3.3.0 or later (3.7.1 on Blackwell). It checks the Gated DeltaNet import and prefers a compatible installation even when it finds Torch alone first. If setup is unavailable or fails, a working Torch environment can still run the study. The short benchmarks measure which kernel works best.
 
-Beta 4.8 resumes the same Beta 4 study, including verified model files, saved stages and upload receipts. A saved benchmark profile stays fixed for that run. If you already finished, no new study run is needed. Press Ctrl+C to stop. Use `START.cmd --results` or `bash start.sh --results` to see saved results offline. The `--check` option verifies packaged files without network or GPU work.
+Beta 4.9 resumes the same Beta 4 study, including verified model files, saved stages and upload receipts. A saved benchmark profile stays fixed for that run. If you already finished, no new study run is needed. Press Ctrl+C to stop. Use `START.cmd --results` or `bash start.sh --results` to see saved results offline. The `--check` option verifies packaged files without network or GPU work.
 
 ## Optional CrowdGPT desktop entry
 

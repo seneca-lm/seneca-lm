@@ -18,7 +18,7 @@ def lab(monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT))
     names=('placement_test','tune','protocol','profiles','telemetry','session','benchmark','online',
            'live_view','study','transfer','setup_env','start','full_client','desktop','full_wire','full_gpu',
-           'async_profile')
+           'async_profile','async_run')
     previous={k:sys.modules.pop(k) for k in names if k in sys.modules}
     try:
         yield SimpleNamespace(**{k:importlib.import_module(k) for k in names[:4]+('telemetry','benchmark','start')})
@@ -337,34 +337,42 @@ def test_async_skips_unnecessary_comparison_on_tight_budget(async_lab,tmp_path,m
     assert plan.choice is None
 
 
-@pytest.mark.parametrize('startup',['quick','cached','direct','optimize'])
+@pytest.mark.parametrize('startup',['quick','cached','direct','optimize','pause','repeat'])
 def test_desktop_pilot_runs_private_probes_then_only_uploads_the_three_full_packets(
         async_lab,tmp_path,monkeypatch,startup):
     from contextlib import nullcontext
+    import threading
     desktop=importlib.import_module('desktop')
     client=async_lab.client
     monkeypatch.setattr(desktop.shutil,'disk_usage',lambda _:SimpleNamespace(free=16*2**30))
     monkeypatch.setattr(client,'BASE',1)
     ticket='k'*43
+    other='j'*43
+    stop=threading.Event()
+    tickets=iter([ticket,other,None])
     uploads=[]
     events=[]
     profile=importlib.import_module('async_profile')
     monkeypatch.setattr(profile,'selected_device',lambda exe:('a'*64,16384,True))
     cache=profile.ProfileCache(tmp_path,'python')
+    cache.measure('fla-tuned',70)
     if startup in ('cached','optimize'):
         cache.remember('fla-tuned')
     stages=[]
     def request(path,auth=None,*,body=None,headers=None,**kwargs):
         if path=='study':
             return dict(version=0,spec=client.SPEC)
-        assert auth==ticket
+        assert auth in (ticket,other)
+        index=len(uploads)-(3 if auth==other else 0)
         if path=='receipt':
             return dict(checks=[dict(turn=i,state='queued') for i in range(3)])
         if body==b'':
-            assert path=='turn/'+str(len(uploads))
+            if startup=='pause' and path=='turn/0' and index==1:
+                return dict(epoch='0'*32,state='queued')
+            assert path=='turn/'+str(index)
             return dict(epoch='0'*32,block=len(uploads),state='uploading',base=0,history=[],
                         offset=0,sha=None,profile=None)
-        assert path==f'turn/{len(uploads)}/0'
+        assert path==f'turn/{index}/0'
         assert headers['X-Seneca-Profile']=='fla-tuned'
         assert 'PAIR' not in str(headers) and 'never-store-this' not in str(headers)
         uploads.append(body)
@@ -387,34 +395,60 @@ def test_desktop_pilot_runs_private_probes_then_only_uploads_the_three_full_pack
         else:
             assert tuning is None and extra is None
         assert relay.assignment['block']==len(uploads)
+        if startup=='pause' and not uploads:
+            stop.set()
+            check()
         (dest/'packet.bin').write_bytes(b'update'+bytes([len(uploads)]))
         return probe(steps=40)
     def reserve(path):
-        (path/'session.token').write_text(ticket)
-        return ticket,{}
+        if (path/'session.token').exists():
+            return (path/'session.token').read_text(),{}
+        current=next(tickets)
+        if current is None:
+            raise importlib.import_module('transfer').EnrollmentFull()
+        (path/'session.token').write_text(current)
+        return current,{}
     app=SimpleNamespace(FOLDER=tmp_path,WORK=tmp_path,locked=nullcontext,
         choose=lambda *a,**k:'python',reserve=reserve,invoke=invoke,prepare_windows=lambda _:None,
         verify_windows=lambda _:None,verify=lambda _:None,checkpoint=lambda:tmp_path,
         call=lambda _:dict(assignment=desktop.PLAN,beta4=desktop.LAB))
     mode={'optimize':'pilot_optimize','direct':'pilot_direct'}.get(startup,'pilot')
-    desktop.execute(app,mode,False,lambda:None,lambda name,**d:events.append((name,d)))
+    def run():
+        desktop.execute(app,mode,False,lambda:None,lambda name,**d:events.append((name,d)),
+                        stop=stop,repeat=startup=='repeat')
+    run()
+    folder=tmp_path/'full-long'
+    if startup=='pause':
+        assert events[-1][0]=='paused' and len(uploads)==1
+        assert not (folder/'finished').exists()
+        assert [k for k,_ in events].count('finishing')==1
+        stop.clear()
+        run()
+    total=6 if startup=='repeat' else 3
+    assert (folder/'finished').exists()
+    assert (folder/'session.token').read_text()==(other if total==6 else ticket)
+    assert ticket not in str(events) and other not in str(events)
+    assert [d['phase'] for k,d in events if k=='verification'][-1]=='P'*total
+    assert [d['eta'] for k,d in events if k=='session' and d.get('case')][0]==210
     assert cache.read()=='fla-tuned'
-    assert uploads==[b'update'+bytes([i]) for i in range(3)]
+    assert uploads==[b'update'+bytes([i]) for i in range(total)]
     phases=[x['phase'] for k,x in events if k=='stage' and 'phase' in x]
     if startup=='optimize':
         assert phases==['baseline','candidate','candidate','tuned','tuned','tuned']
         assert stages.count(16)==4
     else:
-        assert not phases and stages==([16] if startup=='quick' else [])+[40]*3
-    assert 'never-store-this' not in str(events) and events[-1][0]=='done'
+        assert not phases and stages==([16] if startup in ('quick','pause','repeat') else [])+[40]*total
+    assert 'never-store-this' not in str(events)
+    assert events[-1][0]==('enrollment_limit' if startup=='repeat' else 'done')
 
 
 @pytest.mark.parametrize('answer,mode',[('','pilot'),('d','pilot_direct'),('O','pilot_optimize')])
-def test_async_launcher_choice_only_after_consent(async_lab,monkeypatch,answer,mode):
+def test_async_launcher_choice_only_after_consent(async_lab,monkeypatch,answer,mode,tmp_path):
+    monkeypatch.setattr(async_lab.start,'WORK',tmp_path)
     desktop=importlib.import_module('desktop')
     monkeypatch.setattr(async_lab.client,'available',lambda:None)
     calls=[]
-    monkeypatch.setattr(desktop,'execute',lambda app,selected,*args:calls.append(selected))
+    monkeypatch.setattr(desktop,'execute',lambda app,selected,*args,**kw:calls.append(selected))
     answers=iter(['n','y',answer])
     monkeypatch.setattr('builtins.input',lambda _:next(answers))
     async_lab.start.async_test(False)
@@ -439,10 +473,14 @@ def test_async_profile_binds_runtime_device_cap_and_acceleration(lab,tmp_path,mo
         return profile.ProfileCache(tmp_path,'chosen')
     saved=cache()
     saved.remember('fla-matched')
+    saved.measure('fla-matched',100)
+    saved.measure('fla-matched',80)
+    assert cache().seconds('fla-matched')==90 and cache().seconds('fla-tuned') is None
     assert cache().read()=='fla-matched'
     assert json.loads(saved.file.read_text())==dict(key=saved.key,profile='fla-matched')
     assert 'private' not in saved.file.read_text()
     props.uuid='another-card'
+    assert cache().seconds('fla-matched') is None
     assert cache().read() is None
     props.uuid='private-first-card'
     torch.__version__='2.15'
@@ -456,6 +494,7 @@ def test_async_profile_binds_runtime_device_cap_and_acceleration(lab,tmp_path,mo
         saved.file.write_text(bad)
         assert cache().read() is None
     saved.forget()
+    assert saved.seconds('fla-matched') is None
     assert not saved.file.exists()
 
 
@@ -501,3 +540,90 @@ def test_direct_no_identity_and_pending_receipt_never_probe(async_lab,tmp_path,m
     monkeypatch.setattr(client,'show_receipt',lambda *a:None)
     client.participate(tmp_path,ticket,forbidden,lambda:None,lambda *a,**k:None,cache=cache)
     assert (tmp_path/'finished').exists()
+
+
+def test_async_repeats_only_by_fresh_consent(async_lab,tmp_path,monkeypatch):
+    core=importlib.import_module('async_run')
+    desktop=importlib.import_module('desktop')
+    monkeypatch.setattr(async_lab.start,'WORK',tmp_path)
+    monkeypatch.setattr(async_lab.client,'available',lambda:None)
+    assert core.preference(tmp_path)=='pilot'
+    core.remember(tmp_path,'pilot_direct')
+    calls=[]
+    monkeypatch.setattr(desktop,'execute',lambda app,mode,*a,**kw:calls.append((mode,kw['repeat'])))
+    answers=iter(['repeat','','','y',''])
+    monkeypatch.setattr('builtins.input',lambda _:next(answers))
+    for _ in range(3):
+        async_lab.start.async_test(False)
+    assert calls==[('pilot_direct',True),('pilot_direct',False)]
+    (tmp_path/'async-start.json').write_text('"repeat-v1"')
+    assert core.preference(tmp_path)=='pilot'
+    with pytest.raises(SystemExit):
+        desktop.main(None,['speed','existing','repeat-v1'])
+
+
+def test_finish_signal_does_not_replace_setup_or_cancel(async_lab,monkeypatch):
+    import queue
+    import threading
+    desktop=importlib.import_module('desktop')
+    cancel,stop=threading.Event(),threading.Event()
+    replies=queue.Queue()
+    def read():
+        yield b'y'
+        yield b's'
+        assert stop.is_set() and not cancel.is_set()
+        yield b''
+    stream=read()
+    monkeypatch.setattr(desktop,'os',SimpleNamespace(read=lambda *a:next(stream)))
+    desktop.watch_parent(cancel,replies,stop)
+    assert replies.get_nowait()==b'y' and replies.empty() and cancel.is_set()
+
+
+@pytest.mark.parametrize('code',[410,429])
+def test_closed_study_never_retries_or_mistakes_transfer_failure_for_quota(async_lab,monkeypatch,code):
+    import urllib.error
+    transfer=importlib.import_module('transfer')
+    def deny(req,timeout):
+        raise urllib.error.HTTPError(req.full_url,code,'closed',{},None)
+    monkeypatch.setattr(transfer.urllib.request,'build_opener',lambda *a:SimpleNamespace(open=deny))
+    with pytest.raises(transfer.EnrollmentFull):
+        async_lab.client.request('turn/1','ticket',body=b'')
+    with pytest.raises(transfer.Nope) as failed:
+        async_lab.client.request('turn/1/0','ticket',body=b'update')
+    assert not isinstance(failed.value,transfer.EnrollmentFull)
+    if code==429:
+        with pytest.raises(transfer.EnrollmentFull):
+            transfer.call('join',data=b'')
+
+
+def test_async_verification_preserves_newer_pending_blocks(async_lab,monkeypatch):
+    from concurrent.futures import Future
+    import threading
+    core=importlib.import_module('async_run')
+    events=[]
+    futures=[]
+    def submit(*a,**kw):
+        futures.append(Future())
+        return futures[-1]
+    watch=core.Monitor(None,lambda kind,**data:events.append((kind,data)),
+                       threading.Event(),SimpleNamespace(submit=submit))
+    watch.begin('private-ticket')
+    watch.submitted(1)
+    watch.submitted(2)
+    assert events[-1][1]['phase']=='PP' and len(futures)==1
+    futures[0].set_result({'phase':'A'})
+    watch.tick()
+    assert events[-1][1]['phase']=='AP'
+    futures[1].set_exception(OSError())
+    watch.finish()
+    assert events[-1][0]=='checks_unavailable' and watch.last=='AP'
+    assert 'private-ticket' not in str(events)
+    rows=[dict(turn=0,state='accepted',lag=0,metrics={n:dict(cosine=.97,ratio=1.1)
+          for n in ('controls','sparse','spk3','engram','all')}),
+          dict(turn=1,state='running'),dict(turn=2,state='failed')]
+    monkeypatch.setattr(async_lab.client,'request',lambda *a:dict(checks=rows))
+    assert async_lab.client.read_checks('key',count=2)['phase']=='AP'
+    assert async_lab.client.read_checks('key',count=3)['phase']=='APF'
+    rows[0]['turn']=1
+    with pytest.raises(ValueError):
+        async_lab.client.read_checks('key',count=2)

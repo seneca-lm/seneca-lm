@@ -2,12 +2,18 @@
 
 ## Running a review build
 
-1. Use a checkout of CrowdGPT that contains commit `9cea61090176e93e5b2a607641066f00fa8f1bdc`. The builder reads Git objects at this revision and ignores local changes in that checkout.
+1. Use a checkout of CrowdGPT that contains commits `9cea61090176e93e5b2a607641066f00fa8f1bdc` and `e62d20b855ba35912f7ee8bc8c6b02a2c9ead00a`. The builder reads Git objects at these revisions and ignores local changes in that checkout.
 2. Run `python scripts/crowd_lab/build_release.py ../CrowdGPT SENECA-Lab.zip` in the SENECA repository. Extract to a clean directory and run `python -I -B SENECA-Lab/start.py --check`. The check needs neither a GPU nor an account.
-3. Review the entire ZIP and compare its SHA-256 with the pin in the companion CrowdGPT desktop change. The public Beta 4.2 ZIP is standalone only and lacks the desktop entry point. Keep it unchanged. Publish the exact reviewed bytes as `SENECA-Lab.zip` under `lab-v1.0.0-beta.4.3` after approval. Verify the public download against the client pin before releasing CrowdGPT. If the hash changes, review the new artifact and update the pin before signing CrowdGPT. Keep the existing standalone release available.
+3. Review the entire ZIP and compare its SHA-256 with the pin in the companion CrowdGPT desktop change. The public Beta 4.2 ZIP is standalone only and lacks the desktop entry point. Keep it unchanged. Publish the exact reviewed bytes as `SENECA-Lab.zip` under `lab-v1.0.0-beta.4.9` after approval. Verify the public download against the client pin before releasing CrowdGPT. If the hash changes, review the new artifact and update the pin before signing CrowdGPT. Keep the existing standalone release available.
 4. For a local desktop check before publication, copy the verified ZIP to `~/.cache/crowdgpt-lab/<sha256>.zip` with the exact lower-case digest as the filename. The desktop rechecks it on every launch. Never bypass verification.
 
 The desktop offers two tests. **Speed** benchmarks locally without enrollment. **Async** requires consent to share compressed model updates and the selected BF16 profile. Each test checks the runtime before offering an isolated installation. Each prompt accepts one answer bound to that request. Closing the input pipe requests cancellation. Only numeric progress and allowlisted events from lines starting with `LAB ` belong in the dashboard. The benchmark subprocess runs with the desktop user's OS permissions and receives no SENECA ticket.
+
+### Beta 4.9 sessions
+
+One explicit launch covers one session by default. Only the three pilot modes accept `repeat-v1` in place of `consent-v1`. Repetition stays inside the foreground process and the original budget. Each new ticket requires free capacity and is subject to the existing enrollment limit. A denied join preserves the previous receipt. A completed ticket is archived only after a new one is issued.
+
+The parent sends `s` over the open input pipe for a graceful stop. The current block can finish and upload. The next launch can resume unfinished tickets. EOF still cancels immediately. Only the startup mode is remembered. The GPU profile and smoothed block time stay local. The launcher polls pending receipts during work and emits only validated counts and block states (`A` accepted, `P` pending, `R` rejected, `F` incomplete). It never waits for a decision before starting the next block.
 
 ### Beta 4.8 startup
 

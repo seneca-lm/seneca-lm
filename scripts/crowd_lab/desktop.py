@@ -13,7 +13,7 @@ from pathlib import Path
 from benchmark import run
 from profiles import LAB
 from study import PLAN
-from transfer import Nope
+from transfer import EnrollmentFull, Nope
 
 MODES = ('speed', 'controls', 'reference', 'all', 'pilot', 'pilot_direct', 'pilot_optimize')
 
@@ -22,13 +22,18 @@ def event(name, **fields):
     print('LAB ' + json.dumps(dict(event=name, **fields), allow_nan=False), flush=True)
 
 
-def watch_parent(cancel, replies=None):
-    # One optional setup answer. EOF always cancels, including after an answer.
+def watch_parent(cancel, replies=None, stop=None):
+    # Finish requests are independent of the one-shot setup choice. EOF always cancels.
     try:
-        choice = os.read(0, 1)
-        if replies is not None and choice in (b'y', b'n'):
-            replies.put(choice)
-            os.read(0, 1)
+        while True:
+            choice = os.read(0, 1)
+            if replies is not None and choice in (b'y', b'n'):
+                replies.put(choice)
+                replies = None
+            elif stop is not None and choice == b's':
+                stop.set()
+            else:
+                break
     finally:
         cancel.set()
 
@@ -72,12 +77,13 @@ def show_checks(app, root):
         event('checks_unavailable')
 
 
-def execute(app, mode, install, check, display=None):
+def execute(app, mode, install, check, display=None, *, repeat=False, stop=None):
     notify = display or event
-    optimize = mode == 'pilot_optimize'
-    direct = mode == 'pilot_direct'
-    if optimize or direct:
+    startup = mode
+    if mode in ('pilot_optimize','pilot_direct'):
         mode = 'pilot'
+    if repeat and mode!='pilot':
+        raise ValueError('Continuous mode requires Async')
     root = app.FOLDER
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     with app.locked():
@@ -123,7 +129,7 @@ def execute(app, mode, install, check, display=None):
         app.verify(data)
         check()
 
-        def launch(dest, n, case, relay=None, *, tuning=None, extra=None, retry=False):
+        def launch(dest, n, case, relay=None, *, tuning=None, extra=None, retry=False, progress_check=None):
             check()
             detail={}
             options={}
@@ -135,7 +141,7 @@ def execute(app, mode, install, check, display=None):
                 detail['phase']='fallback'
             notify('stage', case=case, total=n, **detail)
             value = app.invoke(exe, data, dest, app.WORK/'cache', n,
-                               check=check, case=case, relay=relay, **options)
+                               check=progress_check or check, case=case, relay=relay, **options)
             check()
             if isinstance(value, dict) and value.get('status') == 'ok':
                 notify('result', case=case, speed=value['tok_s'], loss=value['ce'],
@@ -166,18 +172,17 @@ def execute(app, mode, install, check, display=None):
                 root.rename(prev)
                 root.mkdir(mode=0o700)
                 (Path(temp)/'session.token').replace(root/'session.token')
-        elif mode=='pilot':
-            from full_client import reserve
-            ticket, reply = reserve(app,root)
+        elif mode == 'pilot':
+            import async_run
+            from async_profile import ProfileCache
+            if stop is None:
+                stop = threading.Event()
+                if display is getattr(app,'async_status',None) and display is not None:
+                    async_run.terminal_stop(stop)
+            async_run.run(app,root,launch,check,notify,ProfileCache(app.WORK,exe),startup,repeat,stop)
+            return
         else:
             ticket, reply = app.reserve(root)
-        if mode == 'pilot':
-            from async_profile import ProfileCache
-            from full_client import participate
-            participate(root, ticket, launch, check, notify, tune_memory=optimize,
-                        cache=ProfileCache(app.WORK, exe), direct=direct)
-            notify('done')
-            return
         if reply['state'] == 'invalid':
             raise Nope('Invalid submission')
         if reply['state'] == 'waiting' and not (root/'failure.json').exists():
@@ -208,14 +213,16 @@ def execute(app, mode, install, check, display=None):
 def main(app, args):
     from async_profile import ProfileFailed
     if (len(args) != 3 or args[0] not in (*MODES,'receipt','pilot_receipt') or args[1] not in ('existing','install','ask')
-            or args[2] != 'consent-v1'):
+            or (args[2] != 'consent-v1' and not (args[2]=='repeat-v1' and
+                args[0] in ('pilot','pilot_direct','pilot_optimize')))):
         raise SystemExit(2)
     if os.name != 'nt':
         os.umask(0o077)
     os.environ['SENECA_DESKTOP'] = '1'
     cancel = threading.Event()
+    stop = threading.Event()
     replies = queue.Queue()
-    threading.Thread(target=watch_parent, args=(cancel,replies), daemon=True).start()
+    threading.Thread(target=watch_parent, args=(cancel,replies,stop), daemon=True).start()
 
     def check():
         if cancel.is_set():
@@ -226,12 +233,15 @@ def main(app, args):
         if args[1]=='ask':
             def install(fallback, minimum):
                 return ask(replies,check,fallback,minimum)
-        execute(app, args[0], install, check)
+        execute(app, args[0], install, check, repeat=args[2]=='repeat-v1',stop=stop)
     except InterruptedError:
         event('cancelled')
         sys.exit(2)
     except ProfileFailed:
         event('profile_failed')
+        sys.exit(3)
+    except EnrollmentFull:
+        event('enrollment_limit')
         sys.exit(3)
     except Nope:
         event('unavailable')
