@@ -10,10 +10,11 @@ import shutil
 import sqlite3
 import tempfile
 import time
+import threading
 
 from fastapi import APIRouter, HTTPException, Request, Response
 
-from seneca.full_wire import SPEC, BASE, LIMIT, decode
+from seneca.full_wire import SPEC, LONG, SNAP_BYTES, BASE, LIMIT, decode
 from seneca.coordinator.lab_intake import digest
 from seneca.coordinator.lab_async import PROBES
 from seneca.coordinator.lab_replay import ATTEMPTS, LEASE
@@ -22,11 +23,15 @@ from seneca.coordinator.lab_compare import compare
 
 class Journal:
     """Immutable prefix + ordered accepted deltas define a version. No model in server RAM."""
-    def __init__(self, inbox):
+    def __init__(self, inbox, *, long=False, cohort=0):
+        self.spec = LONG if long else SPEC
+        self.long = long
         self.inbox = inbox
         # Never import automatically accepted versions from the earlier pilot.
-        self.path = inbox.home / 'full-v2.sqlite3'
+        self.path = inbox.home / ('full-v3.sqlite3' if long else legacy_name(cohort))
         with self.write() as db:
+            if long:
+                db.execute("CREATE TABLE IF NOT EXISTS snapshots(version INTEGER PRIMARY KEY, sha TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS pilot(started INTEGER)")
             db.execute("CREATE TABLE IF NOT EXISTS epoch(id INTEGER PRIMARY KEY, token TEXT)")
             db.execute("INSERT OR IGNORE INTO epoch VALUES(1,?)", (secrets.token_hex(16),))
@@ -61,7 +66,7 @@ class Journal:
 
     def check_open(self, db):
         row = db.execute("SELECT started FROM pilot").fetchone()
-        if row and time.time() >= row[0] + SPEC['lifetime']:
+        if row and time.time() >= row[0] + self.spec['lifetime']:
             raise HTTPException(410, 'Pilot closed')
 
     @staticmethod
@@ -71,16 +76,27 @@ class Journal:
     def available(self):
         with self.write() as db:
             self.check_open(db)
-            return dict(spec=SPEC, version=self.head(db))
+            return dict(spec=self.spec, version=self.head(db))
 
-    @staticmethod
-    def history(db,base):
+    def snapshot(self,db,base):
+        if not self.long:
+            return None
+        version = base - base % LONG['interval']
+        if not version:
+            return None
+        row = db.execute("SELECT sha FROM snapshots WHERE version=?", (version,)).fetchone()
+        if not row:
+            raise HTTPException(503, 'Preparing next verified snapshot')
+        return dict(version=version, sha=row[0], size=SNAP_BYTES)
+
+    def history(self,db,base):
+        snap = self.snapshot(db,base)
+        start = snap['version'] if snap else 0
         return [dict(version=x['version'], lag=x['version']-1-x['base'], sha=x['sha'], size=x['size'])
-                for x in db.execute('SELECT * FROM turns WHERE version<=? ORDER BY version',(base,))]
+                for x in db.execute('SELECT * FROM turns WHERE version>? AND version<=? ORDER BY version',(start,base))]
 
     def receipt(self,key):
         with self.write() as db:
-            self.check_open(db)
             expire(db,time.time())
             checks=[]
             for row in db.execute('SELECT * FROM turns WHERE client=? ORDER BY turn',(key,)):
@@ -90,40 +106,47 @@ class Journal:
             return dict(epoch=self.epoch,checks=checks)
 
     def assign(self, key, turn):
-        if not 0 <= turn < SPEC['turns']:
+        if not 0 <= turn < self.spec['turns']:
             raise HTTPException(400, 'Unknown turn')
         with self.write() as db:
             self.check_open(db)
             r = db.execute('SELECT * FROM turns WHERE client=? AND turn=?',(key,turn)).fetchone()
             version = self.head(db)
             if not r:
-                if version >= SPEC['versions']:
+                if version >= self.spec['versions']:
                     raise HTTPException(410, 'Pilot complete')
                 # The next assignment can use the current *verified* prefix as
                 # soon as the previous upload completes, even during a replay.
                 if turn and not db.execute("SELECT 1 FROM turns WHERE client=? AND turn=? AND state!='uploading'",
                                           (key,turn-1)).fetchone():
                     raise HTTPException(409, 'Finish previous turn first')
-                if db.execute('SELECT count(*) FROM turns').fetchone()[0] >= 24:
+                if db.execute('SELECT count(*) FROM turns').fetchone()[0] >= self.spec.get('assignments',24):
                     raise HTTPException(429, 'No more pilot assignments')
                 if shutil.disk_usage(self.path.parent).free < 4*1024**3:
                     raise HTTPException(503, 'Pilot storage low')
                 if not db.execute('SELECT 1 FROM pilot').fetchone():
                     db.execute('INSERT INTO pilot VALUES(?)',(int(time.time()),))
+                if self.long:
+                    # Remain available while the worker is preparing a checkpoint.
+                    saved = db.execute("SELECT COALESCE(MAX(version),0) FROM snapshots").fetchone()[0]
+                    version = min(version, saved + LONG['interval'] - 1)
                 db.execute('INSERT INTO turns(client,turn,base) VALUES(?,?,?)',(key,turn,version))
                 r = db.execute('SELECT * FROM turns WHERE client=? AND turn=?',(key,turn)).fetchone()
-            if r['state']=='uploading' and version >= SPEC['versions']:
+            if r['state']=='uploading' and version >= self.spec['versions']:
                 raise HTTPException(410, 'Pilot complete')
             history = self.history(db,r['base'])
-            return dict(epoch=self.epoch, base=r['base'], block=r['id']-1, history=history, offset=r['pos'],
+            return dict(epoch=self.epoch, base=r['base'], block=r['id']-1, history=history,
+                        snapshot=self.snapshot(db,r['base']), offset=r['pos'],
                         accepted=r['version'], sha=r['sha'],state=r['state'],profile=r['profile'])
 
     def get(self, key, version, pos):
-        if not (1 <= version <= SPEC['versions'] and 0 <= pos < LIMIT and pos % SPEC['part'] == 0):
+        if not (1 <= version <= self.spec['versions'] and 0 <= pos < LIMIT and pos % self.spec['part'] == 0):
             raise HTTPException(400, 'Unknown part')
         with self.write() as db:
             self.check_open(db)
-            if not db.execute('SELECT 1 FROM turns WHERE client=? AND base>=?',(key,version)).fetchone():
+            upper = version-version%LONG['interval']+LONG['interval'] if self.long else SPEC['versions']
+            if (self.long and version % LONG['interval']==0) or not db.execute(
+                    'SELECT 1 FROM turns WHERE client=? AND base>=? AND base<?',(key,version,upper)).fetchone():
                 raise HTTPException(403, 'Outside assigned history')
             row = db.execute('SELECT data FROM turns JOIN parts USING(id) WHERE version=? AND parts.pos=?',
                              (version,pos)).fetchone()
@@ -131,10 +154,27 @@ class Journal:
                 raise HTTPException(404, 'Part unavailable')
             return row[0]
 
+    def snap_path(self,version):
+        return self.path.parent / f'async-{version}.bf16'
+
+    def get_snapshot(self,key,version,pos):
+        if (not self.long or not 1 <= version < LONG['versions'] or version % LONG['interval']
+                or not 0 <= pos < SNAP_BYTES or pos % LONG['part']):
+            raise HTTPException(400,'Bad snapshot range')
+        with self.write() as db:
+            self.check_open(db)
+            allowed = db.execute('SELECT 1 FROM turns WHERE client=? AND base>=? AND base<?',
+                                 (key,version,version+LONG['interval'])).fetchone()
+            if not allowed or not db.execute('SELECT 1 FROM snapshots WHERE version=?',(version,)).fetchone():
+                raise HTTPException(403,'Outside assigned history')
+        with self.snap_path(version).open('rb') as f:
+            f.seek(pos)
+            return f.read(LONG['part'])
+
     def append(self, key, turn, pos, size, sha, data, profile):
-        if (profile not in PROBES or profile=='torch-production' or pos%SPEC['part'] or
-                not 0 <= turn < SPEC['turns'] or not BASE < size <= LIMIT or (size-BASE)%268 or not 0 <= pos < size or
-                len(data) != min(size-pos,SPEC['part']) or not re.fullmatch('[a-f0-9]{64}',sha)):
+        if (profile not in PROBES or profile=='torch-production' or pos%self.spec['part'] or
+                not 0 <= turn < self.spec['turns'] or not BASE < size <= LIMIT or (size-BASE)%268 or not 0 <= pos < size or
+                len(data) != min(size-pos,self.spec['part']) or not re.fullmatch('[a-f0-9]{64}',sha)):
             raise HTTPException(400, 'Bad part')
         with self.write() as db:
             self.check_open(db)
@@ -144,7 +184,7 @@ class Journal:
             if r['state']!='uploading':
                 return dict(accepted=r['version'], offset=size,state=r['state'])
             head = self.head(db)
-            if head >= SPEC['versions']:
+            if head >= self.spec['versions']:
                 raise HTTPException(410, 'Pilot complete')
             if pos != r['pos']:
                 raise HTTPException(409, 'Resume at the saved offset')
@@ -205,6 +245,7 @@ def claim(journal):
             db.execute("""UPDATE turns SET state='running',owner=?,until=?,attempts=attempts+1
                           WHERE id=?""",(owner,time.time()+LEASE,r['id']))
             return dict(owner=owner,block=r['id']-1,case=r['profile'],base=r['base'],
+                        snapshot=journal.snapshot(db,r['base']),steps=journal.spec['steps'],
                         history=journal.history(db,r['base']),sha=r['sha'],size=r['size'])
 
 
@@ -243,46 +284,111 @@ def finish(journal,job,replay=None):
                 state='failed'
             else:
                 head=journal.head(db)
-                if head>=SPEC['versions']:
+                if head>=journal.spec['versions']:
                     state='closed'
                 else:
                     state='accepted'
                     version=head+1
         db.execute("""UPDATE turns SET state=?,owner=NULL,version=?,metrics=?
                       WHERE id=?""",(state,version,json.dumps(metrics,allow_nan=False) if metrics else None,r['id']))
-        if version==SPEC['versions']:
+        if version==journal.spec['versions']:
             db.execute("UPDATE turns SET state='closed',owner=NULL WHERE state IN ('queued','running','uploading')")
         return True
 
 
-def routes(inbox):
-    journal = Journal(inbox)
-    api = APIRouter(prefix='/v1/lab/full', include_in_schema=False)
+def legacy_name(cohort):
+    return f'full-v2-{cohort}.sqlite3' if cohort else 'full-v2.sqlite3'
+
+
+LEGACY_BATCHES = 18
+
+
+class Legacy:
+    """Keep 4.52's exact wire limits and route old receipts to their original batch."""
+    def __init__(self, inbox):
+        self.inbox = inbox
+        self.lock = threading.RLock()
+        self.batches = [Journal(inbox)]
+        self.owners = {}
+        for n in range(1, LEGACY_BATCHES):
+            if not (inbox.home / legacy_name(n)).exists():
+                break
+            self.batches.append(Journal(inbox,cohort=n))
+        for batch in self.batches:
+            with batch.write() as db:
+                self.owners.update((r[0],batch) for r in db.execute('SELECT DISTINCT client FROM turns'))
+
+    def current(self):
+        with self.lock:
+            batch = self.batches[-1]
+            with batch.write() as db:
+                started = db.execute('SELECT started FROM pilot').fetchone()
+                if (batch.head(db)<SPEC['versions'] and
+                        db.execute('SELECT count(*) FROM turns').fetchone()[0]<24 and
+                        (not started or time.time()<started[0]+SPEC['lifetime'])):
+                    return batch
+            if len(self.batches)>=LEGACY_BATCHES:
+                raise HTTPException(410,'Short study complete')
+            batch = Journal(self.inbox,cohort=len(self.batches))
+            self.batches.append(batch)
+            return batch
+
+    def assign(self,key,turn):
+        with self.lock:
+            batch = self.owners.get(key) or self.current()
+            result = batch.assign(key,turn)
+            self.owners[key] = batch
+            return result
+
+    def lookup(self,key):
+        if key not in self.owners:
+            raise HTTPException(409,'Missing assignment')
+        return self.owners[key]
+
+
+def routes(inbox, *, long=False, rolling=False):
+    legacy = Legacy(inbox) if rolling else None
+    journal = legacy.batches[0] if legacy else Journal(inbox,long=long)
+    def lookup(key):
+        return legacy.lookup(key) if legacy else journal
+    api = APIRouter(prefix='/v1/lab/full-long' if long else '/v1/lab/full', include_in_schema=False)
     buffers = asyncio.Semaphore(3)
 
     @api.get('/study')
     def study():
-        return journal.available()
+        from fastapi.responses import JSONResponse
+        info = (legacy.current() if legacy else journal).available()
+        return JSONResponse(info,headers={'Cache-Control':'no-store'})
 
     @api.get('/receipt')
     def receipt(req: Request):
         from fastapi.responses import JSONResponse
-        return JSONResponse(journal.receipt(journal.authorize(req)),headers={'Cache-Control':'private, no-store'})
+        key=journal.authorize(req)
+        return JSONResponse(lookup(key).receipt(key),headers={'Cache-Control':'private, no-store'})
 
     @api.post('/turn/{turn}')
     def assign(turn: int, req: Request):
-        return journal.assign(journal.authorize(req), turn)
+        return (legacy or journal).assign(journal.authorize(req), turn)
 
     @api.get('/packet/{version}/{pos}')
     def packet(version: int, pos: int, req: Request):
-        data = journal.get(journal.authorize(req), version, pos)
+        key = journal.authorize(req)
+        data = lookup(key).get(key, version, pos)
         return Response(data, media_type='application/octet-stream',
                         headers={'Cache-Control':'private, no-store'})
+
+    if long:
+        @api.get('/snapshot/{version}/{pos}')
+        def snapshot(version: int, pos: int, req: Request):
+            data = journal.get_snapshot(journal.authorize(req),version,pos)
+            return Response(data,media_type='application/octet-stream',
+                            headers={'Cache-Control':'private, no-store'})
 
     @api.put('/turn/{turn}/{pos}')
     async def put(turn: int, pos: int, req: Request):
         key = await asyncio.to_thread(journal.authorize,req)
-        if req.headers.get('x-pilot-epoch') != journal.epoch:
+        target = lookup(key)
+        if req.headers.get('x-pilot-epoch') != target.epoch:
             raise HTTPException(409, 'Pilot changed')
         try:
             length = int(req.headers.get('content-length',''))
@@ -299,7 +405,7 @@ def routes(inbox):
                 data.extend(chunk)
             if len(data) != length:
                 raise HTTPException(400, 'Short body')
-            return await asyncio.to_thread(journal.append,key,turn,pos,size,
+            return await asyncio.to_thread(target.append,key,turn,pos,size,
                                            req.headers.get('x-packet-sha256',''),bytes(data),
                                            req.headers.get('x-seneca-profile',''))
     return api

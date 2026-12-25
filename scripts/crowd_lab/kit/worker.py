@@ -128,14 +128,15 @@ def run(case,cache,out,n):
     if pilot:
         import full_gpu
         block=json.loads((out/'pilot.json').read_text('ascii'))['block']
-        if not 0 <= block < 24:
-            raise ValueError('Wrong pilot block')
-        offset=2*4097*2*(16+block*n)
+        windows=full_gpu.window_indices(block,n)
     if exchange:
         import exchange_gpu
         block=int((out/'block').read_text('ascii'))
         offset=2*4097*2*(16+block*n)
-    steps = np.fromfile(ROOT/'windows.bin',dtype='<u2',count=n*2*4097,offset=offset).astype(np.int64).reshape(n,2,4097)
+    if pilot:
+        steps = np.memmap(ROOT/'windows.bin', dtype='<u2', mode='r', shape=(600,2,4097))[list(windows)].astype(np.int64)
+    else:
+        steps = np.fromfile(ROOT/'windows.bin',dtype='<u2',count=n*2*4097,offset=offset).astype(np.int64).reshape(n,2,4097)
     batches = torch.from_numpy(steps)
     num_oom = 0
     def emit(k,m):
@@ -255,10 +256,10 @@ def run(case,cache,out,n):
             extra=dict(controlCodec=spk3.TAG, actualSteps=n, crossCheckUsed=False)
             path,_,_=delta_encode.encode(model,iw,ie.view_as(table),fields,extra,emit)
             try:
-                full_gpu.strip_container(path,out)
+                full_gpu.strip_container(path,out,n)
             finally:
                 Path(path).unlink(missing_ok=True)
-        first=0 if exchange or pilot else 1
+        first=0 if n==8 else 1
         if n==COMPARE:
             import hashlib
             try:
@@ -303,10 +304,14 @@ def run(case,cache,out,n):
 
 if __name__ == '__main__':
     case,cache,out,count = sys.argv[1:]
+    from full_wire import LONG
     n = int(count)
-    if (case not in (*PROBES,'auto-bf16') or n not in (*STEPS,TRIAL,COMPARE,8)
+    pilot = (Path(out)/'pilot.json').exists()
+    controls = (Path(out)/'base.bin').exists()
+    if (case not in (*PROBES,'auto-bf16') or n not in (*STEPS,TRIAL,COMPARE,8,LONG['steps'])
             or (n==COMPARE and (case not in ('fla-tuned','torch-tuned') or not os.environ.get('SENECA_PAIR_KEY')))
-            or (n in STEPS and case=='torch-production') or (n==8)!=((Path(out)/'base.bin').exists() or (Path(out)/'pilot.json').exists())):
+            or ((n in STEPS or pilot) and case=='torch-production')
+            or (n in (8,LONG['steps']))!=(pilot or controls) or (controls and (pilot or n!=8))):
         raise ValueError('Unexpected test')
     sys.argv = ['worker.py']
     out = Path(out)

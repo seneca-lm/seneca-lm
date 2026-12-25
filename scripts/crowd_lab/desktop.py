@@ -72,45 +72,46 @@ def show_checks(app, root):
         event('checks_unavailable')
 
 
-def execute(app, mode, install, check):
+def execute(app, mode, install, check, display=None):
+    notify = display or event
     root = app.FOLDER
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     with app.locked():
         check()
         if mode=='pilot_receipt':
-            from full_client import show_receipt
-            show_receipt(root/'full-study',event)
-            event('done')
+            from full_client import show_receipt,study_folder
+            show_receipt(study_folder(root,False),notify)
+            notify('done')
             return
         if mode in ('controls','receipt'):
             root = root/'desktop-async'
             root.mkdir(mode=0o700,exist_ok=True)
             if mode=='receipt':
                 show_checks(app,root)
-                event('done')
+                notify('done')
                 return
         if mode in ('reference', 'all') and (root/'received.txt').exists():
-            event('saved')
+            notify('saved')
             return
         if mode == 'pilot':
-            from full_client import available
+            from full_client import available,study_folder
             available()
             # Keep full updates and their enrollment separate from the reference receipt.
-            root = root/'full-study'
+            root = study_folder(root,True)
             root.mkdir(mode=0o700, exist_ok=True)
-        event('setup')
+        notify('setup')
         exe = app.choose(app.WORK, install=install)
         if not exe:
-            event('no_runtime')
+            notify('no_runtime')
             return
-        if shutil.disk_usage(app.WORK).free < (8 if mode == 'pilot' else 6)*2**30:
+        if shutil.disk_usage(app.WORK).free < (14 if mode == 'pilot' else 6)*2**30:
             raise RuntimeError('Insufficient space')
         check()
         if mode != 'speed':
             study = app.call('study')
             if study.get('assignment') != PLAN or study.get('beta4') != LAB:
                 raise Nope('Study changed')
-        event('download')
+        notify('download')
         app.prepare_windows(exe)
         app.verify_windows(app.WORK/'windows.bin')
         check()
@@ -120,18 +121,18 @@ def execute(app, mode, install, check):
 
         def launch(dest, n, case, relay=None):
             check()
-            event('stage', case=case, total=n)
+            notify('stage', case=case, total=n)
             value = app.invoke(exe, data, dest, app.WORK/'cache', n,
                                check=check, case=case, relay=relay)
             check()
             if isinstance(value, dict) and value.get('status') == 'ok':
-                event('result', case=case, speed=value['tok_s'], loss=value['ce'],
+                notify('result', case=case, speed=value['tok_s'], loss=value['ce'],
                       reserved=value['peak_mib']/1024)
             elif case == 'fla-matched' and isinstance(value, dict) and value.get('status') == 'unavailable':
-                event('skipped', case=case, phase='unavailable')
+                notify('skipped', case=case, phase='unavailable')
             elif n in app.STEPS and app.complete(dest, n):
                 row = json.loads((dest/'result.json').read_text('utf-8'))
-                event('result', case=case, speed=(n-8)*8192/sum(row['seconds'][1:]),
+                notify('result', case=case, speed=(n-8)*8192/sum(row['seconds'][1:]),
                       loss=sum(row['ce'][8:])/(n-8), reserved=max(row['reserved'])/1024)
             return value
 
@@ -139,8 +140,8 @@ def execute(app, mode, install, check):
             # Do not reuse stale calibration, register, or consume an online study slot.
             with tempfile.TemporaryDirectory(dir=root) as folder:
                 selected = run(Path(folder), None, launch, mode)
-                event('recommended', case=selected)
-            event('done')
+                notify('recommended', case=selected)
+            notify('done')
             return
         if mode=='controls' and (root/'finished').is_file():
             # Keep the previous ticket available if setup, consent or joining fails.
@@ -152,12 +153,15 @@ def execute(app, mode, install, check):
                 root.rename(prev)
                 root.mkdir(mode=0o700)
                 (Path(temp)/'session.token').replace(root/'session.token')
+        elif mode=='pilot':
+            from full_client import reserve
+            ticket, reply = reserve(app,root)
         else:
             ticket, reply = app.reserve(root)
         if mode == 'pilot':
             from full_client import participate
-            participate(root, ticket, launch, check, event)
-            event('done')
+            participate(root, ticket, launch, check, notify)
+            notify('done')
             return
         if reply['state'] == 'invalid':
             raise Nope('Invalid submission')
@@ -171,19 +175,19 @@ def execute(app, mode, install, check):
                 if not path.exists():
                     raise Nope('No completed control exchange')
                 r = json.loads(path.read_text('ascii'))
-                event('exchange', lag=r['lag'], weight=r['weight'], steps=turn+1,
+                notify('exchange', lag=r['lag'], weight=r['weight'], steps=turn+1,
                       total=LAB['exchanges'], loss=r.get('ce',{}).get('after'))
             (root/'finished').touch()
             show_checks(app,root)
         elif reply['state'] in ('waiting', 'uploading'):
-            event('upload')
+            notify('upload')
             archive = app.package(root)
             check()
             reply = app.upload(ticket, archive)
             if reply['state'] not in ('queued','checking','awaiting_reference','complete'):
                 raise Nope('Receipt missing')
             (root/'received.txt').write_text(reply['sha256'][:12], encoding='ascii')
-        event('incomplete' if (root/'failure.json').exists() else 'done')
+        notify('incomplete' if (root/'failure.json').exists() else 'done')
 
 
 def main(app, args):

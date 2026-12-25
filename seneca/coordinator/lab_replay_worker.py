@@ -11,6 +11,7 @@ import time
 
 from seneca.coordinator import lab_async, lab_replay
 from seneca.coordinator.lab_intake import Inbox
+from fastapi import HTTPException
 
 
 def pci_address(index):
@@ -74,6 +75,11 @@ class FullReplay:
             with (folder/f"{item['version']}.bin").open('xb') as f:
                 self.journal.copy_packet(f,'version',item['version'],item['sha'],item['size'])
         spec = dict(block=self.job['block'],history=self.job['history'])
+        snapshot = self.job.get('snapshot')
+        if snapshot:
+            spec['snapshot'] = snapshot
+            # The CPU worker opens a private mmap, never a shared writable tensor.
+            os.link(self.journal.snap_path(snapshot['version']), folder/'snapshot.bf16')
         (folder/'pilot.json').write_text(json.dumps(spec),'ascii')
 
     def pump(self,folder):
@@ -114,6 +120,52 @@ def once(store, devices, compute, deadline, queue=lab_replay):
     return False
 
 
+def checkpoint(journal, model):
+    """Materialize 16 verified updates at a time in precisely the client's BF16 order."""
+    from seneca.full_wire import LONG, SNAP_BYTES
+    with journal.write() as db:
+        prev = db.execute("SELECT COALESCE(MAX(version),0) FROM snapshots").fetchone()[0]
+        end = prev + LONG['interval']
+        if journal.head(db)<end:
+            return
+        snap = journal.snapshot(db,prev)
+        packets = journal.history(db,end-1)
+        row = db.execute('SELECT base,sha,size FROM turns WHERE version=?',(end,)).fetchone()
+        packets.append(dict(version=end,lag=end-1-row['base'],sha=row['sha'],size=row['size']))
+    from protocol import sha
+    from safetensors.torch import load_file
+    import torch
+    import full_gpu
+    import shutil
+    if shutil.disk_usage(journal.path.parent).free < 8*1024**3:
+        raise RuntimeError('Insufficient snapshot space')
+    job = dict(history=packets,block=0,snapshot=snap)
+    torch.set_num_threads(min(8,torch.get_num_threads()))
+    with tempfile.TemporaryDirectory(dir=journal.path.parent) as temp:
+        wd = Path(temp)
+        FullReplay(journal,job).prepare(wd)
+        def initial(part):
+            content = load_file(str(model/f'{part}_bf16.safetensors'), device='cpu')
+            return next(iter(content.values()))
+        tensors = full_gpu.replay(wd,initial('model'),initial('engram'))
+        raw = wd/'ready.bf16'
+        with raw.open('xb') as f:
+            for tensor in tensors:
+                for chunk in tensor.reshape(-1).split(4<<20):
+                    if chunk.dtype!=torch.bfloat16 or not torch.isfinite(chunk).all():
+                        raise ValueError('Bad checkpoint values')
+                    chunk.view(torch.int16).numpy().tofile(f)
+            f.flush()
+            os.fsync(f.fileno())
+        if raw.stat().st_size != SNAP_BYTES:
+            raise ValueError('Wrong checkpoint geometry')
+        digest = sha(raw)
+        raw.replace(journal.snap_path(end))
+        with journal.write() as db:
+            db.execute('INSERT INTO snapshots VALUES(?,?)',(end,digest))
+        print('Saved verified BF16 snapshot',end,flush=True)
+
+
 def main():
     import fcntl
     p = argparse.ArgumentParser(description=__doc__)
@@ -140,12 +192,19 @@ def main():
     lock = (home/'replay.lock').open('a+b')
     fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     queue = lab_replay
+    expanded = args.full and os.getenv('SENECA_LAB_ASYNC_46')=='1'
     if args.full:
         from seneca.coordinator import lab_full
         if os.getenv('SENECA_LAB_FULL_PILOT')!='1' or not (home/'full-v2.sqlite3').is_file():
             p.error('Start the verified pilot first and explicitly enable full replays')
         queue = lab_full
         store = lab_full.Journal(store)
+        if expanded:
+            inbox = store.inbox
+            primary = lab_full.Journal(inbox,long=True)
+            batches = [store]
+            prefer_long = True
+            next_snapshot = 0
     else:
         lab_async.init(store)
     sys.path.insert(0,str(args.kit.resolve()/'kit'))
@@ -153,7 +212,7 @@ def main():
     from session import invoke
     if args.full:
         import full_wire
-        if full_wire.SPEC!=queue.SPEC:
+        if full_wire.SPEC!=queue.SPEC or (expanded and full_wire.LONG!=queue.LONG):
             p.error('Wrong GPU kit protocol')
     verify(args.model)
     verify_windows(args.cache/'windows.bin')
@@ -178,7 +237,7 @@ def main():
             if not idle(path):
                 raise InterruptedError('GPU in use')
             result = invoke(sys.executable,args.model,Path(temp),args.cache/'replay-cache',
-                            (queue.SPEC['steps'] if args.full else lab_async.SPEC['steps_per_exchange']),
+                            (job['steps'] if args.full else lab_async.SPEC['steps_per_exchange']),
                             case=case,relay=relay,check=guard,
                             extra={'HIP_VISIBLE_DEVICES':str(index),'CUDA_VISIBLE_DEVICES':str(index)})
             if result.get('status')!='ok' or result.get('backend')!='ROCM':
@@ -192,8 +251,31 @@ def main():
     while remaining and time.monotonic()<deadline:
         if (locks/'STOP').exists() or (home/'STOP').exists():
             return
-        if once(store,devices,compute,deadline,queue):
-            remaining -= 1
+        candidates = [store]
+        if expanded:
+            # One writer and one shared GPU lock for both protocol versions.
+            while (len(batches)<lab_full.LEGACY_BATCHES and
+                   (home/lab_full.legacy_name(len(batches))).exists()):
+                batches.append(lab_full.Journal(inbox,cohort=len(batches)))
+            # Rebuild from the last durable prefix on restart. A transient
+            # checkpoint failure must not stop checks for either queue.
+            if time.monotonic() >= next_snapshot:
+                try:
+                    checkpoint(primary,args.model)
+                except (OSError,ValueError,RuntimeError) as exc:
+                    next_snapshot = time.monotonic()+120
+                    print('Snapshot delayed:',type(exc).__name__,flush=True)
+            candidates = ([primary]+batches if prefer_long else batches+[primary])
+        for store in candidates:
+            try:
+                if once(store,devices,compute,deadline,queue):
+                    remaining -= 1
+                    if expanded:
+                        prefer_long = store is not primary
+                    break
+            except HTTPException as exc:
+                if not expanded or exc.status_code != 410:
+                    raise
         else:
             time.sleep(10)
 

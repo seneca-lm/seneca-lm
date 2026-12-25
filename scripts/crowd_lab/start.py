@@ -130,11 +130,48 @@ def study_folder(repeat):
         seq += 1
 
 
+def async_status(name, **d):
+    if name=='submitted':
+        print(f"Sent {d['steps']}/{d['total']} updates. Verification runs separately.")
+    elif name=='result':
+        print(f"{d['case']}  {d['speed']:,.0f} tok/s  {d['reserved']:.2f} GiB  CE {d['loss']:.4f}")
+    elif name=='full_checks':
+        print(f"Verified {d['accepted']}, pending {d['pending']}, rejected {d['rejected']}, failed {d['failed']}.")
+        if d['pending']:
+            print('You can close this window. Run ASYNC-RESULTS.cmd or bash start.sh --async-results later.')
+    elif name=='checks_unavailable':
+        print('No receipt available. Check the connection or run Async first.')
+    elif name=='upload':
+        print('Uploading the compressed update...')
+    elif name=='download':
+        print('Checking model files and downloading verified updates as needed...',flush=True)
+
+
+def async_test(receipt):
+    import desktop
+    if not WIN:
+        os.umask(0o077)
+    if not receipt:
+        from full_client import available
+        available()
+        print('SENECA Async | 3 x 40 microsteps plus short GPU checks. Close CrowdGPT first.')
+        print('Send your BF16 profile and three compressed updates to SENECA for GPU verification.')
+        print('Participants can download accepted updates and derived checkpoints. No public GPU listing.')
+        print('Allow 14 GiB free after setup, up to 2.1 GB initial download, then up to 11.3 GB')
+        print('of verified history per run and 340 MB upload. Setup may need additional space.')
+        if input('Join this test and share the updates? [y/N] ').strip().lower() not in ('y','yes'):
+            return
+    desktop.execute(sys.modules[__name__], 'pilot_receipt' if receipt else 'pilot',None,lambda:None,async_status)
+
+
 def main():
     check_kit()
     if sys.argv[1:2]==['--desktop']:
         import desktop
         desktop.main(sys.modules[__name__], sys.argv[2:])
+        return
+    if sys.argv[1:] in (['--async'],['--async-results']):
+        async_test(sys.argv[1]=='--async-results')
         return
     if sys.argv[1:]==['--check']:
         print('Package verified. No GPU work, enrollment or uploads.')
@@ -171,8 +208,9 @@ def main():
         return
     repeat=sys.argv[1:]==['--repeat']
     if sys.argv[1:] and not repeat:
-        raise RuntimeError('Use --compare, --send-comparison, --repeat, --setup, --check, --results or no arguments.')
-    print('SENECA  |  Crowd-v1.7  |  GPU study   |   Beta 4.5\n')
+        raise RuntimeError('Use --async, --async-results, --compare, --send-comparison, --repeat, --setup, --check, --results or no arguments.')
+    print('SENECA  |  Crowd-v1.7  |  GPU study   |   Beta 4.6\n')
+    print('For the longer asynchronous run, use ASYNC.cmd or bash start.sh --async.')
     print('For a separate local before/after FLA test, use COMPARE.cmd or bash start.sh --compare.')
     if (FOLDER/'received.txt').is_file() and not repeat:
         print('This study was already submitted. Use --repeat for a new full study.')
@@ -192,7 +230,7 @@ def main():
     print('a reason code, phase and step count. No personal files, device IDs or logs.')
     print('Unused slots and raw packets expire 7 days after joining. Private by default.')
     print('This test is separate from community training.')
-    print('Beta 4.5 reuses saved Beta 4 stages. It checks FLA and Triton before testing.')
+    print('Beta 4.6 reuses saved Beta 4 stages. It checks FLA and Triton before testing.')
     print('Package downloads require separate approval. Use --setup to check without joining.')
     if input('Participate and send those test results automatically? [y/N] ').strip().lower() not in ('y','yes'):
         print('Cancelled.')
@@ -253,9 +291,9 @@ if __name__=='__main__':
     try:
         main()
     except KeyboardInterrupt:
-        print('Stopped. Reopen START to retry the incomplete stage.')
+        print('Stopped. Reopen ASYNC to retry the unfinished block.' if '--async' in sys.argv else 'Stopped. Reopen START to retry the incomplete stage.')
         sys.exit(130)
     except Exception as exc:
         print('Stopped:',str(exc)[:360])
-        print('Completed stages are saved. Reopen START to resume.')
+        print('Reopen ASYNC to retry the unfinished block.' if '--async' in sys.argv else 'Completed stages are saved. Reopen START to resume.')
         sys.exit(1)

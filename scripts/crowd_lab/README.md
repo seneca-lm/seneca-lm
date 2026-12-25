@@ -1,6 +1,14 @@
-# SENECA Lab beta 4.5
+# SENECA Lab beta 4.6
 
 Compare Crowd-v1.7 GPU settings, contribute three short asynchronous updates and run a fixed cross-check against a Radeon AI PRO R9700. The whole session runs separately from community training.
+
+## Extended Async run
+
+Extract the ZIP and use **ASYNC.cmd** on Windows or `bash start.sh --async` on Linux or WSL2. Confirm sharing to join. Use **ASYNC-RESULTS.cmd** or `bash start.sh --async-results` to check the latest receipt. Reopen Async to resume an interrupted block. After three uploads, starting again requests a new ticket subject to the daily limit.
+
+One ticket runs short calibration probes followed by three blocks of 40 microsteps (five optimizer steps each). The group targets 102 verified updates over at most 28 days, with up to 204 assignments. The fixed 600-microstep benchmark corpus is reused in a deterministic order after the first 16 calibration microsteps. This tests asynchronous verification on repeated data, not generalization. Each accepted update is weighted by 32 / (32 + lag). The verifier checks the original SPK3 and Q4 values before weighting.
+
+Allow 14 GiB free after dependency setup. Up to 2.1 GB for model and data, 340 MB uploaded and up to 11.3 GB of history downloaded across three blocks, excluding retries. Enrolled participants can retrieve verified updates and derived BF16 snapshots. The selected BF16 profile goes to SENECA. No public GPU listing. The older eight-microstep batches stay separate. START still runs the original study.
 
 ## Compare Triton and FLA on one GPU
 
@@ -20,20 +28,20 @@ The report stays local by default. After reading it, type **SEND** to contribute
 
 To repeat a completed study on the same PC, open the extracted folder in a terminal and use `.\START.cmd --repeat` on Windows or `bash start.sh --repeat` on Linux or WSL2. This keeps the original receipt and model cache, recalibrates the GPU, and asks for fresh participation and publication consent. An interrupted repeat resumes with the same command. If the original is unfinished, it resumes first. Enrollment limits still apply.
 
-1. Close CrowdGPT and games. Download **SENECA-Lab.zip** from the [release](https://github.com/seneca-lm/seneca-lm/releases/tag/lab-v1.0.0-beta.4.5) and extract it to a new folder. [Terminal instructions](https://seneca-lm.net/#install) are also available.
+1. Close CrowdGPT and games. Download **SENECA-Lab.zip** from the [release](https://github.com/seneca-lm/seneca-lm/releases/tag/lab-v1.0.0-beta.4.6) and extract it to a new folder. [Terminal instructions](https://seneca-lm.net/#install) are also available.
 2. On Windows, double-click **START.cmd**. On Linux or WSL2, run `bash start.sh` from the extracted folder.
 3. Read the notice and press **Y** to participate. In the separate publication prompt, press Enter to keep results private or type **PUBLIC** to list your summary after both reference checks pass. The launcher checks FLA and Triton automatically before GPU work. If it offers a separate install, press **Y** to install or **Enter** to keep using Torch. Without a usable Torch environment, Enter exits before registration. Leave the console open until the receipt appears.
 
 You need a native BF16 GPU and a compatible driver. Allow 6 GiB free for the test with an existing GPU PyTorch environment such as CrowdGPT Full. SENECA checks for bitsandbytes AdamW8bit, fla-core 0.6.2 and Triton 3.3.0 or later (3.7.1 on Blackwell). It checks the Gated DeltaNet import and prefers a compatible installation even when it finds Torch alone first. If setup is unavailable or fails, a working Torch environment can still run the study. The short benchmarks measure which kernel works best.
 
-Beta 4.5 resumes the same Beta 4 study, including verified model files, saved stages and upload receipts. A saved benchmark profile stays fixed for that run. If you already finished, no new study run is needed. Press Ctrl+C to stop. Use `START.cmd --results` or `bash start.sh --results` to see saved results offline. The `--check` option verifies packaged files without network or GPU work.
+Beta 4.6 resumes the same Beta 4 study, including verified model files, saved stages and upload receipts. A saved benchmark profile stays fixed for that run. If you already finished, no new study run is needed. Press Ctrl+C to stop. Use `START.cmd --results` or `bash start.sh --results` to see saved results offline. The `--check` option verifies packaged files without network or GPU work.
 
 ## Optional CrowdGPT desktop entry
 
 Open **SENECA Lab** in the desktop app. The client checks your GPU, Triton and FLA at the start of either test. When a compatible setup is missing, you can approve a separate installation on supported systems. Choose **Use Torch only** if available or cancel. Open **Options** to schedule a test or limit monthly usage. The desktop uses the first visible GPU and your selected memory budget.
 
 * **Speed** compares GPU settings and recommends a BF16 profile with its measured speed, peak reserved memory and next-token loss. Files may download on first use. Your results stay on this computer.
-* **Async** trains three short blocks. Each sends your BF16 profile and the full compressed SPK3 and Q4 update to SENECA for independent GPU verification. The next block can start as soon as the upload finishes. Other enrolled testers can download verified updates. Budget up to 340 MB up and 570 MB down in addition to setup.
+* **Async** in older clients trains three short blocks. Clients displaying 40 microsteps use the extended run and limits above instead. Each sends your BF16 profile and the full compressed SPK3 and Q4 update to SENECA for independent GPU verification. The next block can start as soon as the upload finishes. Other enrolled testers can download verified updates. The older eight-step test allows 340 MB up and 570 MB down in addition to setup.
 * **Check last Async result** retrieves your receipt without running a GPU job. Pending means the verifier has not finished. Only verified updates count toward the shared test model. A delayed update passed after another update was accepted.
 
 Stopping ends local work. It cannot retract uploads. The pilot has a separate ticket and a three-block limit per ticket. Resume interrupted uploads with the same ticket. The standalone study below retains the original controls experiment and the 24 and 600 step comparisons. Only the desktop enforces the monthly time limit.

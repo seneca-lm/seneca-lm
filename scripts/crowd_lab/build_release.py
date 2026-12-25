@@ -17,6 +17,8 @@ if not exist "%PY%" set "PY=%LOCALAPPDATA%\CrowdGPT\.venv\Scripts\python.exe"
 if not exist "%PY%" set "PY=%USERPROFILE%\.venvs\crowdgpt\Scripts\python.exe"
 if not exist "%PY%" set "PY=python"
 set "MODE="
+if /I "%~1"=="--async" set "MODE=--async"
+if /I "%~1"=="--async-results" set "MODE=--async-results"
 if /I "%~1"=="--setup" set "MODE=--setup"
 if /I "%~1"=="--compare" set "MODE=--compare"
 if /I "%~1"=="--repeat" set "MODE=--repeat"
@@ -63,6 +65,8 @@ def build(repo,output):
     files['START.cmd']=CMD.replace('\n','\r\n').encode('ascii')
     files['COMPARE.cmd']=(b'@echo off\r\ncall "%~dp0START.cmd" --compare\r\n'
                           b'set "RC=%ERRORLEVEL%"\r\npause\r\nexit /b %RC%\r\n')
+    for action in ('async','async-results'):
+        files[action.upper()+'.cmd']=files['COMPARE.cmd'].replace(b'--compare',b'--'+action.encode('ascii'))
     files['kit/compare.py']=(BASE/'kit/compare.py').read_bytes().replace(b'\r\n',b'\n')
     files['start.sh']=SH.encode('ascii')
     files['kit/SHA256SUMS']=''.join(f'{hashlib.sha256(data).hexdigest()}  {name[4:]}\n'

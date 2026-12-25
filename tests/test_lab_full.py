@@ -308,3 +308,153 @@ def test_full_worker_reassignment_and_blind_three_block_replay(pilot,numeric,mon
     submit(journal,key,numeric(3),2)
     verify()
     assert journal.available()['version']==3 and api.claim(journal) is None
+
+
+def test_long_study_102_versions_restart_and_receipts(tmp_path,numeric,monkeypatch):
+    from pathlib import Path
+    from seneca.coordinator import lab_replay_worker as worker
+    inbox = Inbox(tmp_path)
+    j=api.Journal(inbox,long=True)
+    old=api.Journal(inbox)
+    monkeypatch.setattr(api,'SNAP_BYTES',12)
+    opts={'telemetry':{'logs':False,'metrics':False,'tracing':False}} if 'telemetry' in inspect.signature(FastAPI.__init__).parameters else {}
+    app=FastAPI(**opts)
+    app.include_router(api.routes(inbox,long=True))
+    root=ROOT+'-long'
+    with TestClient(app) as c:
+        spec=c.get(root+'/study').json()
+        assert spec['version']==0 and spec['spec']['steps']==40 and spec['spec']['versions']==102
+        first=None
+        for n in range(102):
+            if n%3==0:
+                ticket=inbox.issue()
+                auth={'Authorization':'Bearer '+ticket}
+                first=first or auth
+            if n and n%16==0:
+                # The worker may still be saving the next snapshot. No gaps in the prefix.
+                pending=j.assign(digest(inbox.issue()),0)
+                assert pending['base']==n-1
+                raw=bytes([n])*12
+                j.snap_path(n).write_bytes(raw)
+                with j.write() as db:
+                    db.execute('INSERT INTO snapshots VALUES(?,?)',(n,hashlib.sha256(raw).hexdigest()))
+                j=api.Journal(inbox,long=True)
+                assert c.get(f'{root}/snapshot/{n}/0',headers=first).status_code==403
+            turn=n%3
+            a=c.post(f'{root}/turn/{turn}',headers=auth).json()
+            assert a['base']==n and len(a['history'])==n%16
+            assert [v['version'] for v in a['history']]==list(range(n-n%16+1,n+1))
+            if n>=16:
+                v=n-n%16
+                assert a['snapshot']['version']==v
+                assert c.get(f'{root}/snapshot/{v}/0',headers=auth).content==bytes([v])*12
+            data=numeric(1+n/2)
+            headers={**auth,'X-Pilot-Epoch':a['epoch'],'X-Packet-Size':str(len(data)),
+                'X-Packet-SHA256':hashlib.sha256(data).hexdigest(),'X-Seneca-Profile':'fla-tuned'}
+            assert c.put(f'{root}/turn/{turn}/0',headers=headers,content=data).json()['state']=='queued'
+            job=api.claim(j)
+            assert job['steps']==40 and job['snapshot']==a['snapshot']
+            if n==17:
+                dest=Path(tmp_path)/'test-worker'
+                dest.mkdir()
+                worker.FullReplay(j,job).prepare(dest)
+                assert (dest/'snapshot.bf16').read_bytes()==bytes([16])*12
+                assert (dest/'17.bin').read_bytes()==numeric(9)
+            assert api.finish(j,job,data)
+            assert j.receipt(digest(ticket))['checks'][-1]['accepted']==n+1
+        assert j.available()['version']==102 and old.available()['version']==0
+        assert c.post(root+'/turn/0',headers={'Authorization':'Bearer '+inbox.issue()}).status_code==410
+
+
+def test_legacy_rotation_preserves_receipts_and_epoch(tmp_path,numeric):
+    inbox=Inbox(tmp_path)
+    legacy=api.Legacy(inbox)
+    original=legacy.current()
+    k=digest(inbox.issue())
+    old=legacy.assign(k,0)
+    for i in range(6):
+        key=k if i==0 else digest(inbox.issue())
+        legacy.assign(key,0)
+        submit(original,key,numeric(i+1))
+        assert api.finish(original,api.claim(original),numeric(i+1))
+    other=digest(inbox.issue())
+    new=legacy.assign(other,0)
+    assert new['base']==0 and new['epoch']!=old['epoch']
+    legacy=api.Legacy(inbox)
+    assert legacy.lookup(k).receipt(k)['checks'][0]['accepted']==1
+    assert legacy.lookup(other).available()['version']==0
+    assert legacy.lookup(other).spec['steps']==8
+    with pytest.raises(HTTPException):
+        legacy.lookup(other).get(other,1,0)
+
+
+def test_long_data_windows_stay_in_bounds_and_preserve_legacy(monkeypatch):
+    from pathlib import Path
+    import sys
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1]/'scripts/crowd_lab/kit'))
+    monkeypatch.setitem(sys.modules,'full_wire',wire)
+    from full_gpu import window_indices
+    for block in range(24):
+        assert list(window_indices(block,8))==list(range(16+block*8,24+block*8))
+    windows=[w for n in range(204) for w in window_indices(n,40)]
+    assert len(windows)==204*40 and min(windows)==16 and max(windows)==599
+    assert len(set(windows[:584]))==584
+    assert windows[0:40]!=windows[584:624]
+    for b,n in ((204,40),(-1,40),(24,8),(2,32)):
+        with pytest.raises(ValueError):
+            window_indices(b,n)
+
+
+def test_packaged_extended_client_uses_same_three_blocks(tmp_path,numeric,monkeypatch):
+    import importlib
+    from pathlib import Path
+    import sys
+    import json
+    harness=Path(__file__).parents[1]/'scripts/crowd_lab'
+    monkeypatch.syspath_prepend(str(harness))
+    monkeypatch.syspath_prepend(str(harness/'kit'))
+    monkeypatch.setitem(sys.modules,'full_wire',wire)
+    monkeypatch.delitem(sys.modules,'full_client',raising=False)
+    client=importlib.import_module('full_client')
+    import benchmark
+    monkeypatch.setattr(benchmark,'calibrate',lambda *args:dict(selected='fla-tuned'))
+    inbox=Inbox(tmp_path/'inbox')
+    j=api.Journal(inbox,long=True)
+    ticket=inbox.issue()
+    root=tmp_path/'client'
+    root.mkdir()
+    (root/'session.token').write_text(ticket)
+    events=[]
+    launched=[]
+    opts={'telemetry':{'logs':False,'metrics':False,'tracing':False}} if 'telemetry' in inspect.signature(FastAPI.__init__).parameters else {}
+    app=FastAPI(**opts)
+    app.include_router(api.routes(inbox,long=True))
+    with TestClient(app) as c:
+        class Opener:
+            def open(self,req,timeout):
+                assert req.full_url.startswith(client.SITE+'/full-long/')
+                res=c.request(req.method,req.full_url[len(client.SITE)-len('/v1/lab'):],
+                              headers=dict(req.header_items()),content=req.data)
+                assert res.status_code==200,res.status_code
+                return io.BytesIO(res.content)
+        monkeypatch.setattr(client.urllib.request,'build_opener',lambda *args:Opener())
+        def launch(dest,n,case,relay):
+            assert n==40 and case=='fla-tuned'
+            relay.prepare(dest)
+            spec=json.loads((dest/'pilot.json').read_text())
+            assert spec['block']==len(launched)
+            assert len(spec['history'])==len(launched)
+            launched.append(n)
+            (dest/'packet.bin').write_bytes(numeric(len(launched)))
+            return dict(status='ok')
+        def event(name,**d):
+            events.append((name,d))
+            if name=='submitted':
+                job=api.claim(j)
+                assert job['steps']==40 and job['block']==len(launched)-1
+                assert api.finish(j,job,numeric(len(launched)))
+        client.available()
+        client.participate(root,ticket,launch,lambda:None,event)
+        assert events[-1][0]=='full_checks' and events[-1][1]['accepted']==3
+        assert (root/'finished').is_file() and launched==[40]*3
+        assert j.available()['version']==3

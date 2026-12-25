@@ -4,7 +4,7 @@ import json
 import struct
 import shutil
 
-from full_wire import BASE, decode, weight
+from full_wire import BASE, decode, weight, LONG, SNAP_BYTES
 from protocol import sha
 
 
@@ -13,9 +13,26 @@ def replay(wd, initial, engram):
     spec = json.loads((wd/'pilot.json').read_text('ascii'))
     # Never modify the mapped checkpoint. The updated copies also become
     # the baseline used by the SPK3 encoder after local training.
-    base = initial.clone().view(-1)
-    table = engram.clone().view(-1,512)
-    for index, item in enumerate(spec['history'],1):
+    snapshot = spec.get('snapshot')
+    if snapshot:
+        raw = wd/'snapshot.bf16'
+        if (raw.stat().st_size != SNAP_BYTES or sha(raw) != snapshot['sha'] or
+                SNAP_BYTES != 2 * (initial.numel() + engram.numel())):
+            raise ValueError('Damaged BF16 snapshot')
+        # A private copy-on-write mapping keeps the shared cache immutable.
+        mapped = torch.from_file(str(raw), shared=False, size=SNAP_BYTES//2, dtype=torch.bfloat16)
+        base = mapped[:initial.numel()]
+        table = mapped[initial.numel():].view(-1,512)
+        for part in mapped.split(4<<20):
+            if not torch.isfinite(part).all():
+                raise ValueError('Invalid BF16 snapshot')
+    else:
+        base = initial.clone().view(-1)
+        table = engram.clone().view(-1,512)
+    first = snapshot['version']+1 if snapshot else 1
+    for index, item in enumerate(spec['history'],first):
+        if item['version'] != index:
+            raise ValueError('Unexpected packet order')
         path = wd/f'{index}.bin'
         if sha(path)!=item['sha']:
             raise ValueError('Damaged update')
@@ -32,14 +49,33 @@ def replay(wd, initial, engram):
     return base, table.reshape_as(engram)
 
 
-def strip_container(path, out):
+def strip_container(path, out, steps):
     with gzip.open(path,'rb') as src, (out/'journal.bin').open('wb') as dest:
         size, = struct.unpack('<I',src.read(4))
         if not 0 < size < 65536:
             raise ValueError('Invalid header')
         meta = json.loads(src.read(size))
-        if meta['baseBytes']!=BASE or meta['engramCodec']!='q4' or meta['actualSteps']!=8:
+        if meta['baseBytes']!=BASE or meta['engramCodec']!='q4' or steps not in (8, LONG['steps']) or meta['actualSteps']!=steps:
             raise ValueError('Pilot requires SPK3 and Q4')
         shutil.copyfileobj(src,dest,1024**2)
     with (out/'journal.bin').open('rb') as packet:
         decode(packet)
+
+def window_indices(block, steps):
+    """Fixed disjoint groups of eight within a pass, shuffled on each pass."""
+    if type(block) is not int or steps not in (8, LONG['steps']):
+        raise ValueError('Wrong pilot block')
+    if steps == 8:
+        if not 0 <= block < 24:
+            raise ValueError('Wrong pilot block')
+        return range(16+block*8,24+block*8)
+    if not 0 <= block < LONG['assignments']:
+        raise ValueError('Wrong async block')
+    # 584 usable microsteps = 73 optimizer windows. Reuse the pinned test
+    # corpus without reading past its end or changing verifier input order.
+    result = []
+    for i in range(block * (steps//8), (block+1) * (steps//8)):
+        epoch, slot = divmod(i, 73)
+        start = 16 + 8*((slot*(17+epoch) + 31*epoch) % 73)
+        result.extend(range(start,start+8))
+    return result

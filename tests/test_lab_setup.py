@@ -520,7 +520,7 @@ def test_desktop_full_receipt_without_enrollment_or_gpu(env, monkeypatch):
               dict(turn=1,state='rejected',lag=None,metrics={**metrics,'controls':dict(cosine=-1.,ratio=1.5)}),
               dict(turn=2,state='running')]
     def request(path, ticket):
-        assert path == 'receipt' and ticket == 'a' * 43
+        assert path == 'legacy-receipt' and ticket == 'a' * 43
         return dict(checks=checks)
     monkeypatch.setattr(full_client, 'request', request)
     desktop.execute(app, 'pilot_receipt', 'ask', lambda: None)

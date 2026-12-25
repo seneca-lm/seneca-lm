@@ -19,8 +19,14 @@ SPEC = dict(protocol=2, pilot='v17-spk3-q4-8-verified', turns=3, steps=8, versio
             min_cosine=0.5, max_norm_ratio=4.0)
 
 
+# Protocol 2 remains frozen for the signed 4.52 client.
+LONG = dict(SPEC, protocol=3, pilot='v17-spk3-q4-40', steps=40, versions=102,
+            lifetime=28*86400, assignments=204, interval=16)
+SNAP_BYTES = 2 * (MODEL + BUCKETS * 512)
+
+
 def weight(lag):
-    if type(lag) is not int or not 0 <= lag < SPEC['versions']:
+    if type(lag) is not int or not 0 <= lag < LONG['versions']:
         raise ValueError('Bad lag')
     return SPEC['half_steps'] / (SPEC['half_steps'] + lag)
 

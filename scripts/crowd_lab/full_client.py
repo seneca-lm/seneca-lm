@@ -2,10 +2,13 @@
 import json
 import re
 import shutil
+from pathlib import Path
+import tempfile
+import secrets
 import urllib.error
 import urllib.request
 
-from full_wire import SPEC, BASE, LIMIT, weight
+from full_wire import LONG as SPEC, BASE, LIMIT, SNAP_BYTES, weight
 from online import save
 from protocol import RUN, sha
 from profiles import PROBES
@@ -19,7 +22,10 @@ def request(path, ticket=None, *, body=None, headers=None, length=None):
     if ticket:
         headers['Authorization'] = 'Bearer '+ticket
     method = 'GET' if body is None else 'PUT' if body else 'POST'
-    req = urllib.request.Request(SITE+'/full/'+path, data=body, headers=headers, method=method)
+    prefix = '/full/' if path=='legacy-receipt' else '/full-long/'
+    if path=='legacy-receipt':
+        path='receipt'
+    req = urllib.request.Request(SITE+prefix+path, data=body, headers=headers, method=method)
     try:
         with urllib.request.build_opener(NoRedirect()).open(req, timeout=60) as reply:
             raw = reply.read((length or 8192)+1)
@@ -35,32 +41,61 @@ def request(path, ticket=None, *, body=None, headers=None, length=None):
 def available():
     info = request('study')
     if info.get('spec') != SPEC or info['version'] >= SPEC['versions']:
-        raise Nope('Pilot closed')
+        raise Nope('Extended Async run closed or package incompatible.')
 
 
 def history(folder, ticket, assignment, check):
     packets = assignment['history']
-    if (type(assignment['block']) is not int or not 0 <= assignment['block'] < 24
-            or not len(packets) == assignment['base'] < SPEC['versions']):
+    if (type(assignment['block']) is not int or not 0 <= assignment['block'] < SPEC['assignments']
+            or type(assignment['base']) is not int or not 0 <= assignment['base'] < SPEC['versions']
+            or not isinstance(packets,list) or len(packets)!=assignment['base']%SPEC['interval']):
         raise Nope('Wrong version')
-    for index, item in enumerate(packets, 1):
-        size = item['size']
-        if (item['version'] != index or type(size) is not int or not BASE < size <= LIMIT
-                or not re.fullmatch('[a-f0-9]{64}',item['sha']) or not 0 <= item['lag'] < index):
+    first = assignment['base']-len(packets)
+    snap = assignment.get('snapshot')
+    if bool(first)!=bool(snap) or (first and (snap['version']!=first or snap['size']!=SNAP_BYTES)):
+        raise Nope('Wrong snapshot')
+    # Cache one snapshot and only the updates after it. Resume at a checked
+    # part boundary. An incomplete file never reaches the offline worker.
+    for index, item in enumerate(packets,first+1):
+        if (item['version']!=index or type(item['size']) is not int or
+                not BASE < item['size'] <= LIMIT or not 0 <= item['lag'] < index):
             raise Nope('Invalid update metadata')
         weight(item['lag'])
-        dest = folder/f'{index}.bin'
-        if dest.exists() and sha(dest) == item['sha']:
-            continue
-        tmp = dest.with_suffix('.tmp')
-        with tmp.open('wb') as f:
-            for offset in range(0,size,SPEC['part']):
-                check()
-                f.write(request(f'packet/{index}/{offset}',ticket,
-                                length=min(SPEC['part'],size-offset)))
-        if sha(tmp) != item['sha']:
-            raise Nope('Wrong update digest')
-        tmp.replace(dest)
+    for index in range(1,first+1):
+        (folder/f'{index}.bin').unlink(missing_ok=True)
+    if first:
+        fetch(folder/'snapshot.bf16',f'snapshot/{first}',snap,ticket,check)
+    for index, item in enumerate(packets,first+1):
+        fetch(folder/f'{index}.bin',f'packet/{index}',item,ticket,check)
+
+
+def fetch(dest,route,item,ticket,check):
+    digest=item['sha']
+    if not re.fullmatch('[a-f0-9]{64}',digest):
+        raise Nope('Invalid update digest')
+    if dest.exists() and sha(dest)==digest:
+        return
+    dest.unlink(missing_ok=True)
+    tmp=dest.with_suffix('.partial')
+    marker=dest.with_suffix('.digest')
+    size=item['size']
+    if (not marker.exists() or marker.read_text('ascii')!=digest or
+            (tmp.exists() and tmp.stat().st_size>size)):
+        tmp.unlink(missing_ok=True)
+        marker.write_text(digest,'ascii')
+    part=SPEC['part']
+    offset=tmp.stat().st_size//part*part if tmp.exists() else 0
+    with tmp.open('r+b' if tmp.exists() else 'wb') as f:
+        f.truncate(offset)
+        f.seek(offset)
+        for pos in range(offset,size,part):
+            check()
+            f.write(request(f'{route}/{pos}',ticket,length=min(part,size-pos)))
+    if sha(tmp)!=digest:
+        tmp.unlink()
+        raise Nope('Wrong update digest')
+    tmp.replace(dest)
+    marker.unlink(missing_ok=True)
 
 
 class Pilot:
@@ -72,7 +107,10 @@ class Pilot:
         for item in self.assignment['history']:
             name = str(item['version'])+'.bin'
             shutil.copyfile(self.folder/name, wd/name)
-        save(wd/'pilot.json',dict(block=self.assignment['block'],history=self.assignment['history']))
+        snap=self.assignment.get('snapshot')
+        if snap:
+            shutil.copyfile(self.folder/'snapshot.bf16',wd/'snapshot.bf16')
+        save(wd/'pilot.json',dict(block=self.assignment['block'],history=self.assignment['history'],snapshot=snap))
 
     def pump(self, wd):
         pass  # The worker must exit before the numerical packet is submitted.
@@ -84,7 +122,7 @@ def show_receipt(root,event):
         ticket=(root/'session.token').read_text('ascii').strip()
         if not re.fullmatch('[A-Za-z0-9_-]{43}',ticket):
             raise ValueError
-        data=request('receipt',ticket)
+        data=request('legacy-receipt' if root.name=='full-study' else 'receipt',ticket)
         rows=data['checks']
         if not isinstance(rows,list) or not 1<=len(rows)<=SPEC['turns']:
             raise ValueError
@@ -127,7 +165,7 @@ def submit_turn(root,ticket,turn,launch,check,event,epoch=None):
             or (epoch and epoch!=assignment['epoch'])):
         raise Nope('Pilot changed')
     epoch=assignment['epoch']
-    folder=root/'pilot-v2'/sha256(ticket.encode('ascii')).hexdigest()/epoch
+    folder=root/'pilot-v3'/sha256(ticket.encode('ascii')).hexdigest()/epoch
     folder.mkdir(parents=True,exist_ok=True)
     dest=folder/str(turn)
     packet=dest/'packet.bin'
@@ -138,9 +176,10 @@ def submit_turn(root,ticket,turn,launch,check,event,epoch=None):
             best=calibrate(folder,launch)['selected']
             if not best:
                 raise Nope('No BF16 plan')
+            event('download')
             history(folder,ticket,assignment,check)
             dest.mkdir(exist_ok=True)
-            save(dest/'plan.json',dict(profile=best,block=assignment['block'],history=assignment['history']))
+            save(dest/'plan.json',dict(profile=best,block=assignment['block'],history=assignment['history'],snapshot=assignment.get('snapshot')))
             trial=launch(dest,SPEC['steps'],best,Pilot(folder,assignment))
             if trial['status']!='ok' or not packet.exists():
                 raise Nope('Incomplete local update')
@@ -149,7 +188,7 @@ def submit_turn(root,ticket,turn,launch,check,event,epoch=None):
         size=packet.stat().st_size
         digest=sha(packet)
         if (best not in PROBES or best=='torch-production' or
-                plan['block']!=assignment['block'] or plan['history']!=assignment['history']
+                plan['block']!=assignment['block'] or plan.get('snapshot')!=assignment.get('snapshot') or plan['history']!=assignment['history']
                 or assignment['profile'] not in (None,best)
                 or assignment['sha'] not in (None,digest) or not BASE<size<=LIMIT
                 or not 0<=assignment['offset']<size or assignment['offset']%SPEC['part']):
@@ -179,4 +218,27 @@ def participate(root,ticket,launch,check,event):
         folder=submit_turn(root,ticket,turn,launch,check,event,folder.name if folder else None)
     for index in range(1,SPEC['versions']+1):
         (folder/f'{index}.bin').unlink(missing_ok=True)
+    (folder/'snapshot.bf16').unlink(missing_ok=True)
+    (root/'finished').touch()
     show_receipt(root,event)
+
+
+def study_folder(root, start):
+    """Preserve old receipts. A new consent can resume or start a fresh ticket."""
+    folder = root/'full-long'
+    if not start and not (folder/'session.token').exists():
+        return root/'full-study'
+    return folder
+
+
+def reserve(app,root):
+    if not (root/'finished').is_file():
+        return app.reserve(root)
+    # Reserve first, so a daily enrollment limit never loses a receipt.
+    with tempfile.TemporaryDirectory(dir=root.parent) as temp:
+        path=Path(temp)
+        result=app.reserve(path)
+        root.rename(root.with_name('full-long-'+secrets.token_hex(8)))
+        root.mkdir(mode=0o700)
+        (path/'session.token').replace(root/'session.token')
+        return result
