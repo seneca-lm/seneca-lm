@@ -54,11 +54,103 @@ def joined(tmp_path,beta):
         trials={k:beta.collect(trial()) for k in ('torch-matched','fla-matched','torch-production')}
         profile=dict(gpu='RTX5080',os='Windows',trials=trials,selected='fla-matched')
         tickets=[inbox.issue() for _ in range(2)]
-        def post(i,op,n=0,data=b''):
-            return c.post(f'/v1/lab/b4/{op}/{n}',headers={'Authorization':'Bearer '+tickets[i]},content=data)
+        def post(i,op,n=0,data=b'',replay=False):
+            headers={'Authorization':'Bearer '+tickets[i]}
+            if replay:
+                headers['X-Seneca-Replay']='controls-v1'
+            if op=='receipt':
+                return c.get('/v1/lab/receipt',headers=headers)
+            return c.post(f'/v1/lab/b4/{op}/{n}',headers=headers,content=data)
         for i in range(2):
             assert post(i,'trials',data=json.dumps(profile).encode()).status_code==200
         yield post,inbox,tickets,profile
+
+
+@pytest.fixture
+def audit(monkeypatch,request):
+    monkeypatch.setenv('SENECA_LAB_REPLAY','1')
+    post,store,tickets,_=request.getfixturevalue('joined')
+    data=np.full(service.COUNT,.0001,dtype='<f4').tobytes()
+    before=post(0,'base')
+    assert before.status_code==200
+    r=post(0,'delta',data=data,replay=True)
+    assert r.status_code==200 and r.headers['X-Applied']=='1'
+    assert post(0,'delta',data=data,replay=True).content==r.content
+    return post,store,data
+
+
+def test_replay_requires_both_opt_ins(joined,monkeypatch):
+    from seneca.coordinator import lab_replay
+    post,store,_,_=joined
+    data=np.full(service.COUNT,.0001,dtype='<f4').tobytes()
+    assert post(0,'base').status_code==200
+    assert post(0,'delta',data=data,replay=True).status_code==200
+    assert lab_replay.claim(store) is None
+
+
+def test_replay_after_failure_keeps_base_and_block_and_does_not_apply_twice(audit,tmp_path):
+    from seneca.coordinator import lab_replay as queue, lab_replay_worker as worker
+    post,store,data=audit
+    assert post(1,'base').status_code==200
+    assert post(1,'delta',data=data).status_code==200  # legacy client
+    assert post(1,'receipt').json()['replays']==[]
+    assert post(0,'receipt').json()['replays'][0]['state']=='waiting'
+    assert not worker.once(store,[(0,tmp_path)],None,time.monotonic()+10)
+    for key,value in dict(vendor='0x1002',mem_info_vram_total=32*2**30,
+                          mem_info_vram_used=0,gpu_busy_percent=40).items():
+        (tmp_path/key).write_text(str(value))
+    devices=[(0,tmp_path),(1,tmp_path)]
+    assert not worker.once(store,devices,None,time.monotonic()+10)
+    (tmp_path/'gpu_busy_percent').write_text('0')
+    used=[]
+    def run(job,index,path,check):
+        used.append(index)
+        assert job['block']==0 and job['base']==bytes(service.SIZE) and job['case']=='fla-matched'
+        if index==0:
+            raise RuntimeError('lost GPU')
+        check()
+        return data
+    for _ in range(2):
+        assert worker.once(store,devices,run,time.monotonic()+10)
+    assert used==[0,1] and queue.claim(store) is None
+    assert post(0,'receipt').json()['replays']==[
+        dict(turn=0,state='checked',cosine=pytest.approx(1.),ratio=pytest.approx(1.))]
+    with store.db() as db:
+        assert db.execute('SELECT max(version) FROM b4_models').fetchone()[0]==2
+        assert db.execute('SELECT delta FROM b4_replays').fetchone()[0] is None
+
+
+def test_crashed_replay_lease_and_late_result(audit):
+    from seneca.coordinator import lab_replay as queue
+    post,store,data=audit
+    with ThreadPoolExecutor(2) as pool:
+        claims=list(pool.map(queue.claim,[store,store]))
+    assert claims.count(None)==1
+    lost=next(c for c in claims if c)
+    assert post(0,'receipt').json()['replays'][0]['state']=='running'
+    with store.db() as db:
+        db.execute('UPDATE b4_replays SET until=0')
+    again=queue.claim(store)
+    assert again['owner']!=lost['owner']
+    assert not queue.renew(store,lost) and not queue.finish(store,lost,data)
+    opposite=(-np.frombuffer(data,'<f4')).astype('<f4').tobytes()
+    assert queue.finish(store,again,opposite)
+    assert post(0,'receipt').json()['replays'][0]['cosine']==pytest.approx(-1)
+    cleanup(store,int(time.time())+23*86400)
+    with store.db() as db:
+        assert db.execute('SELECT count(*) FROM b4_replays').fetchone()[0]==0
+
+
+def test_replay_retry_budget_and_invalid_values(audit):
+    from seneca.coordinator import lab_replay as queue
+    post,store,data=audit
+    for _ in range(queue.ATTEMPTS):
+        job=queue.claim(store)
+        with pytest.raises(ValueError):
+            queue.finish(store,job,bytes(service.SIZE))
+        assert queue.finish(store,job)
+    assert queue.claim(store) is None
+    assert post(0,'receipt').json()['replays'][0]['state']=='failed'
 
 
 def test_online_lag_concurrent_and_idempotent(joined):
@@ -139,6 +231,20 @@ def test_tuning_excludes_fp32_and_high_pressure(tmp_path,beta):
     assert report['selected']=='fla-matched'
     assert 'fla-lean' in report['trials']
     service.validate_trials(report)
+    assert beta.calibrate(tmp_path,None)==report
+
+
+def test_retry_missing_fla_only_before_profile_is_saved(tmp_path,beta):
+    dest=tmp_path/'fla-matched'
+    dest.mkdir()
+    (dest/'trial.json').write_text(json.dumps(trial(status='unavailable')))
+    calls=[]
+    def run(folder,n,case):
+        calls.append(case)
+        return trial(status='unavailable' if case=='fla-matched' else 'ok')
+    report=beta.calibrate(tmp_path,run)
+    assert calls.count('fla-matched')==1
+    assert report['trials']['fla-matched']['status']=='unavailable'
     assert beta.calibrate(tmp_path,None)==report
 
 

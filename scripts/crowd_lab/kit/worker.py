@@ -83,6 +83,13 @@ def run(case,cache,out,n):
         return dict(status='low_budget')
     c.vram_budget.auto_detect_vram_budget()
     budget=min(c.device_state.memory_config['ram_gb'],cap)
+    if 'SENECA_DESKTOP_CAP' in os.environ:
+        limit = float(os.environ['SENECA_DESKTOP_CAP'])
+        if not math.isfinite(limit) or limit <= 0:
+            raise ValueError('Bad VRAM limit')
+        budget = min(budget, limit)
+        torch.cuda.set_per_process_memory_fraction(min(cap,limit,total)/total, d)
+        c.vram_budget.apply_vram_override(budget)
     c.device_state.memory_config['ram_gb']=budget
     policy=(schedule(budget,total,kind,backend,gpu) if case=='auto-bf16'
             else settings(case,budget,total,gpu,backend))
@@ -94,6 +101,13 @@ def run(case,cache,out,n):
     torch.manual_seed(7)
     exchange=(out/'base.bin').exists()
     offset=0
+    pilot=(out/'pilot.json').exists()
+    if pilot:
+        import full_gpu
+        block=json.loads((out/'pilot.json').read_text('ascii'))['block']
+        if not 0 <= block < 24:
+            raise ValueError('Wrong pilot block')
+        offset=2*4097*2*(16+block*n)
     if exchange:
         import exchange_gpu
         block=int((out/'block').read_text('ascii'))
@@ -130,6 +144,8 @@ def run(case,cache,out,n):
     ie = weights._load_safetensors_flat(cache/'engram_bf16.safetensors',table.numel(),'engram')
     if not c.config.ENGRAM_ACTIVE or iw.dtype != torch.bfloat16 or ie.dtype != iw.dtype:
         raise ValueError('Snapshot mismatch')
+    if pilot:
+        iw,ie=full_gpu.replay(out,iw,ie)
     with torch.no_grad():
         model.load_base_weights(iw)
         table.copy_(ie.view_as(table))
@@ -149,7 +165,7 @@ def run(case,cache,out,n):
     ob,oe = c.adamw._build_optimizers(model,lr=1e-4,force_mode=opt,force_lr=True)
     if not any('8bit' in type(o).__name__ for o in ob.opts):
         return dict(status='needs_adam8')
-    warmup=1 if exchange else 10
+    warmup=1 if exchange or pilot else 10
     guard = c.guard._NonFiniteGuard(warmup_steps=warmup,base_lr=1e-4,eng_lr=1e-4)
     class Fixed(c.degrade_ladder.DegradeLadder):
         def step_down(self,emit):
@@ -203,13 +219,23 @@ def run(case,cache,out,n):
         publish('training',len(ce),torch.cuda.memory_reserved()/2**30,rate(len(ce),times),ce[-1])
     if not all(map(math.isfinite,ce+objective)):
         return dict(status='grad_error')
-    if n==TRIAL or exchange:
+    if n==TRIAL or exchange or pilot:
         if exchange:
             progress['phase']='exchange'
             snapshot(out)
             del ob,oe,guard,prefix
             exchange_gpu.finish(out,model,controls,iw,ie,ROOT,ladder.loss_chunk)
-        first=0 if exchange else 1
+        if pilot:
+            progress['phase']='encode'
+            snapshot(out)
+            fields=dict(taskId='seneca-pilot',loss=sum(ce)/n,localSteps=n,tokensProcessed=n*8192)
+            extra=dict(controlCodec=spk3.TAG, actualSteps=n, crossCheckUsed=False)
+            path,_,_=delta_encode.encode(model,iw,ie.view_as(table),fields,extra,emit)
+            try:
+                full_gpu.strip_container(path,out)
+            finally:
+                Path(path).unlink(missing_ok=True)
+        first=0 if exchange or pilot else 1
         plan.update(ckpt=int(model.ckpt_blocks),chunk=ladder.loss_chunk,serial=bool(model.serial_cohort_rows))
         return dict(**plan,status='ok',steps=n,precision='bf16' if bf else 'fp32',
                     tok_s=round((n-first*8)*8192/sum(times[first:]),2),
@@ -245,7 +271,7 @@ if __name__ == '__main__':
     case,cache,out,count = sys.argv[1:]
     n = int(count)
     if (case not in (*PROBES,'auto-bf16') or n not in (*STEPS,TRIAL,8)
-            or (n in STEPS and case=='torch-production') or (n==8)!=(Path(out)/'base.bin').exists()):
+            or (n in STEPS and case=='torch-production') or (n==8)!=((Path(out)/'base.bin').exists() or (Path(out)/'pilot.json').exists())):
         raise ValueError('Unexpected test')
     sys.argv = ['worker.py']
     out = Path(out)

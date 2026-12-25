@@ -30,6 +30,7 @@ def complete(out, n):
         return False
 
 def invoke(python, cache, out, scratch, n, check=None, extra=None, *, case='auto-bf16', relay=None):
+    from setup_env import first_device
     trial=n==TRIAL or relay is not None
     if n not in (*STEPS,TRIAL,8) or (n==8)!=(relay is not None) or case not in (*PROBES,'auto-bf16'):
         raise ValueError('Unknown measurement')
@@ -43,7 +44,7 @@ def invoke(python, cache, out, scratch, n, check=None, extra=None, *, case='auto
         app=wd/'app'
         shutil.copytree(ROOT/'src',app)
         shutil.copyfile(scratch.parent/'windows.bin', app/'windows.bin')
-        for script in ('protocol.py','sketch.py','study.py','live_view.py','profiles.py','exchange_gpu.py'):
+        for script in ('protocol.py','sketch.py','study.py','live_view.py','profiles.py','exchange_gpu.py','full_gpu.py','full_wire.py'):
             shutil.copyfile(ROOT/script,app/script)
         shutil.copyfile(ROOT/'worker.py',app/'offline_test.py')
         env={k:v for k,v in os.environ.items() if not k.upper().startswith(
@@ -55,7 +56,9 @@ def invoke(python, cache, out, scratch, n, check=None, extra=None, *, case='auto
             HF_HUB_OFFLINE='1',HF_HUB_DISABLE_IMPLICIT_TOKEN='1',TRANSFORMERS_OFFLINE='1',
             HF_DATASETS_OFFLINE='1',CROWDGPT_NO_UPDATE='1',PYTHONNOUSERSITE='1',
             PYTHONUTF8='1',PYTHONUNBUFFERED='1',OMP_NUM_THREADS='6',MKL_NUM_THREADS='6',
-            TORCHINDUCTOR_COMPILE_THREADS='1',RAYON_NUM_THREADS='8',CUDA_VISIBLE_DEVICES='0',HIP_VISIBLE_DEVICES='0')
+            TORCHINDUCTOR_COMPILE_THREADS='1',RAYON_NUM_THREADS='8',**first_device())
+        if os.environ.get('SENECA_DESKTOP')=='1' and 'SENECA_DESKTOP_CAP' in os.environ:
+            env['SENECA_DESKTOP_CAP']=os.environ['SENECA_DESKTOP_CAP']
         if extra:
             env.update(extra)
         if check:
@@ -78,8 +81,10 @@ def invoke(python, cache, out, scratch, n, check=None, extra=None, *, case='auto
             record=json.loads(source.read_text('ascii')) if source.exists() else {}
             return dict(**record,status=reason)
         with (out/'run.log').open('wb') as log:
+            own_group=os.name!='nt' and os.environ.get('SENECA_DESKTOP')!='1'
             p=subprocess.Popen([str(python),'-B','-X','utf8','offline_test.py',case,str(cache),str(wd),str(n)],
-                cwd=app,env=env,stdout=log,stderr=subprocess.STDOUT,start_new_session=os.name!='nt')
+                cwd=app,env=env,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,
+                start_new_session=own_group)
             try:
                 next_check=0
                 while p.poll() is None:
@@ -97,7 +102,7 @@ def invoke(python, cache, out, scratch, n, check=None, extra=None, *, case='auto
                 view.refresh(out/'run.log',time.monotonic()-t0,final=True)
             finally:
                 if p.poll() is None:
-                    if os.name=='nt':
+                    if not own_group:
                         p.kill()
                     else:
                         os.killpg(p.pid,signal.SIGKILL)
@@ -109,6 +114,8 @@ def invoke(python, cache, out, scratch, n, check=None, extra=None, *, case='auto
         if trial:
             if relay:
                 relay.pump(wd)
+            if (wd/'journal.bin').is_file() and result['status']=='ok':
+                (wd/'journal.bin').replace(out/'packet.bin')
             return result
         if result['status']!='ok':
             return stopped(out,wd,result['status'],time.monotonic()-t0)

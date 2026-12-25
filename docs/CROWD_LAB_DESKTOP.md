@@ -1,0 +1,36 @@
+# SENECA desktop study and optional model pilot
+
+## Running a review build
+
+1. Use a checkout of CrowdGPT that contains commit `9cea61090176e93e5b2a607641066f00fa8f1bdc`. The builder reads Git objects at this revision and ignores local changes in that checkout.
+2. Run `python scripts/crowd_lab/build_release.py ../CrowdGPT SENECA-Lab.zip` in the SENECA repository. Extract to a clean directory and run `python -I -B SENECA-Lab/start.py --check`. The check needs neither a GPU nor an account.
+3. Review the entire ZIP and compare its SHA-256 with the pin in the companion CrowdGPT desktop change. The public Beta 4.2 ZIP is standalone only and lacks the desktop entry point. Keep it unchanged. Publish the exact reviewed bytes as `SENECA-Lab.zip` under `lab-v1.0.0-beta.4.3` after approval. Verify the public download against the client pin before releasing CrowdGPT. If the hash changes, review the new artifact and update the pin before signing CrowdGPT. Keep the existing standalone release available.
+4. For a local desktop check before publication, copy the verified ZIP to `~/.cache/crowdgpt-lab/<sha256>.zip` with the exact lower-case digest as the filename. The desktop rechecks it on every launch. Never bypass verification.
+
+The desktop offers two tests. **Speed** benchmarks locally without enrollment. **Async** requires consent to share compressed model updates and the selected BF16 profile. Each test checks the runtime before offering an isolated installation. Each prompt accepts one answer bound to that request. Closing the input pipe requests cancellation. Only numeric progress and allowlisted events from lines starting with `LAB ` belong in the dashboard. The benchmark subprocess runs with the desktop user's OS permissions and receives no SENECA ticket.
+
+## Enabling Async in an isolated lab
+
+Run the coordinator and verifier on one Linux host. Set `SENECA_LAB_INBOX` to the private study directory and enable **both** `SENECA_LAB_FULL_PILOT=1` and `SENECA_LAB_REPLAY=1` on both processes. Start the coordinator first. Otherwise the desktop fails before enrollment on a missing or incompatible pilot. The verifier must run separately. No public client may claim a job or supply a verdict.
+
+The desktop uses existing enrollment to obtain a separate study ticket. Any valid inbox ticket can join, so restrict enrollment for supervised tests. Serve HTTPS with support for 4 MiB requests and retain the normal study rate limits. Reserve at least 4 GiB on local disk. The study caps assignments at 24, accepted versions at six and blocks per ticket at three. Access closes 24 hours after the first assignment. The new `full-v2.sqlite3` journal ignores earlier unverified state. It contains partial, rejected and accepted packets. After the study stop both services, retain only authorised results and remove this journal offline. Ticket expiry alone does not erase the journal.
+
+Use the reviewed, extracted kit and an isolated ROCm Python environment with the benchmark dependencies, FastAPI and compatible FLA. Stage the fixed model files and a verified `windows.bin` under the cache directory for this experiment. Keep code, models and cache separate from the inbox. Set `SENECA_LAB_INBOX` to the existing inbox. A supervised example with two allowed HIP indices follows.
+
+```sh
+python -m seneca.coordinator.lab_replay_worker --full --kit /path/to/SENECA-Lab \
+  --cache /path/to/cache --model /path/to/frozen-weights --locks /path/to/gpu-locks \
+  --devices 0 1 --minutes 60 --attempts 3
+```
+
+The service allows one replay at a time and requires unmasked HIP indices, readable Linux PCI counters and AMD GPUs with at least 30 GiB. It checks twice for less than 512 MiB in use and at most 5% activity. Other local schedulers should honour the same `gpuN.lock` files. An idle sample alone cannot reserve a GPU against unrelated programs. A `STOP` file in the lock directory or inbox cooperatively stops the worker. The time and attempt limits bound each invocation. Pending checks remain until another invocation or ticket expiry.
+
+## What gets verified
+
+1. The desktop checks `GET /v1/lab/full/study` for protocol 2. A ticket-authenticated `POST /v1/lab/full/turn/{turn}` fixes a data block and the current verified model version. Clients reconstruct that version from a pinned initial checkpoint and the ordered, hashed updates available through `GET /v1/lab/full/packet/{version}/{pos}`.
+2. Each block runs eight BF16 microsteps. The compressed difference from that exact base is uploaded in resumable parts to `PUT /v1/lab/full/turn/{turn}/{pos}` with epoch, SHA-256, size and profile. A complete valid upload enters the queue. The client can immediately request the next block. Unverified packets never enter model history.
+3. The verifier independently repeats the block using the original version, data and kernel profile. Device-specific memory settings can differ. The GPU gets the verified history only. The coordinator compares the submitted and recomputed updates locally. It renews a 120-second lease during work. On failure it tries another available GPU, with at most three claims per update. If the verifier process dies it must be restarted. An expired claim cannot publish a result.
+4. The comparison covers all decoded values. Sparse indices and Q4 row IDs are aligned, with absent entries treated as zero. Five groups must pass independently. They are the 151,441 controls together, sparse weights, Q4 Engram rows, combined SPK3 and the whole update. Each needs nonzero finite norms, cosine at least 0.5 and a larger-to-smaller norm ratio of at most 4. These are lab thresholds. Component checks prevent the large tensors from hiding a failed component. This checks agreement, not the honesty of individual participants or model convergence.
+5. A passing job advances the journal exactly once in a transaction. The lag is the verified version just before acceptance minus the assigned version. Apply the raw update in version order at weight `32 / (32 + lag)` when reconstructing the model. The replay itself never adds a second update. A mismatch is rejected. An exhausted verifier is reported separately. `GET /v1/lab/full/receipt` shows only the ticket's own checks. The desktop reports counts and the lowest cosine and highest ratio across completed checks.
+
+This bounded pilot uses additive updates and a trusted local verifier. The standalone controls study, frozen reference comparisons, CrowdGPT model, production optimizer and rewards are independent. To stop the pilot, stop the worker and disable the full pilot flag before restarting SENECA.

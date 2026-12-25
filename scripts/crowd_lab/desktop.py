@@ -1,0 +1,218 @@
+"""Opt-in desktop protocol. Only LAB JSON lines go to the dashboard."""
+import json
+import os
+import shutil
+import sys
+import threading
+import queue
+import math
+import re
+import tempfile
+from pathlib import Path
+
+from benchmark import run
+from profiles import LAB
+from study import PLAN
+from transfer import Nope
+
+MODES = ('speed', 'controls', 'reference', 'all', 'pilot')
+
+
+def event(name, **fields):
+    print('LAB ' + json.dumps(dict(event=name, **fields), allow_nan=False), flush=True)
+
+
+def watch_parent(cancel, replies=None):
+    # One optional setup answer. EOF always cancels, including after an answer.
+    try:
+        choice = os.read(0, 1)
+        if replies is not None and choice in (b'y', b'n'):
+            replies.put(choice)
+            os.read(0, 1)
+    finally:
+        cancel.set()
+
+
+def ask(replies, check, fallback, minimum):
+    event('offer', phase='torch' if fallback else 'required', space=minimum)
+    while True:
+        check()
+        try:
+            answer = replies.get(timeout=.25)
+        except queue.Empty:
+            continue
+        check()
+        if answer == b'y':
+            event('installing')
+            return True
+        if not fallback:
+            raise InterruptedError
+        event('torch_only')
+        return False
+
+
+def show_checks(app, root):
+    # A receipt is read-only. Never join or start another GPU run to refresh it.
+    try:
+        ticket = (root/'session.token').read_text('ascii').strip()
+        if not re.fullmatch(r'[A-Za-z0-9_-]{43}',ticket):
+            raise ValueError
+        rows = app.call('receipt',ticket).get('replays',[])
+        if not isinstance(rows,list) or len(rows)>LAB['exchanges']:
+            raise ValueError
+        done = [r for r in rows if r['state']=='checked']
+        values = [float(r['cosine']) for r in done]
+        if not all(math.isfinite(v) and -1<=v<=1 for v in values):
+            raise ValueError
+        event('checks', total=LAB['exchanges'], steps=len(done),
+              pending=sum(r['state'] in ('waiting','running') for r in rows),
+              failed=sum(r['state']=='failed' for r in rows),
+              cosine=min(values,default=None))
+    except (OSError,ValueError,TypeError,KeyError,AttributeError,Nope):
+        event('checks_unavailable')
+
+
+def execute(app, mode, install, check):
+    root = app.FOLDER
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with app.locked():
+        check()
+        if mode=='pilot_receipt':
+            from full_client import show_receipt
+            show_receipt(root/'full-study',event)
+            event('done')
+            return
+        if mode in ('controls','receipt'):
+            root = root/'desktop-async'
+            root.mkdir(mode=0o700,exist_ok=True)
+            if mode=='receipt':
+                show_checks(app,root)
+                event('done')
+                return
+        if mode in ('reference', 'all') and (root/'received.txt').exists():
+            event('saved')
+            return
+        if mode == 'pilot':
+            from full_client import available
+            available()
+            # Keep full updates and their enrollment separate from the reference receipt.
+            root = root/'full-study'
+            root.mkdir(mode=0o700, exist_ok=True)
+        event('setup')
+        exe = app.choose(app.WORK, install=install)
+        if not exe:
+            event('no_runtime')
+            return
+        if shutil.disk_usage(app.WORK).free < (8 if mode == 'pilot' else 6)*2**30:
+            raise RuntimeError('Insufficient space')
+        check()
+        if mode != 'speed':
+            study = app.call('study')
+            if study.get('assignment') != PLAN or study.get('beta4') != LAB:
+                raise Nope('Study changed')
+        event('download')
+        app.prepare_windows(exe)
+        app.verify_windows(app.WORK/'windows.bin')
+        check()
+        data = app.checkpoint()
+        app.verify(data)
+        check()
+
+        def launch(dest, n, case, relay=None):
+            check()
+            event('stage', case=case, total=n)
+            value = app.invoke(exe, data, dest, app.WORK/'cache', n,
+                               check=check, case=case, relay=relay)
+            check()
+            if isinstance(value, dict) and value.get('status') == 'ok':
+                event('result', case=case, speed=value['tok_s'], loss=value['ce'],
+                      reserved=value['peak_mib']/1024)
+            elif case == 'fla-matched' and isinstance(value, dict) and value.get('status') == 'unavailable':
+                event('skipped', case=case, phase='unavailable')
+            elif n in app.STEPS and app.complete(dest, n):
+                row = json.loads((dest/'result.json').read_text('utf-8'))
+                event('result', case=case, speed=(n-8)*8192/sum(row['seconds'][1:]),
+                      loss=sum(row['ce'][8:])/(n-8), reserved=max(row['reserved'])/1024)
+            return value
+
+        if mode == 'speed':
+            # Do not reuse stale calibration, register, or consume an online study slot.
+            with tempfile.TemporaryDirectory(dir=root) as folder:
+                selected = run(Path(folder), None, launch, mode)
+                event('recommended', case=selected)
+            event('done')
+            return
+        if mode=='controls' and (root/'finished').is_file():
+            # Keep the previous ticket available if setup, consent or joining fails.
+            with tempfile.TemporaryDirectory(dir=root.parent) as temp:
+                ticket, reply = app.reserve(Path(temp))
+                prev = root.parent/'desktop-async.previous'
+                if (prev/'finished').is_file() and not prev.is_symlink():
+                    shutil.rmtree(prev)
+                root.rename(prev)
+                root.mkdir(mode=0o700)
+                (Path(temp)/'session.token').replace(root/'session.token')
+        else:
+            ticket, reply = app.reserve(root)
+        if mode == 'pilot':
+            from full_client import participate
+            participate(root, ticket, launch, check, event)
+            event('done')
+            return
+        if reply['state'] == 'invalid':
+            raise Nope('Invalid submission')
+        if reply['state'] == 'waiting' and not (root/'failure.json').exists():
+            if mode == 'controls' or not all(app.complete(root/str(n), n) for n in app.STEPS):
+                run(root, ticket, launch, mode)
+        check()
+        if mode == 'controls':
+            for turn in range(LAB['exchanges']):
+                path = root/f'exchange-{turn}'/'exchange.json'
+                if not path.exists():
+                    raise Nope('No completed control exchange')
+                r = json.loads(path.read_text('ascii'))
+                event('exchange', lag=r['lag'], weight=r['weight'], steps=turn+1,
+                      total=LAB['exchanges'], loss=r.get('ce',{}).get('after'))
+            (root/'finished').touch()
+            show_checks(app,root)
+        elif reply['state'] in ('waiting', 'uploading'):
+            event('upload')
+            archive = app.package(root)
+            check()
+            reply = app.upload(ticket, archive)
+            if reply['state'] not in ('queued','checking','awaiting_reference','complete'):
+                raise Nope('Receipt missing')
+            (root/'received.txt').write_text(reply['sha256'][:12], encoding='ascii')
+        event('incomplete' if (root/'failure.json').exists() else 'done')
+
+
+def main(app, args):
+    if (len(args) != 3 or args[0] not in (*MODES,'receipt','pilot_receipt') or args[1] not in ('existing','install','ask')
+            or args[2] != 'consent-v1'):
+        raise SystemExit(2)
+    if os.name != 'nt':
+        os.umask(0o077)
+    os.environ['SENECA_DESKTOP'] = '1'
+    cancel = threading.Event()
+    replies = queue.Queue()
+    threading.Thread(target=watch_parent, args=(cancel,replies), daemon=True).start()
+
+    def check():
+        if cancel.is_set():
+            raise InterruptedError('Cancelled')
+
+    try:
+        install = args[1]=='install'
+        if args[1]=='ask':
+            def install(fallback, minimum):
+                return ask(replies,check,fallback,minimum)
+        execute(app, args[0], install, check)
+    except InterruptedError:
+        event('cancelled')
+        sys.exit(2)
+    except Nope:
+        event('unavailable')
+        sys.exit(3)
+    except Exception:
+        event('failed')
+        sys.exit(1)

@@ -17,8 +17,11 @@ if not exist "%PY%" set "PY=%LOCALAPPDATA%\CrowdGPT\.venv\Scripts\python.exe"
 if not exist "%PY%" set "PY=%USERPROFILE%\.venvs\crowdgpt\Scripts\python.exe"
 if not exist "%PY%" set "PY=python"
 set "MODE="
+if /I "%~1"=="--setup" set "MODE=--setup"
 if /I "%~1"=="--check" set "MODE=--check"
 if /I "%~1"=="--results" set "MODE=--results"
+if not "%~1"=="" if not defined MODE exit /b 2
+if not "%~2"=="" exit /b 2
 "%PY%" -I -B -X utf8 start.py %MODE%
 set "RC=%ERRORLEVEL%"
 if not defined MODE pause
@@ -50,7 +53,8 @@ def build(repo,output):
         end=int(size)
         files['kit/src/'+name]=content[:end]
         content=content[end+1:]
-    for name in ('kit/session.py','kit/worker.py','kit/sketch.py','kit/protocol.py','kit/study.py','kit/live_view.py','kit/profiles.py','kit/exchange_gpu.py','start.py','benchmark.py','online.py','transfer.py','README.md','build_release.py'):
+    files['kit/full_wire.py']=(BASE.parents[1]/'seneca/full_wire.py').read_bytes().replace(b'\r\n',b'\n')
+    for name in ('full_client.py','kit/full_gpu.py','desktop.py','kit/gpu_check.py','kit/setup_env.py','kit/wheels.json','kit/session.py','kit/worker.py','kit/sketch.py','kit/protocol.py','kit/study.py','kit/live_view.py','kit/profiles.py','kit/exchange_gpu.py','start.py','benchmark.py','online.py','transfer.py','README.md','build_release.py'):
         files[name]=(BASE/name).read_bytes().replace(b'\r\n',b'\n')
     files['LICENSE']=files['kit/src/LICENSE']
     files['START.cmd']=CMD.replace('\n','\r\n').encode('ascii')

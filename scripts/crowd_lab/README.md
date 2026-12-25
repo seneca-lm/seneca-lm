@@ -1,16 +1,36 @@
-# SENECA Lab beta 4
+# SENECA Lab beta 4.3
 
 Compare Crowd-v1.7 GPU settings, contribute three short asynchronous updates and run a fixed cross-check against a Radeon AI PRO R9700. The whole session runs separately from community training.
 
 ## Start
 
-1. Close CrowdGPT and games. Download **SENECA-Lab.zip** from the [release](https://github.com/seneca-lm/seneca-lm/releases/tag/lab-v1.0.0-beta.4) and extract it to a writable folder.
+1. Close CrowdGPT and games. Download **SENECA-Lab.zip** from the [release](https://github.com/seneca-lm/seneca-lm/releases/tag/lab-v1.0.0-beta.4.3) and extract it to a new folder. [Terminal instructions](https://seneca-lm.net/#install) are also available.
 2. On Windows, double-click **START.cmd**. On Linux or WSL2, run `bash start.sh` from the extracted folder.
-3. Read the notice and press **Y** to participate. Keep the console open until the upload receipt appears.
+3. Read the notice and press **Y** to participate. The launcher checks FLA and Triton automatically before GPU work. If it offers a separate install, press **Y** to install or **Enter** to keep using Torch. Without a usable Torch environment, Enter exits before registration. Leave the console open until the receipt appears.
 
-You need CrowdGPT Full or a compatible environment with CUDA or ROCm PyTorch, native BF16, bitsandbytes AdamW8bit and at least 6 GiB free disk space. FLA needs fla-core 0.6.2 and compatible Triton. Blackwell needs Triton 3.7.1 or later. The launcher leaves packages unchanged. Without compatible FLA, it records the missing comparison and continues with Torch.
+You need a native BF16 GPU and a compatible driver. Allow 6 GiB free for the test with an existing GPU PyTorch environment such as CrowdGPT Full. SENECA checks for bitsandbytes AdamW8bit, fla-core 0.6.2 and Triton 3.3.0 or later (3.7.1 on Blackwell). It checks the Gated DeltaNet import and prefers a compatible installation even when it finds Torch alone first. If setup is unavailable or fails, a working Torch environment can still run the study. The short benchmarks measure which kernel works best.
 
-Beta 4 reuses verified model data and starts a fresh test. The launcher reuses completed beta 4 stages on restart. Press Ctrl+C to stop. Use `START.cmd --results` or `bash start.sh --results` to see saved local results offline. The `--check` option verifies extracted files without network or GPU work. The server checks the two reference packets separately after upload.
+Beta 4.3 resumes the same Beta 4 study, including verified model files, saved stages and upload receipts. A saved benchmark profile stays fixed for that run. If you already finished, no new run is needed. Press Ctrl+C to stop. Use `START.cmd --results` or `bash start.sh --results` to see saved results offline. The `--check` option verifies packaged files without network or GPU work.
+
+## Optional CrowdGPT desktop entry
+
+Open **SENECA Lab** in the desktop app. The client checks your GPU, Triton and FLA at the start of either test. When a compatible setup is missing, you can approve a separate installation on supported systems. Choose **Use Torch only** if available or cancel. Open **Options** to schedule a test or limit monthly usage. The desktop uses the first visible GPU and your selected memory budget.
+
+* **Speed** compares GPU settings and recommends a BF16 profile with its measured speed, peak reserved memory and next-token loss. Files may download on first use. Your results stay on this computer.
+* **Async** trains three short blocks. Each sends your BF16 profile and the full compressed SPK3 and Q4 update to SENECA for independent GPU verification. The next block can start as soon as the upload finishes. Other enrolled testers can download verified updates. Budget up to 340 MB up and 570 MB down in addition to setup.
+* **Check last Async result** retrieves your receipt without running a GPU job. Pending means the verifier has not finished. Only verified updates count toward the shared test model. A delayed update passed after another update was accepted.
+
+Stopping ends local work. It cannot retract uploads. The pilot has a separate ticket and a three-block limit per ticket. Resume interrupted uploads with the same ticket. The standalone study below retains the original controls experiment and the 24 and 600 step comparisons. Only the desktop enforces the monthly time limit.
+
+## Optional dependency setup
+
+Run `START.cmd --setup` or `bash start.sh --setup` to check for a complete environment including FLA, without enrolling, training or uploading. If needed, approve the separate download with **Y**. The installer uses a private virtual environment under `%LOCALAPPDATA%\SenecaF17` or `~/.cache/seneca-falcon-v1`. It downloads several GB of binary packages from PyTorch and PyPI, checks dependencies and probes the GPU. It leaves existing Python environments, system packages and drivers unchanged.
+
+- Use standard 64-bit x86 CPython 3.11–3.14 with venv. On Linux and WSL2, use glibc 2.28 or newer, a C compiler and Python headers. On Ubuntu the packages are typically `build-essential`, `python3-dev` and `python3-venv` for the default system Python.
+- NVIDIA on Windows, Linux or WSL2 requires a working `nvidia-smi`. The launcher selects CUDA 13.0 with driver branch 580 or newer, or CUDA 12.6 for supported pre-Blackwell GPUs on branches 560–579. Allow 22 GiB free including temporary files and the test.
+- AMD automatic setup targets supported Linux GPUs with ROCm 7.2 installed under `/opt/rocm` and access to `/dev/kfd`. Allow 32 GiB free. For AMD Windows and other configurations, use an existing compatible environment.
+
+The package check verifies the launcher files. The setup check verifies the GPU runtime and imports. Actual speed and memory use are measured only when you join the study.
 
 ## What happens
 
@@ -34,4 +54,4 @@ Other enrolled testers receive the shared control weights. This state persists b
 
 ## Source
 
-The ZIP contains readable Python source and the pinned CrowdGPT client code under its original GPLv3 license, including its notices. The SENECA test harness in this directory is distributed under GPLv3. See LICENSE in the ZIP and the [pinned upstream source](https://github.com/Vxtzq/CrowdGPT/tree/9cea61090176e93e5b2a607641066f00fa8f1bdc). Build with `python build_release.py /path/to/CrowdGPT /path/to/SENECA-Lab.zip` using Python 3.11+ and a checkout containing that commit.
+The ZIP contains readable Python source and the pinned CrowdGPT client code under its original GPLv3 license, including its notices. The SENECA test harness in this directory is distributed under GPLv3. See LICENSE in the ZIP and the [pinned upstream source](https://github.com/Vxtzq/CrowdGPT/tree/9cea61090176e93e5b2a607641066f00fa8f1bdc). From the SENECA source checkout, build with `python scripts/crowd_lab/build_release.py /path/to/CrowdGPT /path/to/SENECA-Lab.zip` using Python 3.11+ and a checkout containing that commit.

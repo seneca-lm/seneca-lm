@@ -17,11 +17,13 @@ def save(path,obj):
     tmp.replace(path)
 
 
-def send(ticket,op,turn,body=b''):
+def send(ticket,op,turn,body=b'',*,replay=False):
     path=f'{SITE}/b4/{op}/{turn}'
     headers={'Authorization':'Bearer '+ticket,'Content-Type':'application/octet-stream',
              'Cache-Control':'no-store','User-Agent':'SENECA-Lab/1.0-beta.4'}
     size={'base':SIZE,'delta':2*SIZE,'metrics':0,'trials':0}[op]
+    if replay and op=='delta':
+        headers['X-Seneca-Replay']='controls-v1'
     for attempt in range(3):
         try:
             req=urllib.request.Request(path,data=body,headers=headers,method='POST')
@@ -46,9 +48,10 @@ class Relay:
         self.folder=folder
         self.sent=False
         self.done=False
+        self.request_replay=False
 
     def request(self,op,body=b''):
-        return send(self.ticket,op,self.turn,body)
+        return send(self.ticket,op,self.turn,body,replay=self.request_replay)
 
     def prepare(self,wd):
         raw,headers=self.request('base')

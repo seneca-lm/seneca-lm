@@ -3,10 +3,13 @@ import asyncio
 import hashlib
 import json
 import math
+import os
 import re
 import time
 
 from fastapi import HTTPException, Request, Response
+
+from seneca.coordinator import lab_replay
 
 COUNT = 151441
 SIZE = 4 * COUNT
@@ -64,6 +67,7 @@ def parse(raw):
 
 def init(store):
     with store.db() as db:
+        lab_replay.init(db)
         db.execute("""CREATE TABLE IF NOT EXISTS b4_models (
                    version INTEGER PRIMARY KEY, weights BLOB NOT NULL)""")
         db.execute("INSERT OR IGNORE INTO b4_models VALUES(0,zeroblob(?))",(SIZE,))
@@ -80,6 +84,7 @@ def clean(db):
     # Retain only the current model and states still needed to resume a live ticket.
     db.execute("DELETE FROM b4_rounds WHERE id NOT IN (SELECT id FROM jobs)")
     db.execute("DELETE FROM b4_trials WHERE id NOT IN (SELECT id FROM jobs)")
+    db.execute("DELETE FROM b4_replays WHERE id NOT IN (SELECT id FROM jobs)")
     db.execute("""DELETE FROM b4_models WHERE version < (SELECT max(version) FROM b4_models)
                   AND version NOT IN (SELECT base FROM b4_rounds UNION
                   SELECT applied FROM b4_rounds WHERE applied IS NOT NULL UNION
@@ -90,7 +95,7 @@ def snapshot(db,version):
     return db.execute('SELECT weights FROM b4_models WHERE version=?',(version,)).fetchone()[0]
 
 
-def transact(store,key,op,turn,raw):
+def transact(store,key,op,turn,raw,replay=False):
     import numpy as np
     require(op in ('trials','base','delta','metrics') and 0<=turn<SPEC['exchanges'])
     with store.db() as db:
@@ -149,6 +154,9 @@ def transact(store,key,op,turn,raw):
             db.execute("INSERT INTO b4_models VALUES(?,?)",(version,updated.astype('<f4').tobytes()))
             db.execute('UPDATE b4_rounds SET applied=?,finished=?,digest=?,norm=? WHERE id=? AND turn=?',
                        (version,time.time(),digest,norm,key,turn))
+            if replay:
+                # Only first acceptance may request one independent local check.
+                db.execute('INSERT INTO b4_replays(id,turn,delta) VALUES(?,?,?)',(key,turn,raw))
         else:
             require(row['digest']==digest,409)
         return snapshot(db,version-1)+snapshot(db,version),{'X-Applied':str(version),'X-Base':str(row['base'])}
@@ -176,6 +184,7 @@ def report(db,key):
 
 def register(router,store,auth,slots):
     init(store)
+    allow_replay=os.getenv('SENECA_LAB_REPLAY')=='1'
     @router.post('/b4/{op}/{turn}')
     async def exchange(op:str,turn:int,req:Request):
         key=auth(req)
@@ -200,6 +209,7 @@ def register(router,store,auth,slots):
                 payload=await asyncio.wait_for(read(),60)
             except asyncio.TimeoutError:
                 raise HTTPException(408,'Timeout')
-            content,headers=await asyncio.to_thread(transact,store,key,op,turn,payload)
+            replay=allow_replay and req.headers.get('x-seneca-replay')=='controls-v1'
+            content,headers=await asyncio.to_thread(transact,store,key,op,turn,payload,replay)
             return Response(content,headers={'Cache-Control':'private, no-store',**headers},
                             media_type='application/octet-stream')
