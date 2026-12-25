@@ -29,6 +29,8 @@ The three blocks share the winning settings for this session. A placement failur
 
 The verifier repeats each 40-microstep block independently with its own memory plan. The server still checks the full SPK3 and Q4 update. The request format and acceptance thresholds are unchanged. Only the original profile and update go to SENECA. Device matching keys and probe diagnostics stay local.
 
+For these 40-microstep blocks, the 4.7.1 worker keeps Adam moments for all SPK3 control tensors in FP32, including the 4,096 to 6,144 element range. Larger tensors keep their existing optimizer. Use this worker for verification too. This change does not apply to the eight-step pilot, speed probes, or 24 + 600 reference test.
+
 Extract the ZIP and use **ASYNC.cmd** on Windows or `bash start.sh --async` on Linux or WSL2. Confirm sharing to join. Use **ASYNC-RESULTS.cmd** or `bash start.sh --async-results` to check the latest receipt. Reopen Async to resume an interrupted block. After three uploads, starting again requests a new ticket subject to the daily limit.
 
 One ticket runs short calibration probes followed by three blocks of 40 microsteps (five optimizer steps each). The group targets 102 verified updates over at most 28 days, with up to 204 assignments. The fixed 600-microstep benchmark corpus is reused in a deterministic order after the first 16 calibration microsteps. This tests asynchronous verification on repeated data, not generalization. Each accepted update is weighted by 32 / (32 + lag). The verifier checks the original SPK3 and Q4 values before weighting.

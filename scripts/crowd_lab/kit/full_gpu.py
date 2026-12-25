@@ -8,6 +8,24 @@ from full_wire import BASE, decode, weight, LONG, SNAP_BYTES
 from protocol import sha
 
 
+def protect_controls(optimizers, steps, control_size):
+    """Keep FP32 Adam moments for every SPK3 control in the 40-step pilot.
+
+    AdamW8bit normally switches to quantized moments at 4096 elements.
+    That includes some of the protected controls. Make the cutoff follow
+    the encoder before the first step, without changing any packet limit.
+    """
+    if steps != LONG['steps']:
+        return
+    for opt in optimizers:
+        if '8bit' not in type(opt).__name__:
+            continue
+        limit = opt.args.min_8bit_size
+        if type(limit) is not int or limit < 0:
+            raise ValueError('Unsupported AdamW8bit state threshold')
+        opt.args.min_8bit_size = max(limit, control_size + 1)
+
+
 def replay(wd, initial, engram):
     import torch
     spec = json.loads((wd/'pilot.json').read_text('ascii'))

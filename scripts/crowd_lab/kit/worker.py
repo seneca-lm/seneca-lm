@@ -213,6 +213,8 @@ def run(case,cache,out,n):
     ob,oe = c.adamw._build_optimizers(model,lr=1e-4,force_mode=opt,force_lr=True)
     if not any('8bit' in type(o).__name__ for o in ob.opts):
         return dict(status='needs_adam8')
+    if pilot:
+        full_gpu.protect_controls(ob.opts, n, spk3.MAX_CONTROL_SIZE)
     warmup=1 if exchange or pilot else 10
     guard = c.guard._NonFiniteGuard(warmup_steps=warmup,base_lr=1e-4,eng_lr=1e-4)
     class Fixed(c.degrade_ladder.DegradeLadder):

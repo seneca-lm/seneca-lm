@@ -17,7 +17,7 @@ def lab(monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT/'kit'))
     monkeypatch.syspath_prepend(str(ROOT))
     names=('placement_test','tune','protocol','profiles','telemetry','session','benchmark','online',
-           'live_view','study','transfer','setup_env','start','full_client','desktop','full_wire')
+           'live_view','study','transfer','setup_env','start','full_client','desktop','full_wire','full_gpu')
     previous={k:sys.modules.pop(k) for k in names if k in sys.modules}
     try:
         yield SimpleNamespace(**{k:importlib.import_module(k) for k in names[:4]+('telemetry','benchmark','start')})
@@ -233,6 +233,22 @@ def async_lab(lab):
     sys.modules['full_wire']=full_wire
     lab.client=importlib.import_module('full_client')
     return lab
+
+
+def test_extended_pilot_protects_controls_only_before_first_step(async_lab):
+    gpu=importlib.import_module('full_gpu')
+    class AdamW8bit:
+        def __init__(self, cutoff):
+            self.args=SimpleNamespace(min_8bit_size=cutoff)
+
+    opts=[AdamW8bit(4096),AdamW8bit(8192),object()]
+    for steps in (8,16,24,32,600):
+        gpu.protect_controls(opts,steps,6144)
+        assert opts[0].args.min_8bit_size==4096
+    gpu.protect_controls(opts,40,6144)
+    assert [o.args.min_8bit_size for o in opts[:2]]==[6145,8192]
+    with pytest.raises(ValueError):
+        gpu.protect_controls([AdamW8bit(None)],40,6144)
 
 
 def test_only_long_pilot_allows_calibrated_placement(async_lab):
