@@ -1,24 +1,24 @@
-# SENECA Lab beta 4.2
+# SENECA Lab beta 4.3
 
 Compare Crowd-v1.7 GPU settings, contribute three short asynchronous updates and run a fixed cross-check against a Radeon AI PRO R9700. The whole session runs separately from community training.
 
 ## Start
 
-1. Close CrowdGPT and games. Download **SENECA-Lab.zip** from the [release](https://github.com/seneca-lm/seneca-lm/releases/tag/lab-v1.0.0-beta.4.2) and extract it to a new folder. [Terminal instructions](https://seneca-lm.net/#install) are also available.
+1. Close CrowdGPT and games. Download **SENECA-Lab.zip** from the [release](https://github.com/seneca-lm/seneca-lm/releases/tag/lab-v1.0.0-beta.4.3) and extract it to a new folder. [Terminal instructions](https://seneca-lm.net/#install) are also available.
 2. On Windows, double-click **START.cmd**. On Linux or WSL2, run `bash start.sh` from the extracted folder.
-3. Read the notice and press **Y** to participate. If no compatible environment is available, the launcher asks separately before downloading dependencies. Press Enter to decline. Keep the console open until the upload receipt appears.
+3. Read the notice and press **Y** to participate. The launcher checks FLA and Triton automatically before GPU work. If it offers a separate install, press **Y** to install or **Enter** to keep using Torch. Without a usable Torch environment, Enter exits before registration. Leave the console open until the receipt appears.
 
-You need a native BF16 GPU and a compatible driver. The launcher reuses CrowdGPT Full or a compatible CUDA or ROCm PyTorch environment with bitsandbytes AdamW8bit. Allow 6 GiB free for the test. FLA needs fla-core 0.6.2 and compatible Triton. Blackwell needs Triton 3.7.1 or later. Normal startup also accepts Torch without FLA.
+You need a native BF16 GPU and a compatible driver. Allow 6 GiB free for the test with an existing GPU PyTorch environment such as CrowdGPT Full. SENECA checks for bitsandbytes AdamW8bit, fla-core 0.6.2 and Triton 3.3.0 or later (3.7.1 on Blackwell). It checks the Gated DeltaNet import and prefers a compatible installation even when it finds Torch alone first. If setup is unavailable or fails, a working Torch environment can still run the study. The short benchmarks measure which kernel works best.
 
-Beta 4.2 resumes the same Beta 4 study, including verified model files, saved stages and upload receipts. Press Ctrl+C to stop. Use `START.cmd --results` or `bash start.sh --results` to see saved results offline. The `--check` option verifies packaged files without network or GPU work.
+Beta 4.3 resumes the same Beta 4 study, including verified model files, saved stages and upload receipts. A saved benchmark profile stays fixed for that run. If you already finished, no new run is needed. Press Ctrl+C to stop. Use `START.cmd --results` or `bash start.sh --results` to see saved results offline. The `--check` option verifies packaged files without network or GPU work.
 
 ## Optional CrowdGPT desktop entry
 
-Choose **SENECA Lab** in a compatible desktop client. Every job needs confirmation. The default local test checks speed and memory without joining or uploading. It still downloads any missing package, model and sample files. Automatic setup requires separate permission. The desktop uses the first visible GPU with the selected memory budget, in a separate process.
+Choose **SENECA Lab** in a compatible desktop client. **Run local test** compares speed and memory on your GPU. It downloads missing model and sample files. Results stay on your computer. Each online test requires a separate sharing confirmation. Open **Options** to set a time limit, schedule the test or allow a separate installation of missing packages. The desktop uses the first visible GPU with your selected memory budget.
 
-* **Async controls** submits calibration results and exchanges three small updates. Other participants can receive the updated control weights.
-* **Compatibility** submits calibration and the two private reference packets, skipping shared controls. A receipt means the server received the packets. It does not certify agreement.
-* **Complete study** includes both. Run this first if you want both checks on one enrollment. Desktop and standalone share saved stages and the reference receipt.
+* **Delayed updates** submits calibration results and exchanges three small updates. Other participants can receive the updated control weights.
+* **Compare with the R9700** submits calibration and the two private reference packets, skipping shared controls. A receipt confirms the upload. The cross-check follows separately.
+* **Full SENECA study** includes both. Run this first if you want both checks on one enrollment. Desktop and standalone share saved stages and the reference receipt.
 * **Full model pilot** requires a separate, explicitly enabled SENECA study. Participants receive model updates from earlier turns. The pilot has no peer verification, production tasks or leaderboard credit. It sends up to three compressed numeric updates (340 MB total) and can fetch up to 570 MB of previous updates. Allow 8 GiB free before setup.
 
 Stopping ends local work. It cannot retract uploads. A partially sent transfer resumes from its saved offset on a later launch. Only the desktop enforces the monthly time limit.

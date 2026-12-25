@@ -16,7 +16,7 @@ KIT = Path(__file__).resolve().parents[1] / 'scripts' / 'crowd_lab'
 
 @pytest.fixture
 def env(monkeypatch, tmp_path):
-    modules = ('protocol','profiles','study','live_view','setup_env','start','transfer','session',
+    modules = ('protocol','profiles','study','live_view','gpu_check','setup_env','start','transfer','session',
                'online','benchmark','build_release','desktop','full_client','full_wire')
     saved = {k: sys.modules.pop(k) for k in modules if k in sys.modules}
     monkeypatch.setattr(sys, 'path', [str(KIT), str(KIT / 'kit'), *sys.path])
@@ -89,7 +89,7 @@ def test_setup_only_does_not_join(env, monkeypatch):
 def test_reuse_existing_without_setup_or_install(env, monkeypatch):
     s, main = env
     monkeypatch.setattr(s, 'candidates', lambda w: [Path(sys.executable)])
-    monkeypatch.setattr(s, 'probe', lambda py, require_fla: (not require_fla, 'GPU ready'))
+    monkeypatch.setattr(s, 'probe', lambda py, require_fla: ('ready', 'GPU ready'))
     monkeypatch.setattr(s, 'profile', lambda: pytest.fail('unnecessary setup'))
     assert s.choose(main.WORK) == Path(sys.executable)
 
@@ -134,7 +134,7 @@ def test_failed_gpu_check_preserves_prior_runtime(env, monkeypatch):
     pointer = main.WORK / 'runtime-4.1.txt'
     pointer.write_text('runtime-prior')
     monkeypatch.setattr(s, 'install', lambda target, key: target / s.EXE)
-    monkeypatch.setattr(s, 'probe', lambda *a: (False, 'driver'))
+    monkeypatch.setattr(s, 'probe', lambda *a: ('torch', 'driver'))
     with pytest.raises(RuntimeError, match='driver'):
         s.create_runtime(main.WORK, 'cu130/linux/cp312')
     assert list(main.WORK.iterdir()) == [pointer]
@@ -153,7 +153,7 @@ def test_opt_in_and_reuse(env, monkeypatch):
         py.touch()
         return py
     monkeypatch.setattr(s, 'install', fake_install)
-    monkeypatch.setattr(s, 'probe', lambda py, *a, **k: (main.WORK in py.parents, 'checked'))
+    monkeypatch.setattr(s, 'probe', lambda py, *a, **k: ('ready' if main.WORK in py.parents else 'failed', 'checked'))
     selected = s.choose(main.WORK)
     assert selected.is_file()
     assert next(s.candidates(main.WORK)) == selected
@@ -171,8 +171,136 @@ def test_release_includes_setup_and_wheel_manifest(env, monkeypatch, tmp_path):
     with zipfile.ZipFile(path) as z:
         assert b'--setup' in z.read('SENECA-Lab/START.cmd')
         checks = z.read('SENECA-Lab/kit/SHA256SUMS').decode()
-        for name in ('setup_env.py', 'wheels.json'):
+        for name in ('gpu_check.py', 'setup_env.py', 'wheels.json'):
             assert hashlib.sha256(z.read('SENECA-Lab/kit/'+name)).hexdigest()+'  '+name in checks
+
+
+@pytest.mark.parametrize('arch,version,fla,ok,detail', [
+    (8,'3.3.0','0.6.2',True,'imports passed'),
+    (8,'3.2.9','0.6.2',False,'3.3.0'),
+    (8,'3.9.0.post30','0.5.2',False,'0.5.2'),
+    (8,None,None,False,'triton missing'),
+    (8,'3.9.0.post30',None,False,'fla-core missing'),
+    (8,'3.9.0.post30','0.6.2',True,'3.9.0.post30'),
+    (12,'3.7.0+cu130','0.6.2',False,'3.7.1'),
+    (12,'3.7.1','0.6.2',True,'imports passed'),
+    (12,'3.7+cu130','0.6.2',False,'3.7.1'),
+    ('hip','3.5.1+rocm7.2.3','0.6.2',True,'imports passed'),
+])
+def test_acceleration_versions(env, monkeypatch, arch, version, fla, ok, detail):
+    g = importlib.import_module('gpu_check')
+    def metadata(name):
+        assert name=='fla-core'
+        if fla is None:
+            raise g.importlib.metadata.PackageNotFoundError(name)
+        return fla
+    monkeypatch.setattr(g.importlib.metadata,'version',metadata)
+    monkeypatch.setitem(sys.modules,'triton',SimpleNamespace(__version__=version) if version else None)
+    monkeypatch.setitem(sys.modules,'fla.ops.gated_delta_rule',SimpleNamespace(chunk_gated_delta_rule=lambda: None))
+    torch = SimpleNamespace(version=SimpleNamespace(hip=arch=='hip'),
+                            cuda=SimpleNamespace(get_device_capability=lambda i:(arch,0)))
+    result, reason = g.check_acceleration(torch)
+    assert result is ok and detail in reason
+    assert (fla or 'fla-core missing') in reason
+    assert (version or 'triton missing') in reason
+    if ok:
+        monkeypatch.setitem(sys.modules,'fla.ops.gated_delta_rule',None)
+        assert 'fla import failed' in g.check_acceleration(torch)[1]
+
+
+def test_prefer_fla_in_later_environment(env, monkeypatch):
+    s, main = env
+    other = main.WORK/'other'
+    other.touch()
+    monkeypatch.setattr(s, 'candidates', lambda w: [Path(sys.executable),other])
+    monkeypatch.setattr(s, 'probe', lambda py, **k: ('ready' if py==other else 'torch', 'check'))
+    monkeypatch.setattr(s, 'offer_setup', lambda *a:pytest.fail('not needed'))
+    assert s.choose(main.WORK)==other
+
+
+@pytest.mark.parametrize('mode',['decline','accept','unsupported','low_disk','install_failed','setup_only'])
+def test_torch_only_setup(env,monkeypatch,mode,capsys):
+    s, main = env
+    original=Path(sys.executable)
+    target=main.WORK/'runtime-example'/s.EXE
+    monkeypatch.setattr(s,'candidates',lambda w:[original])
+    monkeypatch.setattr(s,'probe',lambda *a,**k:('torch','fla-core missing'))
+    def profile():
+        if mode=='unsupported':
+            raise RuntimeError('unsupported system')
+        return 'cu130/windows/cp312'
+    monkeypatch.setattr(s,'profile',profile)
+    monkeypatch.setattr(s.shutil,'disk_usage',lambda w:SimpleNamespace(free=(10 if mode=='low_disk' else 40)*2**30))
+    asked=[]
+    def create(*a):
+        assert mode in ('accept','install_failed')
+        if mode=='install_failed':
+            raise subprocess.CalledProcessError(1,'pip')
+        return target
+    monkeypatch.setattr(s,'create_runtime',create)
+    monkeypatch.setattr('builtins.input',lambda msg:asked.append(msg) or ('y' if mode in ('accept','install_failed') else ''))
+    result=s.choose(main.WORK,setup_only=mode=='setup_only')
+    assert result=={'accept':target,'setup_only':None}.get(mode,original)
+    assert len(asked)==(0 if mode in ('unsupported','low_disk') else 1)
+    out=capsys.readouterr().out
+    assert 'fla-core missing' in out
+    assert ('Continuing with Torch' in out)==(result==original)
+
+
+def test_start_checks_after_consent_only(env,monkeypatch):
+    s, main = env
+    monkeypatch.setattr(sys,'argv',['start.py'])
+    probes=[]
+    monkeypatch.setattr(s,'candidates',lambda w:[Path(sys.executable)])
+    monkeypatch.setattr(s,'probe',lambda *a,**k:probes.append(1) or ('torch','No FLA'))
+    monkeypatch.setattr(s,'offer_setup',lambda *a:pytest.fail('no installation before consent'))
+    monkeypatch.setattr('builtins.input',lambda msg:'')
+    main.main()
+    assert not probes
+    main.FOLDER.mkdir(parents=True)
+    (main.FOLDER/'received.txt').write_text('done')
+    main.main()
+    assert not probes
+
+
+def test_start_selects_torch_after_declining_extra_download(env,monkeypatch):
+    s, main = env
+    monkeypatch.setattr(sys,'argv',['start.py'])
+    replies=iter(['y',''])
+    monkeypatch.setattr('builtins.input',lambda msg:next(replies))
+    monkeypatch.setattr(s,'candidates',lambda w:[Path(sys.executable)])
+    monkeypatch.setattr(subprocess,'run',lambda *a,**k:SimpleNamespace(
+        returncode=s.TORCH_ONLY,stdout=b'GPU: RTX 3090 | fla-core missing',stderr=b''))
+    monkeypatch.setattr(s,'profile',lambda:'cu130/windows/cp312')
+    monkeypatch.setattr(s.shutil,'disk_usage',lambda w:SimpleNamespace(free=28*2**30))
+    monkeypatch.setattr(s,'install',lambda *a:pytest.fail('no consent to download'))
+    monkeypatch.setattr(main,'call',lambda *a:dict(assignment=main.PLAN,beta4=main.LAB))
+    monkeypatch.setattr(main,'reserve',lambda *a:('ticket',dict(state='waiting')))
+    seen=[]
+    def capture(py):
+        seen.append(py)
+        raise RuntimeError('end test before training')
+    monkeypatch.setattr(main,'prepare_windows',capture)
+    with pytest.raises(RuntimeError,match='end test'):
+        main.main()
+    assert seen==[Path(sys.executable)] and next(replies,None) is None
+
+
+@pytest.mark.parametrize("consent", [False, True])
+def test_desktop_setup_never_prompts_or_installs_without_permission(env, monkeypatch, consent):
+    s, app = env
+    py = Path(sys.executable)
+    target = app.WORK / 'runtime-example' / s.EXE
+    installed = []
+    monkeypatch.setattr(s, 'candidates', lambda w: [py])
+    monkeypatch.setattr(s, 'probe', lambda *a, **k: ('torch', 'FLA unavailable'))
+    monkeypatch.setattr(s, 'profile', lambda: 'cu130/windows/cp312')
+    monkeypatch.setattr(s.shutil, 'disk_usage', lambda w: SimpleNamespace(free=40*2**30))
+    monkeypatch.setattr(s, 'create_runtime', lambda *a: installed.append(True) or target)
+    monkeypatch.setattr('builtins.input', lambda *a: pytest.fail('read cancellation pipe'))
+    assert s.choose(app.WORK, install=consent) == (target if consent else py)
+    assert len(installed) == int(consent)
+
 
 def test_first_device_respects_existing_masks(env, monkeypatch):
     s, _ = env

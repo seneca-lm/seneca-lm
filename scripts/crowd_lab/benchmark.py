@@ -27,9 +27,11 @@ def calibrate(root, launch):
         nonlocal gpu
         dest=root/case
         file=dest/'trial.json'
-        if file.is_file():
-            r=json.loads(file.read_text('ascii'))
-        else:
+        r=json.loads(file.read_text('ascii')) if file.is_file() else None
+        # A previous launch may have stopped before setup. Once the profile is
+        # saved its trials are fixed for the shared exchanges and the upload.
+        if r is None or (case=='fla-matched' and r.get('status')=='unavailable'
+                         and not (root/'profile.json').exists()):
             r=launch(dest,TRIAL,case)
             dest.mkdir(exist_ok=True,parents=True)
             save(file,r)

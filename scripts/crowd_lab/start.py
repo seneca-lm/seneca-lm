@@ -126,7 +126,7 @@ def main():
         return
     if sys.argv[1:]:
         raise RuntimeError('Use --setup, --check, --results or no arguments.')
-    print('SENECA  |  Crowd-v1.7  |  GPU study   |   Beta 4.2\n')
+    print('SENECA  |  Crowd-v1.7  |  GPU study   |   Beta 4.3\n')
     if (FOLDER/'received.txt').is_file():
         print('This study was already submitted. No new test or upload is needed.')
         print(results(FOLDER) or 'No saved measurements available.')
@@ -143,8 +143,8 @@ def main():
     print('a reason code, phase and step count. No personal files, device IDs or logs.')
     print('Unused slots and raw packets expire 7 days after joining. Summaries stay private.')
     print('This test is separate from community training.')
-    print('Beta 4.1 reuses saved Beta 4 stages. Dependency downloads require a separate confirmation.')
-    print('To check or install dependencies including FLA without joining, use --setup.')
+    print('Beta 4.3 reuses saved Beta 4 stages. It checks FLA and Triton before testing.')
+    print('Package downloads require separate approval. Use --setup to check without joining.')
     if input('Participate and send those test results automatically? [y/N] ').strip().lower() not in ('y','yes'):
         print('Cancelled.')
         return
@@ -164,7 +164,6 @@ def submit():
     failed=FOLDER/'failure.json'
     ready=failed.is_file() or all(complete(FOLDER/str(n),n) for n in STEPS)
     if not ready:
-        print('Checking your GPU and existing CrowdGPT install...',flush=True)
         exe=choose(WORK)
         if exe is None:
             return

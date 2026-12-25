@@ -67,6 +67,8 @@ def execute(app, mode, install, check):
             if isinstance(value, dict) and value.get('status') == 'ok':
                 event('result', case=case, speed=value['tok_s'], loss=value['ce'],
                       reserved=value['peak_mib']/1024)
+            elif case == 'fla-matched' and isinstance(value, dict) and value.get('status') == 'unavailable':
+                event('skipped', case=case, phase='unavailable')
             elif n in app.STEPS and app.complete(dest, n):
                 row = json.loads((dest/'result.json').read_text('utf-8'))
                 event('result', case=case, speed=(n-8)*8192/sum(row['seconds'][1:]),
