@@ -106,6 +106,15 @@ def locked():
         yield
 
 
+def ask_public():
+    print('\nOptional public GPU comparison on seneca-lm.net')
+    print('Only if both checks pass, list the GPU model, OS family, backend, kernel,')
+    print('memory and compilation settings, speed, VRAM, loss and agreement scores.')
+    print('Anyone can download and keep this summary. Raw reports stay private.')
+    print('Enter keeps the run private. On resume the choice at final upload applies.')
+    return input('Type PUBLIC to publish if both checks pass, or press Enter for private: ').strip().upper() == 'PUBLIC'
+
+
 def main():
     check_kit()
     if sys.argv[1:2]==['--desktop']:
@@ -126,7 +135,7 @@ def main():
         return
     if sys.argv[1:]:
         raise RuntimeError('Use --setup, --check, --results or no arguments.')
-    print('SENECA  |  Crowd-v1.7  |  GPU study   |   Beta 4.3\n')
+    print('SENECA  |  Crowd-v1.7  |  GPU study   |   Beta 4.4\n')
     if (FOLDER/'received.txt').is_file():
         print('This study was already submitted. No new test or upload is needed.')
         print(results(FOLDER) or 'No saved measurements available.')
@@ -141,9 +150,9 @@ def main():
     print('OS family and package versions to seneca-lm.net for private evaluation.')
     print('Includes VRAM capacity, memory plan and transfer timestamps. On failure it sends')
     print('a reason code, phase and step count. No personal files, device IDs or logs.')
-    print('Unused slots and raw packets expire 7 days after joining. Summaries stay private.')
+    print('Unused slots and raw packets expire 7 days after joining. Private by default.')
     print('This test is separate from community training.')
-    print('Beta 4.3 reuses saved Beta 4 stages. It checks FLA and Triton before testing.')
+    print('Beta 4.4 reuses saved Beta 4 stages. It checks FLA and Triton before testing.')
     print('Package downloads require separate approval. Use --setup to check without joining.')
     if input('Participate and send those test results automatically? [y/N] ').strip().lower() not in ('y','yes'):
         print('Cancelled.')
@@ -153,14 +162,14 @@ def main():
     FOLDER.mkdir(mode=0o700,parents=True,exist_ok=True)
     with locked():
         try:
-            submit()
+            submit(publish=ask_public())
         finally:
             report=results(FOLDER)
             if report:
                 print('\n'+report)
 
 
-def submit():
+def submit(*, publish=False):
     failed=FOLDER/'failure.json'
     ready=failed.is_file() or all(complete(FOLDER/str(n),n) for n in STEPS)
     if not ready:
@@ -184,7 +193,7 @@ def submit():
             run(FOLDER,ticket,launch)
         print('Packing verified updates...',flush=True)
         archive=package(FOLDER)
-        reply=upload(ticket,archive)
+        reply=upload(ticket,archive,publish=publish and not failed.exists())
     if reply['state']=='invalid':
         raise RuntimeError('Server validation failed. Please contact the study organizer.')
     (FOLDER/'received.txt').write_text(reply['sha256'][:12],encoding='ascii')
@@ -192,6 +201,10 @@ def submit():
     if failed.is_file():
         print('Incomplete test. Private diagnostic received. No files to send.')
     else:
+        if reply.get('publication') == 'summary-v1':
+            print('Public summary requested. Both checks must pass. See https://seneca-lm.net/#results')
+        else:
+            print('No automatic publication requested for this upload.')
         print('You are done. No need to send files or keep this open.')
 
 if __name__=='__main__':

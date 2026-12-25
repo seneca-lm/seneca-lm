@@ -1,16 +1,16 @@
-# SENECA Lab beta 4.3
+# SENECA Lab beta 4.4
 
 Compare Crowd-v1.7 GPU settings, contribute three short asynchronous updates and run a fixed cross-check against a Radeon AI PRO R9700. The whole session runs separately from community training.
 
 ## Start
 
-1. Close CrowdGPT and games. Download **SENECA-Lab.zip** from the [release](https://github.com/seneca-lm/seneca-lm/releases/tag/lab-v1.0.0-beta.4.3) and extract it to a new folder. [Terminal instructions](https://seneca-lm.net/#install) are also available.
+1. Close CrowdGPT and games. Download **SENECA-Lab.zip** from the [release](https://github.com/seneca-lm/seneca-lm/releases/tag/lab-v1.0.0-beta.4.4) and extract it to a new folder. [Terminal instructions](https://seneca-lm.net/#install) are also available.
 2. On Windows, double-click **START.cmd**. On Linux or WSL2, run `bash start.sh` from the extracted folder.
-3. Read the notice and press **Y** to participate. The launcher checks FLA and Triton automatically before GPU work. If it offers a separate install, press **Y** to install or **Enter** to keep using Torch. Without a usable Torch environment, Enter exits before registration. Leave the console open until the receipt appears.
+3. Read the notice and press **Y** to participate. In the separate publication prompt, press Enter to keep results private or type **PUBLIC** to list your summary after both reference checks pass. The launcher checks FLA and Triton automatically before GPU work. If it offers a separate install, press **Y** to install or **Enter** to keep using Torch. Without a usable Torch environment, Enter exits before registration. Leave the console open until the receipt appears.
 
 You need a native BF16 GPU and a compatible driver. Allow 6 GiB free for the test with an existing GPU PyTorch environment such as CrowdGPT Full. SENECA checks for bitsandbytes AdamW8bit, fla-core 0.6.2 and Triton 3.3.0 or later (3.7.1 on Blackwell). It checks the Gated DeltaNet import and prefers a compatible installation even when it finds Torch alone first. If setup is unavailable or fails, a working Torch environment can still run the study. The short benchmarks measure which kernel works best.
 
-Beta 4.3 resumes the same Beta 4 study, including verified model files, saved stages and upload receipts. A saved benchmark profile stays fixed for that run. If you already finished, no new run is needed. Press Ctrl+C to stop. Use `START.cmd --results` or `bash start.sh --results` to see saved results offline. The `--check` option verifies packaged files without network or GPU work.
+Beta 4.4 resumes the same Beta 4 study, including verified model files, saved stages and upload receipts. A saved benchmark profile stays fixed for that run. If you already finished, no new run is needed. Press Ctrl+C to stop. Use `START.cmd --results` or `bash start.sh --results` to see saved results offline. The `--check` option verifies packaged files without network or GPU work.
 
 ## Optional CrowdGPT desktop entry
 
@@ -50,8 +50,16 @@ Allow extra time for setup, compilation and transfers. Each short probe and each
 
 With your consent the launcher downloads up to 2.1 GB of public model and data files. It sends numeric performance records, loss, VRAM and execution settings, GPU and OS families, library versions, experimental control updates, checksums and the two reference packets (about 170 MB combined) to seneca-lm.net over HTTPS. On failure it can return a limited diagnostic with the error category, stage and step count. The server records timing and a network-derived rate-limit key. Keep your session file private. No personal files, logs, host names or device IDs are included.
 
-Other enrolled testers receive the shared control weights. This state persists between tests. Your individual report stays private pending approval. Temporary registration and uploaded reference packets expire seven days after enrollment. Interrupting a run cannot undo an already applied shared update.
+Other enrolled testers receive the shared control weights. This state persists between tests. Your individual report stays private. Temporary registration and uploaded reference packets expire seven days after enrollment. Interrupting a run cannot undo an already applied shared update.
 
 ## Source
 
 The ZIP contains readable Python source and the pinned CrowdGPT client code under its original GPLv3 license, including its notices. The SENECA test harness in this directory is distributed under GPLv3. See LICENSE in the ZIP and the [pinned upstream source](https://github.com/Vxtzq/CrowdGPT/tree/9cea61090176e93e5b2a607641066f00fa8f1bdc). From the SENECA source checkout, build with `python scripts/crowd_lab/build_release.py /path/to/CrowdGPT /path/to/SENECA-Lab.zip` using Python 3.11+ and a checkout containing that commit.
+
+## Optional public results
+
+The standalone launcher asks separately whether to list your benchmark on [SENECA](https://seneca-lm.net/#results). The default is private. This choice applies to the final upload of this run. If you resume, the choice on the launch that finishes the upload applies. Already submitted results are unchanged.
+
+If you opt in, both the 24- and 600-microstep updates must pass the server checks against the R9700. The public summary includes GPU model, OS family, backend, kernel, compilation and memory settings, throughput, reserved VRAM, next-token loss, cosine similarity and norm ratio. These measurements are downloadable and can be copied or kept by others. Timing and hardware details are client-reported. The checks compare training updates.
+
+Study tickets, upload IDs, detailed reports, raw updates, diagnostics, logs and network data stay out of public results. Private results and the desktop Speed and Async tests do not enter this chart.

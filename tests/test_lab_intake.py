@@ -28,6 +28,27 @@ def auth(ticket):
     return {'Authorization':'Bearer '+ticket}
 
 
+@pytest.mark.parametrize('policy,expected',[(None,False),('unknown',False),('summary-v1',True)])
+def test_authenticated_final_part_only(lab,policy,expected):
+    c,store=lab
+    ticket=enroll(c).json()['ticket']
+    first=b'x'*PART
+    headers={**auth(ticket),'X-Result-Size':str(PART+1),'X-Part-Offset':'0',
+             'X-Result-Sha256':hashlib.sha256(first+b'y').hexdigest(),
+             'X-Seneca-Publication':'summary-v1'}
+    assert 'publication' not in c.put('/v1/lab/part',headers=headers,content=first).json()
+    headers['X-Part-Offset']=str(PART)
+    if policy is None:
+        headers.pop('X-Seneca-Publication')
+    else:
+        headers['X-Seneca-Publication']=policy
+    assert c.put('/v1/lab/part',headers=headers,content=b'y').status_code==200
+    assert ('publication' in c.get('/v1/lab/receipt',headers=auth(ticket)).json())==expected
+    assert c.put('/v1/lab/part',headers=headers,content=b'y').status_code==409
+    with store.db() as db:
+        assert db.execute('SELECT count(*) FROM lab_publication').fetchone()[0]==int(expected)
+
+
 def send(c,ticket,pos,data,full):
     headers={**auth(ticket),'X-Part-Offset':str(pos),'X-Result-Size':str(len(full)),
              'X-Result-Sha256':hashlib.sha256(full).hexdigest()}

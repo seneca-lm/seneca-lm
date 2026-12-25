@@ -50,6 +50,10 @@ class Inbox:
             db.execute("""CREATE TABLE IF NOT EXISTS arrivals (
                 id TEXT PRIMARY KEY, first_part REAL, last_part REAL
             )""")
+            db.execute("""CREATE TABLE IF NOT EXISTS lab_publication (
+                id TEXT PRIMARY KEY, sha TEXT NOT NULL, policy TEXT NOT NULL,
+                state TEXT NOT NULL DEFAULT 'pending'
+            )""")
 
     @contextmanager
     def db(self):
@@ -95,10 +99,15 @@ class Inbox:
     def status(self, key):
         with self.db() as db:
             r = self.lookup(db, key)
-            return dict(study=STUDY, state=r['state'], size=r['total'], sha256=r['sha'],
-                        offset=r['pos'], chunk=PART, expires=r['expires'])
+            status = dict(study=STUDY, state=r['state'], size=r['total'], sha256=r['sha'],
+                          offset=r['pos'], chunk=PART, expires=r['expires'])
+            consent = db.execute("SELECT policy FROM lab_publication WHERE id=? AND sha=?",
+                                 (key,r['sha'])).fetchone()
+            if consent:
+                status['publication'] = consent['policy']
+            return status
 
-    def append(self, key, total, sha, offset, data):
+    def append(self, key, total, sha, offset, data, publication=None):
         if not 0 <= offset < total <= LIMIT or len(data) != min(PART, total-offset):
             raise HTTPException(400, 'Invalid chunk size.')
         if not re.fullmatch('[a-f0-9]{64}', sha):
@@ -129,6 +138,10 @@ class Inbox:
                           ON CONFLICT(id) DO UPDATE SET last_part=excluded.last_part""", (key,now,now))
             db.execute("UPDATE jobs SET total=?,sha=?,pos=?,state=?,changed=? WHERE id=?",
                        (total, sha, pos, state, int(time.time()), key))
+            # Only the final authenticated part can opt in, bound to this exact archive.
+            if pos == total and publication == 'summary-v1':
+                db.execute("INSERT INTO lab_publication(id,sha,policy) VALUES(?,?,?)",
+                           (key,sha,publication))
         return self.status(key)
 
 
@@ -204,7 +217,9 @@ def routes(inbox: Inbox, salt: str):
                 payload = await asyncio.wait_for(read(), 120)
             except asyncio.TimeoutError:
                 raise HTTPException(408, 'Transfer timed out.')
-            result = await asyncio.to_thread(inbox.append, key, total, req.headers.get('x-result-sha256',''), offset, payload)
+            choices = req.headers.getlist('x-seneca-publication')
+            publication = choices[0] if len(choices) == 1 else None
+            result = await asyncio.to_thread(inbox.append, key, total, req.headers.get('x-result-sha256',''), offset, payload, publication)
         return answer(result)
     from seneca.coordinator import lab_async
     lab_async.register(router,inbox,auth,buffer_slots)

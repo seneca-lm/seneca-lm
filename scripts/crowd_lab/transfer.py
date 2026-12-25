@@ -116,7 +116,7 @@ def package(folder):
     return archive
 
 
-def upload(ticket,archive):
+def upload(ticket,archive,*,publish=False):
     size=archive.stat().st_size
     hexdigest=sha(archive)
     failures=0
@@ -135,8 +135,11 @@ def upload(ticket,archive):
                     return reply
                 f.seek(pos)
                 buf=f.read(PART)
-                reply=call('part',ticket,buf,{'Content-Type':'application/octet-stream',
-                    'X-Result-Size':str(size),'X-Part-Offset':str(pos),'X-Result-Sha256':hexdigest})
+                headers={'Content-Type':'application/octet-stream',
+                    'X-Result-Size':str(size),'X-Part-Offset':str(pos),'X-Result-Sha256':hexdigest}
+                if publish is True and pos+len(buf)==size:
+                    headers['X-Seneca-Publication']='summary-v1'
+                reply=call('part',ticket,buf,headers)
                 if reply['offset']!=pos+len(buf):
                     raise Nope('Upload position changed.')
                 failures=0

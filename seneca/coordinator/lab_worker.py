@@ -26,6 +26,7 @@ def cleanup(store,now):
                 except OSError:
                     pass
             db.execute("DELETE FROM arrivals WHERE id=?",(event['id'],))
+            db.execute("DELETE FROM lab_publication WHERE id=?",(event['id'],))
             db.execute("DELETE FROM jobs WHERE id=?",(event['id'],))
         if events:
             lab_async.clean(db)
@@ -90,7 +91,15 @@ def run():
     if not (base/'lab_eval.py').is_file():
         raise RuntimeError('No pinned evaluator.')
     lab_async.init(store)
+    target=os.environ.get('SENECA_LAB_PUBLIC_RESULTS')
     while True:
+        if target:
+            from seneca.coordinator.lab_publish import publish_ready
+            try:
+                publish_ready(store, Path(target))
+            except Exception as exc:
+                # A read-only filesystem or bad public snapshot must not block checking.
+                print('Publication deferred:',type(exc).__name__,flush=True)
         cleanup(store,int(time.time()))
         if not once(store,base):
             time.sleep(12)

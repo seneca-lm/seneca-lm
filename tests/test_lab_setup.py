@@ -36,6 +36,13 @@ def env(monkeypatch, tmp_path):
         sys.modules.update(saved)
 
 
+@pytest.mark.parametrize('answer,expected',[('',False),('n',False),('ok',False),('Y',False),('yes',False),('PUBLIC',True),('public',True)])
+def test_public_summary_is_optional(env,monkeypatch,answer,expected):
+    _,launcher=env
+    monkeypatch.setattr('builtins.input',lambda msg:answer)
+    assert launcher.ask_public() is expected
+
+
 def test_pinned_gpu_wheels(env):
     s, _ = env
     wheels = json.loads((KIT / 'kit/wheels.json').read_text())
@@ -101,7 +108,7 @@ def test_normal_start_explicit_consent_then_decline(env, monkeypatch):
     monkeypatch.setattr(s, 'profile', lambda: 'cu130/windows/cp312')
     monkeypatch.setattr(s.shutil, 'disk_usage', lambda w: SimpleNamespace(free=100*2**30))
     monkeypatch.setattr(s, 'install', lambda *a: pytest.fail('did not consent'))
-    replies = iter(['y', ''])
+    replies = iter(['y', '', ''])
     monkeypatch.setattr('builtins.input', lambda prompt: next(replies))
     main.main()
     assert not list(main.WORK.glob('runtime-*'))
@@ -266,7 +273,7 @@ def test_start_checks_after_consent_only(env,monkeypatch):
 def test_start_selects_torch_after_declining_extra_download(env,monkeypatch):
     s, main = env
     monkeypatch.setattr(sys,'argv',['start.py'])
-    replies=iter(['y',''])
+    replies=iter(['y','',''])
     monkeypatch.setattr('builtins.input',lambda msg:next(replies))
     monkeypatch.setattr(s,'candidates',lambda w:[Path(sys.executable)])
     monkeypatch.setattr(subprocess,'run',lambda *a,**k:SimpleNamespace(

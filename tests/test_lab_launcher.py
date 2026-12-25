@@ -66,7 +66,8 @@ def test_reject_damaged_packet(tmp_path,transport):
         transport.package(tmp_path)
 
 
-def test_lost_ack_and_repeat_launch(tmp_path,transport,monkeypatch):
+@pytest.mark.parametrize('publish',[True,False])
+def test_lost_ack_and_repeat_launch(tmp_path,transport,monkeypatch,publish):
     t = transport
     archive = tmp_path / 'archive.zip'
     archive.write_bytes(b'0123456789')
@@ -76,6 +77,7 @@ def test_lost_ack_and_repeat_launch(tmp_path,transport,monkeypatch):
     sent_offsets = []
     def call(action,ticket,data=None,extra=None):
         if action=='part':
+            assert extra.get('X-Seneca-Publication')==('summary-v1' if publish and len(sent)==8 else None)
             assert int(extra['X-Part-Offset']) == len(sent)
             sent_offsets.append(len(sent))
             sent.extend(data)
@@ -86,7 +88,7 @@ def test_lost_ack_and_repeat_launch(tmp_path,transport,monkeypatch):
         return dict(offset=len(sent), size=10 if sent else 0, sha256=t.sha(archive),chunk=4,
                     state='queued' if len(sent)==10 else 'uploading')
     monkeypatch.setattr(t,'call',call)
-    assert t.upload('dummy',archive)['state'] == 'queued'
+    assert t.upload('dummy',archive,publish=publish)['state'] == 'queued'
     assert t.upload('dummy',archive)['state'] == 'queued'
     assert sent_offsets == [0,4,8] and sent == archive.read_bytes()
 
