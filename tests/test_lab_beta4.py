@@ -142,6 +142,20 @@ def test_tuning_excludes_fp32_and_high_pressure(tmp_path,beta):
     assert beta.calibrate(tmp_path,None)==report
 
 
+def test_retry_missing_fla_only_before_profile_is_saved(tmp_path,beta):
+    dest=tmp_path/'fla-matched'
+    dest.mkdir()
+    (dest/'trial.json').write_text(json.dumps(trial(status='unavailable')))
+    calls=[]
+    def run(folder,n,case):
+        calls.append(case)
+        return trial(status='unavailable' if case=='fla-matched' else 'ok')
+    report=beta.calibrate(tmp_path,run)
+    assert calls.count('fla-matched')==1
+    assert report['trials']['fla-matched']['status']=='unavailable'
+    assert beta.calibrate(tmp_path,None)==report
+
+
 def test_unavailable_fla_and_oom_recovery(tmp_path,beta,monkeypatch):
     from profiles import settings
     assert settings('torch-tuned',3.5,6,'RTX3060','CUDA')['serial']

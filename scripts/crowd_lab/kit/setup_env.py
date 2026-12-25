@@ -12,6 +12,8 @@ import sysconfig
 import tempfile
 import urllib.request
 
+from gpu_check import TORCH_ONLY
+
 ROOT = Path(__file__).resolve().parent
 WIN = os.name == 'nt'
 EXE = Path('Scripts/python.exe' if WIN else 'bin/python')
@@ -64,56 +66,19 @@ def install(target, key):
         subprocess.run([*base, 'check'], check=True, env=env)
     return py
 
-# The worker also runs in a fresh process with device 0 visible.
-PROBE = """
-import re, sys, importlib.util, importlib.metadata
-need=[name for name in ('numpy','torch','bitsandbytes','psutil','requests','safetensors',
-                         'rich','einops','transformers','huggingface_hub')
-      if importlib.util.find_spec(name) is None]
-if need:
-    sys.exit('missing '+', '.join(need))
-import torch
-if not torch.cuda.is_available():
-    sys.exit('No usable GPU in this PyTorch installation')
-if not torch.cuda.is_bf16_supported(including_emulation=False):
-    sys.exit('The GPU does not support native BF16')
-if not (torch.version.hip or torch.version.cuda):
-    sys.exit('CUDA or ROCm required')
-from bitsandbytes.optim import AdamW8bit
-if sys.argv[1] != 'existing':
-    import numpy, psutil, requests, safetensors, rich, einops, transformers, huggingface_hub
-    from bitsandbytes.cextension import lib
-    if not getattr(lib,'compiled_with_cuda',False):
-        sys.exit('bitsandbytes could not load its GPU library')
-    if not torch.version.hip and sys.argv[2].startswith('rocm'):
-        sys.exit('Expected ROCm PyTorch')
-    if not torch.version.cuda and sys.argv[2].startswith('cu'):
-        sys.exit('Expected CUDA PyTorch')
-    import triton
-    from fla.ops.gated_delta_rule import chunk_gated_delta_rule
-    if importlib.metadata.version('fla-core') != '0.6.2':
-        sys.exit('FLA comparison needs fla-core 0.6.2')
-    version = tuple(map(int, re.findall('[0-9]+', triton.__version__)[:3]))
-    if version < (3,3,0):
-        sys.exit('FLA needs Triton 3.3.0 or later')
-    if torch.version.cuda and torch.cuda.get_device_capability(0)[0] >= 10 and version < (3,7,1):
-        sys.exit('Blackwell needs Triton 3.7.1 or later')
-print('GPU ready:',torch.cuda.get_device_name(0), 'with PyTorch', torch.__version__)
-"""
-
-
 def probe(py, key='', *, require_fla=False):
     mode = 'managed' if key else 'extras' if require_fla else 'existing'
-    cmd = [str(py), '-I', '-B', '-X', 'utf8', '-c', PROBE, mode, key]
+    cmd = [str(py), '-I', '-B', '-X', 'utf8', str(ROOT/'gpu_check.py'), mode, key]
     try:
         proc = subprocess.run(cmd, timeout=120, capture_output=True,
                               env=dict(os.environ, HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1',
                                        CUDA_VISIBLE_DEVICES='0', HIP_VISIBLE_DEVICES='0'))
     except (OSError, subprocess.TimeoutExpired):
-        return False, 'Python environment failed to start'
-    output = proc.stderr if proc.returncode else proc.stdout
+        return 'failed', 'Python environment failed to start'
+    state = {0: 'ready', TORCH_ONLY: 'torch'}.get(proc.returncode, 'failed')
+    output = proc.stderr if state == 'failed' else proc.stdout
     lines = output.decode('utf-8', 'replace').strip().splitlines()
-    return proc.returncode == 0, lines[-1][:200] if lines else 'GPU probe failed'
+    return state, lines[-1][:260] if lines else 'GPU probe failed'
 
 
 def cuda_profile(row):
@@ -203,8 +168,8 @@ def create_runtime(work, key):
     pointer = work/'runtime-4.1.txt'
     try:
         py = install(target, key)
-        valid, reason = probe(py, key)
-        if not valid:
+        state, reason = probe(py, key)
+        if state != 'ready':
             raise RuntimeError('GPU check failed. '+reason)
         print(reason, flush=True)
         with tempfile.NamedTemporaryFile(dir=work, mode='w', delete=False) as marker:
@@ -217,21 +182,44 @@ def create_runtime(work, key):
 
 
 def choose(work, setup_only=False):
+    """Prefer a complete installation, even if an earlier interpreter has Torch only."""
     reasons = []
+    fallback = None
+    print('Checking GPU, FLA and Triton...', flush=True)
     for py in dict.fromkeys(candidates(work)):
         if not py.is_file():
             continue
-        ok, message = probe(py, require_fla=setup_only)
-        if ok:
+        state, message = probe(py, require_fla=setup_only)
+        if state == 'ready':
             print(message, flush=True)
             return py
+        if state == 'torch' and fallback is None and not setup_only:
+            fallback = py
+            print(message, flush=True)
         if message not in reasons:
             reasons.append(message)
-    if setup_only:
-        print('No complete environment with FLA found. Normal startup also accepts Torch without FLA.')
+    if fallback is None:
+        print('No complete GPU environment found.')
+        print(' / '.join(reasons)[:400], flush=True)
     else:
-        print('No compatible environment found.')
-    print(' / '.join(reasons)[:400], flush=True)
+        print('Torch BF16 is available. The FLA comparison needs fla-core 0.6.2 and compatible Triton.')
+    try:
+        selected = offer_setup(work, fallback is not None)
+    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        if fallback is None:
+            raise
+        print('Optional setup unavailable:', str(exc)[:280])
+        selected = None
+    if selected is not None:
+        return selected
+    if fallback is not None:
+        print('Continuing with Torch BF16. FLA will be skipped.', flush=True)
+    else:
+        print('Setup skipped. No study registration or upload.')
+    return fallback
+
+
+def offer_setup(work, can_continue):
     key = profile()
     minimum = 32 if key.startswith('rocm') else 22
     if shutil.disk_usage(work).free < minimum*2**30:
@@ -240,8 +228,8 @@ def choose(work, setup_only=False):
     print('Download several GB of binary packages from PyTorch and PyPI, including')
     print('GPU PyTorch, bitsandbytes, Triton and FLA. Create a private environment under', work)
     print('Your drivers, system Python and CrowdGPT stay unchanged.')
-    if input('Download and install the dependencies now? [y/N] ').strip().lower() not in ('y', 'yes'):
-        print('Setup skipped. No study registration or upload.')
+    skip = 'continue with Torch' if can_continue else 'skip setup and exit'
+    if input(f'Install now? Y to install, Enter to {skip} [y/N] ').strip().lower() not in ('y', 'yes'):
         return None
     print('Installing packages. Large downloads can take several minutes.', flush=True)
     try:
