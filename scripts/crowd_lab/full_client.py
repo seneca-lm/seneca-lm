@@ -37,7 +37,11 @@ def request(path, ticket=None, *, body=None, headers=None, length=None):
                 return raw
     except urllib.error.HTTPError as error:
         if error.code in (410,429) and (path=='study' or method=='POST'):
-            raise EnrollmentFull('No more Async assignments available.') from None
+            if error.code==410:
+                raise EnrollmentFull('The Async study has ended.',phase='closed') from None
+            if error.headers and error.headers.get('X-Seneca-Limit'):
+                raise EnrollmentFull.from_headers(error.headers) from None
+            raise EnrollmentFull('All study blocks are assigned.',phase='assignments') from None
     except (OSError, ValueError):
         pass
     raise Nope('Pilot unavailable, closed or interrupted')
@@ -48,7 +52,7 @@ def available():
     if info.get('spec') != SPEC:
         raise Nope('Extended Async run closed or package incompatible.')
     if info['version'] >= SPEC['versions']:
-        raise EnrollmentFull('Extended Async run closed.')
+        raise EnrollmentFull('Extended Async run closed.',phase='closed')
 
 
 def history(folder, ticket, assignment, check):
@@ -347,11 +351,11 @@ def study_folder(root, start):
 
 def reserve(app,root):
     if not (root/'finished').is_file():
-        return app.reserve(root)
+        return app.reserve(root,mode='async')
     # Reserve first, so a daily enrollment limit never loses a receipt.
     with tempfile.TemporaryDirectory(dir=root.parent) as temp:
         path=Path(temp)
-        result=app.reserve(path)
+        result=app.reserve(path,mode='async')
         root.rename(root.with_name('full-long-'+secrets.token_hex(8)))
         root.mkdir(mode=0o700)
         (path/'session.token').replace(root/'session.token')

@@ -240,8 +240,8 @@ def main(app, args):
     except ProfileFailed:
         event('profile_failed')
         sys.exit(3)
-    except EnrollmentFull:
-        event('enrollment_limit')
+    except EnrollmentFull as exc:
+        event('enrollment_limit', **exc.details)
         sys.exit(3)
     except Nope:
         event('unavailable')

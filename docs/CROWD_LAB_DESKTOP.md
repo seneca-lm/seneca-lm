@@ -4,10 +4,16 @@
 
 1. Use a checkout of CrowdGPT that contains commits `9cea61090176e93e5b2a607641066f00fa8f1bdc` and `e62d20b855ba35912f7ee8bc8c6b02a2c9ead00a`. The builder reads Git objects at these revisions and ignores local changes in that checkout.
 2. Run `python scripts/crowd_lab/build_release.py ../CrowdGPT SENECA-Lab.zip` in the SENECA repository. Extract to a clean directory and run `python -I -B SENECA-Lab/start.py --check`. The check needs neither a GPU nor an account.
-3. Review the entire ZIP and compare its SHA-256 with the pin in the companion CrowdGPT desktop change. The public Beta 4.2 ZIP is standalone only and lacks the desktop entry point. Keep it unchanged. Publish the exact reviewed bytes as `SENECA-Lab.zip` under `lab-v1.0.0-beta.4.9` after approval. Verify the public download against the client pin before releasing CrowdGPT. If the hash changes, review the new artifact and update the pin before signing CrowdGPT. Keep the existing standalone release available.
+3. Review the entire ZIP and compare its SHA-256 with the pin in the companion CrowdGPT desktop change. The public Beta 4.2 ZIP is standalone only and lacks the desktop entry point. Keep it unchanged. Publish the exact reviewed bytes as `SENECA-Lab.zip` under `lab-v1.0.0-beta.4.10` after approval. Verify the public download against the client pin before releasing CrowdGPT. If the hash changes, review the new artifact and update the pin before signing CrowdGPT. Keep the existing standalone release available.
 4. For a local desktop check before publication, copy the verified ZIP to `~/.cache/crowdgpt-lab/<sha256>.zip` with the exact lower-case digest as the filename. The desktop rechecks it on every launch. Never bypass verification.
 
 The desktop offers two tests. **Speed** benchmarks locally without enrollment. **Async** requires consent to share compressed model updates and the selected BF16 profile. Each test checks the runtime before offering an isolated installation. Each prompt accepts one answer bound to that request. Closing the input pipe requests cancellation. Only numeric progress and allowlisted events from lines starting with `LAB ` belong in the dashboard. The benchmark subprocess runs with the desktop user's OS permissions and receives no SENECA ticket.
+
+### Beta 4.10 admission
+
+Deploy the coordinator before distributing the new launcher. The launcher identifies Async and benchmark joins with `X-Seneca-Mode`. Per public IP the rolling 24-hour allowances are 20 Async sessions and two benchmark submissions. Local speed checks never register. Legacy joins provisionally reserve a benchmark place until their first Async assignment. Old clients can still show the generic refusal message. The global intake cap, study lifetime and assignment budget still apply.
+
+On the next successful join the coordinator reclaims empty unassigned Async reservations after one hour. It allows four hours for the first upload during setup, benchmark calibration or an assigned Async block. An uploaded profile, archive part or Async packet part protects the original receipt until normal expiry. Startup recovers earlier uploads from the study journals. A limited join returns HTTP 429 with `X-Seneca-Limit` and `Retry-After` in seconds. Availability can change before then. The launcher stops and leaves the decision to retry with the user.
 
 ### Beta 4.9 sessions
 

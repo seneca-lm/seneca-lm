@@ -369,7 +369,21 @@ def routes(inbox, *, long=False, rolling=False):
 
     @api.post('/turn/{turn}')
     def assign(turn: int, req: Request):
-        return (legacy or journal).assign(journal.authorize(req), turn)
+        key = journal.authorize(req)
+        if turn==0:
+            with inbox.db() as db:
+                db.execute("BEGIN IMMEDIATE")
+                inbox.bind(db,key,'async',uploaded=False)
+                return (legacy or journal).assign(key, turn)
+        return (legacy or journal).assign(key, turn)
+
+    def append(target,key,turn,pos,*args):
+        if turn==pos==0:
+            with inbox.db() as db:
+                db.execute("BEGIN IMMEDIATE")
+                inbox.bind(db,key,'async')
+                return target.append(key,turn,pos,*args)
+        return target.append(key,turn,pos,*args)
 
     @api.get('/packet/{version}/{pos}')
     def packet(version: int, pos: int, req: Request):
@@ -406,7 +420,7 @@ def routes(inbox, *, long=False, rolling=False):
                 data.extend(chunk)
             if len(data) != length:
                 raise HTTPException(400, 'Short body')
-            return await asyncio.to_thread(target.append,key,turn,pos,size,
+            return await asyncio.to_thread(append,target,key,turn,pos,size,
                                            req.headers.get('x-packet-sha256',''),bytes(data),
                                            req.headers.get('x-seneca-profile',''))
     return api

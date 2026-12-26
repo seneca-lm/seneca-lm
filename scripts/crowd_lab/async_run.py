@@ -142,6 +142,7 @@ def run(app, root, launch, check, event, cache, mode, repeat, stop):
             return launch(*args, **kwargs, progress_check=poll)
 
         remember(app.WORK,mode)
+        details = {}
         while True:
             poll()
             if watch.stopping():
@@ -160,8 +161,9 @@ def run(app, root, launch, check, event, cache, mode, repeat, stop):
                 watch.begin(ticket)
                 complete = client.participate(root,ticket,watched_launch,poll,event,cache=cache,
                     tune_memory=mode=='pilot_optimize',direct=mode=='pilot_direct',monitor=watch)
-            except EnrollmentFull:
+            except EnrollmentFull as exc:
                 result = 'enrollment_limit'
+                details = exc.details
                 break
             if not complete or watch.stopping():
                 result = 'paused'
@@ -170,4 +172,4 @@ def run(app, root, launch, check, event, cache, mode, repeat, stop):
                 result = 'done'
                 break
         watch.finish()
-        event(result)
+        event(result, **details)

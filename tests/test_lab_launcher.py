@@ -26,6 +26,20 @@ def transport(monkeypatch):
         sys.modules.update(saved)
 
 
+@pytest.mark.parametrize('delay,expected',[('342',342),('0',None),('nan',None),('-1',None),('999999999',None)])
+def test_limited_join_only_passes_bounded_wait_and_reason(tmp_path,transport,monkeypatch,delay,expected):
+    from types import SimpleNamespace
+    def deny(req,timeout):
+        assert req.headers['X-seneca-mode']=='async'
+        headers={'Retry-After':delay,'X-Seneca-Limit':'async','X-Other':'private'}
+        raise transport.urllib.error.HTTPError(req.full_url,429,'private',headers,None)
+    monkeypatch.setattr(transport.urllib.request,'build_opener',lambda *a:SimpleNamespace(open=deny))
+    with pytest.raises(transport.EnrollmentFull) as info:
+        transport.reserve(tmp_path,mode='async')
+    assert info.value.details==({'phase':'async','eta':expected} if expected else {'phase':'async'})
+    assert not (tmp_path/'session.token').exists()
+
+
 def cached(folder, t):
     for n in t.STEPS:
         dest=folder / str(n)
@@ -97,8 +111,9 @@ def test_expired_ticket_renews_only_unfinished_uploads(tmp_path,transport,monkey
     t = transport
     (tmp_path/'session.token').write_text('x'*43)
     (tmp_path/'received.txt').write_text('done')
-    def expired(action,ticket=None,data=None):
+    def expired(action,ticket=None,data=None,extra=None):
         if action=='join':
+            assert extra=={'X-Seneca-Mode':'benchmark'}
             return dict(ticket='y'*43)
         if ticket=='x'*43:
             raise t.Nope('Access declined or expired.')

@@ -14,7 +14,7 @@ sys.path.insert(0,str(BASE/'kit'))
 sys.path.insert(0,str(BASE))
 from protocol import DATA, FILES, INPUT, REV, RUN, STEPS, check_kit, verify, verify_windows, sha
 from session import complete,invoke
-from transfer import call, package, reserve, upload
+from transfer import call, package, reserve, upload, limit_label
 from study import PLAN
 from live_view import summary
 from profiles import LAB
@@ -146,7 +146,10 @@ def async_status(name, **d):
     elif name=='paused':
         print('Stopped at a block boundary. Reopen Async to continue.',flush=True)
     elif name=='enrollment_limit':
-        print('No more public slots available or daily limit reached. Previous uploads are saved.',flush=True)
+        print(limit_label(d.get('phase')),flush=True)
+        if d.get('eta'):
+            print(f"Check again in {(d['eta']+59)//60} min.",flush=True)
+        print('Previous uploads are saved.',flush=True)
     elif name=='stage' and d.get('phase') in ('tuned','fallback'):
         print('Async | '+('Tuned memory plan' if d['phase']=='tuned' else 'Retry on original plan'),flush=True)
     elif name=='submitted':
@@ -181,7 +184,7 @@ def async_test(receipt):
         print('Allow 14 GiB free after setup, up to 2.1 GB initial download, then up to 11.3 GB')
         print('of verified history per run and 340 MB upload. Setup may need additional space.')
         print('REPEAT requests another session after each set of 3 uploads. Transfer limits apply')
-        print('per session. Public enrollment allows 2 new tickets per network in 24 hours.')
+        print('per session. Up to 20 Async sessions per public IP in a rolling 24 hours.')
         choice=input('Share updates? Y for one session, REPEAT until stopped or limited, Enter to cancel: ').strip().lower()
         if choice not in ('y','yes','repeat'):
             return
@@ -262,7 +265,7 @@ def main():
     repeat=sys.argv[1:]==['--repeat']
     if sys.argv[1:] and not repeat:
         raise RuntimeError('Use --tune, --live-compare, --async, --async-results, --compare, --send-comparison, --repeat, --setup, --check, --results or no arguments.')
-    print('SENECA  |  Crowd-v1.7  |  GPU study   |   Beta 4.9\n')
+    print('SENECA  |  Crowd-v1.7  |  GPU study   |   Beta 4.10\n')
     print('For a local memory test use TUNE.cmd or bash start.sh --tune.')
     print('Compare clients 4.49 and 4.52 locally with LIVE-COMPARE.cmd or bash start.sh --live-compare.')
     print('For the longer asynchronous run, use ASYNC.cmd or bash start.sh --async.')
@@ -284,9 +287,10 @@ def main():
     print('OS family and package versions to seneca-lm.net for private evaluation.')
     print('Includes VRAM capacity, memory plan and transfer timestamps. On failure it sends')
     print('a reason code, phase and step count. No personal files, device IDs or logs.')
-    print('Unused slots and raw packets expire 7 days after joining. Private by default.')
+    print('Two full benchmarks per public IP in 24 hours. An empty benchmark slot can')
+    print('expire after 4 hours. Raw reference packets expire after 7 days. Private by default.')
     print('This test is separate from community training.')
-    print('Beta 4.9 reuses saved Beta 4 stages. It checks FLA and Triton before testing.')
+    print('Beta 4.10 reuses saved Beta 4 stages. It checks FLA and Triton before testing.')
     print('Package downloads require separate approval. Use --setup to check without joining.')
     if input('Participate and send those test results automatically? [y/N] ').strip().lower() not in ('y','yes'):
         print('Cancelled.')

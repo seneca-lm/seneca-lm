@@ -12,7 +12,7 @@ import secrets
 import shutil
 import sqlite3
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -28,6 +28,11 @@ ASSIGNMENT = dict(model='1513f2fcbd5cfaee6c06dc316d16e739dfc2e1e9',
 PART = 4 * 1024**2
 LIMIT = 245_000_000
 LIFETIME = 7 * 86400
+DAY = 86400
+DAILY = {'benchmark': 2, 'async': 20}
+EMPTY_HOLD = 3600
+# A slow GPU can spend 90 minutes tuning before downloading its first block.
+WORK_HOLD = 4 * 3600
 NAMES = ("waiting", "uploading", "queued", "checking", "awaiting_reference", "complete", "invalid")
 
 
@@ -54,6 +59,33 @@ class Inbox:
                 id TEXT PRIMARY KEY, sha TEXT NOT NULL, policy TEXT NOT NULL,
                 state TEXT NOT NULL DEFAULT 'pending'
             )""")
+            db.execute("""CREATE TABLE IF NOT EXISTS lab_admissions (
+                id TEXT PRIMARY KEY, kind TEXT NOT NULL, hold_until INTEGER
+            )""")
+            db.execute("""CREATE TRIGGER IF NOT EXISTS lab_admissions_cleanup
+                AFTER DELETE ON jobs BEGIN DELETE FROM lab_admissions WHERE id=OLD.id; END""")
+            if public or db.execute("""SELECT 1 FROM jobs LEFT JOIN lab_admissions USING(id)
+                                       WHERE origin!='invite' AND kind IS NULL LIMIT 1""").fetchone():
+                self._restore_admissions(db)
+
+    def _restore_admissions(self, db):
+        """Recover pre-4.10 tickets. Async bytes are stored outside the inbox."""
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("""INSERT OR IGNORE INTO lab_admissions
+            SELECT id, CASE WHEN pos>0 THEN 'benchmark' ELSE 'legacy' END,
+                   CASE WHEN pos=0 AND state='waiting' THEN created+? END
+            FROM jobs WHERE origin!='invite'""", (WORK_HOLD,))
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='b4_trials'").fetchone():
+            db.execute("""UPDATE lab_admissions SET kind='benchmark',hold_until=NULL
+                          WHERE id IN (SELECT id FROM b4_trials)""")
+        for path in self.home.glob('full-v*.sqlite3'):
+            if not re.fullmatch(r'full-v(?:2(?:-\d+)?|3)\.sqlite3', path.name):
+                continue
+            with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True)) as journal:
+                for key, uploaded in journal.execute("SELECT client,max(pos) FROM turns GROUP BY client"):
+                    db.execute("""UPDATE lab_admissions SET kind='async',
+                                  hold_until=CASE WHEN ?>0 THEN NULL ELSE hold_until END
+                                  WHERE id=? AND kind!='benchmark'""", (uploaded,key))
 
     @contextmanager
     def db(self):
@@ -70,25 +102,78 @@ class Inbox:
             raise ValueError('bad id')
         return self.home / key
 
-    def issue(self, origin='invite', days=21):
-        now = int(time.time())
+    @staticmethod
+    def _limit(kind, seconds):
+        raise HTTPException(429, 'All test slots are reserved.' if kind=='slots' else
+                            'Daily enrollment limit reached.', headers={
+                            'Retry-After':str(max(1, seconds)), 'X-Seneca-Limit':kind,
+                            'Cache-Control':'private, no-store'})
+
+    def _daily_release(self, db, origin, kind, now, exclude=''):
+        # Older clients omit the mode. Reserve a benchmark place until the
+        # first Async assignment, then move it under the same write lock.
+        bucket = 'benchmark' if kind=='legacy' else kind
+        row = db.execute("""SELECT min(j.created+?,coalesce(a.hold_until,j.expires),j.expires) AS release
+            FROM jobs j JOIN lab_admissions a USING(id)
+            WHERE origin=? AND j.created>? AND j.expires>? AND j.id!=?
+            AND coalesce(a.hold_until,j.expires)>?
+            AND (CASE WHEN a.kind='legacy' THEN 'benchmark' ELSE a.kind END)=?
+            ORDER BY release DESC LIMIT 1 OFFSET ?""",
+            (DAY,origin,now-DAY,now,exclude,now,bucket,DAILY[bucket]-1)).fetchone()
+        return bucket, row[0] if row else 0
+
+    def issue(self, origin='invite', days=21, *, kind='legacy'):
+        if kind not in ('legacy','async','benchmark'):
+            raise HTTPException(400, 'Unknown study mode.')
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
+            now = int(time.time())
             if origin != 'invite':
                 if not self.public:
                     raise HTTPException(403, 'An invitation is required.')
-                count = db.execute("SELECT COUNT(*) FROM jobs WHERE origin=? AND created>?", (origin, now-86400)).fetchone()[0]
-                if count >= 2:
-                    raise HTTPException(429, 'Daily enrollment limit reached.')
-            count = db.execute("SELECT COUNT(*) FROM jobs WHERE expires>? AND origin!='invite'", (now,)).fetchone()[0]
-            if origin != 'invite' and count >= self.slots:
-                raise HTTPException(429, 'All test slots are reserved.')
+                # Only reclaim empty reservations. The normal worker removes
+                # expired rows. Never shorten a partial upload or a receipt.
+                db.execute("""UPDATE jobs SET expires=? WHERE expires>? AND origin!='invite'
+                    AND state='waiting' AND pos=0 AND id IN
+                    (SELECT id FROM lab_admissions WHERE hold_until<=?)""", (now,now,now))
+                bucket, daily = self._daily_release(db, origin, kind, now)
+                full = db.execute("""SELECT min(j.expires,coalesce(a.hold_until,j.expires)) AS release
+                    FROM jobs j JOIN lab_admissions a USING(id)
+                    WHERE j.expires>? AND j.origin!='invite'
+                    ORDER BY release DESC LIMIT 1 OFFSET ?""",(now,self.slots-1)).fetchone()
+                # If both limits bind, report the later possible opening.
+                if full and full[0]>daily:
+                    self._limit('slots', full[0]-now)
+                if daily:
+                    self._limit(bucket, daily-now)
             if shutil.disk_usage(self.home).free < (self.slots+2)*LIMIT + 3*1024**3:
                 raise HTTPException(503, 'Intake paused.')
             secret = secrets.token_urlsafe(32)
             db.execute("INSERT INTO jobs(id,created,expires,origin,state,changed) VALUES(?,?,?,?,?,?)",
                        (digest(secret), now, now+days*86400, origin, 'waiting', now))
+            if origin!='invite':
+                hold = EMPTY_HOLD if kind=='async' else WORK_HOLD
+                db.execute("INSERT INTO lab_admissions VALUES(?,?,?)",(digest(secret),kind,now+hold))
         return secret
+
+    def bind(self, db, key, kind, *, uploaded=True):
+        """Called inside the write transaction for first use or first bytes."""
+        job = self.lookup(db,key)
+        if job['origin']=='invite':
+            return
+        mode, hold = db.execute("SELECT kind,hold_until FROM lab_admissions WHERE id=?", (key,)).fetchone()
+        if mode not in ('legacy',kind):
+            raise HTTPException(403, 'Participation code belongs to another study mode.')
+        if mode=='legacy' and kind=='async':
+            now = int(time.time())
+            bucket, daily = self._daily_release(db,job['origin'],kind,now,key)
+            if daily:
+                self._limit(bucket, daily-now)
+        if uploaded:
+            hold = None
+        elif hold is not None:
+            hold = job['created']+WORK_HOLD
+        db.execute("UPDATE lab_admissions SET kind=?,hold_until=? WHERE id=?", (kind,hold,key))
 
     def lookup(self, db, key):
         entry = db.execute("SELECT * FROM jobs WHERE id=?", (key,)).fetchone()
@@ -115,6 +200,8 @@ class Inbox:
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             r = self.lookup(db, key)
+            if offset==0:
+                self.bind(db,key,'benchmark')
             if r['state'] not in ('waiting', 'uploading') or offset != r['pos']:
                 raise HTTPException(409, 'Refresh the saved offset.')
             if offset and (total != r['total'] or sha != r['sha']):
@@ -172,7 +259,8 @@ def routes(inbox: Inbox, salt: str):
         if host in ('127.0.0.1', '::1'):
             host = req.headers.get('cf-connecting-ip', host)
         origin = hmac.new(salt.encode(), host.encode(), 'sha256').hexdigest()
-        return answer({'ticket': inbox.issue(origin, days=7), 'study': STUDY})
+        kind = req.headers.get('x-seneca-mode', 'legacy')
+        return answer({'ticket': inbox.issue(origin, days=7, kind=kind), 'study': STUDY})
 
     @router.get('/receipt')
     def receipt(req: Request):

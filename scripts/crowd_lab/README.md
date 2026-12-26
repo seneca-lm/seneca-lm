@@ -1,4 +1,4 @@
-# SENECA Lab beta 4.9
+# SENECA Lab beta 4.10
 
 Compare Crowd-v1.7 GPU settings, contribute three short asynchronous updates and run a fixed cross-check against a Radeon AI PRO R9700. The whole session runs separately from community training.
 
@@ -23,7 +23,9 @@ Selection requires at least 3% faster throughput, a faster median window, compar
 
 ## Extended Async run
 
-Enter **Y** for one session or **REPEAT** to request another session after each set of three uploads. Press Enter to cancel. Transfer allowances apply per session. A public network can obtain up to two new tickets in 24 hours. An unfinished ticket can resume. Repeat stops at a limit, on error or when you stop it.
+Enter **Y** for one session or **REPEAT** to request another session after each set of three uploads. Press Enter to cancel. Transfer allowances apply per session. Repeat stops at a limit, on error or when you stop it.
+
+Each public IP shares up to 20 Async sessions and two separate full benchmark registrations in a rolling 24 hours. A local speed test takes no slot. Resuming a valid session uses the same slot. If a limit is reached, the launcher shows when to try again if the server provides an estimate. It never restarts by itself.
 
 During Async, type **S** and press Enter to finish uploading the current block and stop before the next one. Ctrl+C cancels immediately and can discard work. In CrowdGPT, use **Stop after this block** or **Cancel now**. The app's monthly time limit still applies.
 
@@ -73,7 +75,7 @@ To repeat a completed study on the same PC, open the extracted folder in a termi
 
 You need a native BF16 GPU and a compatible driver. Allow 6 GiB free for the test with an existing GPU PyTorch environment such as CrowdGPT Full. SENECA checks for bitsandbytes AdamW8bit, fla-core 0.6.2 and Triton 3.3.0 or later (3.7.1 on Blackwell). It checks the Gated DeltaNet import and prefers a compatible installation even when it finds Torch alone first. If setup is unavailable or fails, a working Torch environment can still run the study. The short benchmarks measure which kernel works best.
 
-Beta 4.9 resumes the same Beta 4 study, including verified model files, saved stages and upload receipts. A saved benchmark profile stays fixed for that run. If you already finished, no new study run is needed. Press Ctrl+C to stop. Use `START.cmd --results` or `bash start.sh --results` to see saved results offline. The `--check` option verifies packaged files without network or GPU work.
+Beta 4.10 resumes the same Beta 4 study, including verified model files, saved stages and upload receipts. A saved benchmark profile stays fixed for that run. If you already finished, no new study run is needed. Press Ctrl+C to stop. Use `START.cmd --results` or `bash start.sh --results` to see saved results offline. The `--check` option verifies packaged files without network or GPU work.
 
 ## Optional CrowdGPT desktop entry
 
@@ -113,7 +115,7 @@ Allow extra time for setup, compilation and transfers. Each short probe and each
 
 With your consent the launcher downloads up to 2.1 GB of public model and data files. It sends numeric performance records, loss, VRAM and execution settings, GPU and OS families, library versions, experimental control updates, checksums and the two reference packets (about 170 MB combined) to seneca-lm.net over HTTPS. On failure it can return a limited diagnostic with the error category, stage and step count. The server records timing and a network-derived rate-limit key. Keep your session file private. No personal files, logs, host names or device IDs are included.
 
-Other enrolled testers receive the shared control weights. This state persists between tests. Your individual report stays private. Temporary registration and uploaded reference packets expire seven days after enrollment. Interrupting a run cannot undo an already applied shared update.
+Other enrolled testers receive the shared control weights. This state persists between tests. Your individual report stays private. An empty Async registration can expire after one hour without a block assignment. A benchmark registration or an assigned Async session has four hours to start uploading. Once data arrives, the ticket and any reference packets retain the original seven-day expiry from enrollment. Interrupting a run cannot undo an already applied shared update.
 
 ## Source
 

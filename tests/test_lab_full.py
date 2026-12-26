@@ -64,6 +64,30 @@ def pilot(tmp_path):
         yield inbox,c
 
 
+def test_public_async_first_part_keeps_its_slot_and_mode(tmp_path,numeric,monkeypatch):
+    inbox=Inbox(tmp_path,public=True)
+    ticket=inbox.issue('network',days=7,kind='async')
+    opts={'telemetry':{'logs':False,'metrics':False,'tracing':False}} if 'telemetry' in inspect.signature(FastAPI.__init__).parameters else {}
+    app=FastAPI(**opts)
+    app.include_router(api.routes(inbox,long=True))
+    monkeypatch.setitem(wire.LONG,'part',2048)
+    root=ROOT+'-long/turn/0'
+    auth={'Authorization':'Bearer '+ticket}
+    with TestClient(app) as c:
+        first=c.post(root,headers=auth).json()
+        data=numeric()
+        h={**auth,'X-Pilot-Epoch':first['epoch'],'X-Packet-Size':str(len(data)),
+           'X-Packet-SHA256':hashlib.sha256(data).hexdigest(),'X-Seneca-Profile':'fla-matched'}
+        assert c.put(root+'/0',headers=h,content=data[:2048]).json()['offset']==2048
+        # A retry of the assignment must never reset the empty-ticket timeout.
+        assert c.post(root,headers=auth).json()['offset']==2048
+        later=time.time()+5*3600
+        monkeypatch.setattr(time,'time',lambda:later)
+        inbox.issue('other',kind='async')
+        assert c.post(root,headers=auth).json()['offset']==2048
+        assert c.put(root+'/2048',headers=h,content=data[2048:]).json()['state']=='queued'
+
+
 def test_http_resume_lag_retry_and_privacy(pilot,numeric,monkeypatch):
     inbox,c = pilot
     journal=api.Journal(inbox)

@@ -106,6 +106,7 @@ def transact(store,key,op,turn,raw,replay=False):
         if op=='trials':
             obj=parse(raw)
             validate_trials(obj)
+            store.bind(db,key,'benchmark')
             record=json.dumps(obj,allow_nan=False,sort_keys=True)
             require(not trial or trial[0]==record,409)
             db.execute("INSERT OR IGNORE INTO b4_trials VALUES(?,?,?)",(key,int(time.time()),record))

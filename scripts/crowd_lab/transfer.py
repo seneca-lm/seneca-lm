@@ -35,6 +35,29 @@ class Nope(RuntimeError):
 class EnrollmentFull(Nope):
     """Public enrollment or the network's daily allowance has been reached."""
 
+    def __init__(self, message='No new slots available.', *, phase='slots', eta=None):
+        self.details = dict(phase=phase)
+        if eta is not None:
+            self.details['eta'] = eta
+            message += f' Check again in {(eta+59)//60} min.'
+        super().__init__(message)
+
+    @classmethod
+    def from_headers(cls, headers):
+        reason = (headers or {}).get('X-Seneca-Limit')
+        delay = (headers or {}).get('Retry-After','')
+        seconds = int(delay) if re.fullmatch('[0-9]{1,6}', delay) else 0
+        if reason not in ('async','benchmark','slots'):
+            reason = 'slots'
+        return cls(limit_label(reason), phase=reason, eta=seconds if 0 < seconds <= 604800 else None)
+
+
+def limit_label(phase):
+    return {'async':'Async limit reached for this network.',
+            'benchmark':'Benchmark limit reached for this network.',
+            'closed':'The Async study has ended.',
+            'assignments':'All study blocks are assigned.'}.get(phase,'No new slots available.')
+
 
 def call(action, ticket=None, data=None, extra=None):
     headers = {'User-Agent':'SENECA-Lab/1.0', 'X-Seneca-Study':RUN, 'Cache-Control':'no-store'}
@@ -49,7 +72,7 @@ def call(action, ticket=None, data=None, extra=None):
             reply=json.loads(f.read(4096))
     except urllib.error.HTTPError as error:
         if error.code==429 and action=='join':
-            raise EnrollmentFull('No enrollment slot available. Please try again later.') from None
+            raise EnrollmentFull.from_headers(error.headers) from None
         if error.code==429:
             raise Nope('Request limit reached. Please try again later.') from None
         if error.code in (401,403):
@@ -62,7 +85,7 @@ def call(action, ticket=None, data=None, extra=None):
     return reply
 
 
-def reserve(folder):
+def reserve(folder, *, mode='benchmark'):
     file=folder/'session.token'
     if file.exists():
         ticket=file.read_text('ascii').strip()
@@ -77,7 +100,7 @@ def reserve(folder):
                 raise Nope('This study was already submitted. No additional work is needed.') from None
             # Renew only an unfinished submission after explicit consent on this launch.
             file.unlink()
-    ticket=call('join',data=b'')['ticket']
+    ticket=call('join',data=b'',extra={'X-Seneca-Mode':mode})['ticket']
     if not re.fullmatch(r'[A-Za-z0-9_-]{43}',ticket):
         raise Nope('Unexpected registration reply.')
     with os.fdopen(os.open(file,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'w',encoding='ascii') as f:

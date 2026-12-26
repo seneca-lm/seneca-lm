@@ -400,7 +400,8 @@ def test_desktop_pilot_runs_private_probes_then_only_uploads_the_three_full_pack
             check()
         (dest/'packet.bin').write_bytes(b'update'+bytes([len(uploads)]))
         return probe(steps=40)
-    def reserve(path):
+    def reserve(path,*,mode):
+        assert mode=='async'
         if (path/'session.token').exists():
             return (path/'session.token').read_text(),{}
         current=next(tickets)
