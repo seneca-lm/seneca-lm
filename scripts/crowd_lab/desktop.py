@@ -131,11 +131,14 @@ def execute(app, mode, install, check, display=None, *, repeat=False, stop=None)
         app.verify(data)
         check()
 
-        def launch(dest, n, case, relay=None, *, tuning=None, extra=None, retry=False, progress_check=None):
+        def launch(dest, n, case, relay=None, *, tuning=None, extra=None, retry=False, progress_check=None, host_adam=False):
             check()
             detail={}
             options={}
-            if tuning is not None:
+            if host_adam:
+                options=dict(extra={'SENECA_ASYNC_HOST_ADAM':'1'})
+                detail['phase']='host_adam'
+            elif tuning is not None:
                 options=dict(tuning=tuning,extra=extra)
                 detail['phase']=('tuned' if relay is not None else
                                  'baseline' if tuning['mode']=='baseline' else 'candidate')
@@ -213,7 +216,7 @@ def execute(app, mode, install, check, display=None, *, repeat=False, stop=None)
 
 
 def main(app, args):
-    from async_profile import ProfileFailed
+    from async_profile import EncodeFailed, ProfileFailed
     if (len(args) != 3 or args[0] not in (*MODES,'receipt','pilot_receipt') or args[1] not in ('existing','install','ask')
             or (args[2] != 'consent-v1' and not (args[2]=='repeat-v1' and
                 args[0] in ('pilot','pilot_direct','pilot_optimize')))):
@@ -239,6 +242,9 @@ def main(app, args):
     except InterruptedError:
         event('cancelled')
         sys.exit(2)
+    except EncodeFailed:
+        event('encode_failed')
+        sys.exit(3)
     except ProfileFailed:
         event('profile_failed')
         sys.exit(3)

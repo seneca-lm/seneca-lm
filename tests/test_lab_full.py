@@ -40,6 +40,15 @@ def numeric(monkeypatch):
     return make
 
 
+@pytest.mark.parametrize("value", [.01206, -.01206, float("inf"), float("nan")])
+def test_centroid_error_retries_only_finite_outliers(numeric,value):
+    data=bytearray(numeric())
+    struct.pack_into('<e',data,wire.BASE-8,value)
+    with pytest.raises(ValueError,match='Unstable numeric values') as error:
+        wire.decode(io.BytesIO(data))
+    assert isinstance(error.value,wire.CentroidOutlier)==bool(np.isfinite(value))
+
+
 def test_numeric_layout_and_replay(numeric):
     data = numeric()
     additions = []

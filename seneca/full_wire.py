@@ -31,6 +31,10 @@ def weight(lag):
     return SPEC['half_steps'] / (SPEC['half_steps'] + lag)
 
 
+class CentroidOutlier(ValueError):
+    """Finite SPK2 levels outside the wire limit. The packet is invalid."""
+
+
 def bounded(x, limit):
     import numpy as np
     if not np.isfinite(x).all() or np.abs(x).max() > limit:
@@ -79,7 +83,12 @@ def slices(file, indices=True):
         if idx.max() >= 4096 or (idx[:,1:] <= idx[:,:-1]).any():
             raise ValueError('Invalid sparse indices')
         cents = block[:,576:].view('<f2').astype('f')
-        bounded(cents, .01)
+        try:
+            bounded(cents, .01)
+        except ValueError as exc:
+            if np.isfinite(cents).all():
+                raise CentroidOutlier(str(exc)) from exc
+            raise
         codes = ((block[:,512:576,None] >> np.array([0,2,4,6], 'u1')) & 3).reshape(n,256)
         values = np.take_along_axis(cents, codes, axis=1)
         energy += float(np.sum(values*values, dtype='d'))

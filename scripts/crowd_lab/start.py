@@ -157,6 +157,8 @@ def async_status(name, **d):
         if d.get('eta'):
             print(f"Check again in {(d['eta']+59)//60} min.",flush=True)
         print('Previous uploads are saved.',flush=True)
+    elif name=='stage' and d.get('phase')=='host_adam':
+        print('Async | Update outside the numeric limit. Retrying this block once with FP32 Adam in system RAM.',flush=True)
     elif name=='stage' and d.get('phase') in ('tuned','fallback'):
         print('Async | '+('Tuned memory plan' if d['phase']=='tuned' else 'Retry on original plan'),flush=True)
     elif name=='submitted':
@@ -305,7 +307,7 @@ def main():
     repeat=sys.argv[1:]==['--repeat']
     if sys.argv[1:] and not repeat:
         raise RuntimeError('Use --spk3-check, --tune, --live-compare, --async, --async-results, --compare, --send-comparison, --repeat, --setup, --check, --results or no arguments.')
-    print('SENECA  |  Crowd-v1.7  |  GPU study   |   Beta 4.10\n')
+    print('SENECA  |  Crowd-v1.7  |  GPU study   |   Beta 4.11\n')
     print('For a local memory test use TUNE.cmd or bash start.sh --tune.')
     print('Compare clients 4.49 and 4.55 locally with LIVE-COMPARE.cmd or bash start.sh --live-compare.')
     print('For the longer asynchronous run, use ASYNC.cmd or bash start.sh --async.')

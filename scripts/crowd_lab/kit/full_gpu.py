@@ -4,9 +4,37 @@ import json
 import os
 import struct
 import shutil
+from contextlib import contextmanager
 
-from full_wire import BASE, decode, weight, LONG, MODEL, SNAP_BYTES
+from full_wire import BASE, CentroidOutlier, decode, weight, LONG, MODEL, SNAP_BYTES
 from protocol import sha
+
+
+@contextmanager
+def constant_centroids(spk2, steps):
+    """Canonicalise unused SPK2 entries only in the isolated 40-step worker."""
+    if steps != LONG['steps']:
+        yield
+        return
+    import numpy as np
+    original = spk2._quantise_2bit_stat
+
+    def quantise(values):
+        codes, cents = original(values)
+        # The pinned 4.55 trainer substitutes sigma=1 for zero spread.
+        # Its empty bins then exceed the wire limit even for all-zero data.
+        # Retain every referenced value and let the usual decoder check it.
+        if codes.size and np.all(values == values[0]) and np.isfinite(cents).all():
+            unused = np.ones(cents.size, dtype=bool)
+            unused[codes] = False
+            cents[unused] = 0
+        return codes, cents
+
+    spk2._quantise_2bit_stat = quantise
+    try:
+        yield
+    finally:
+        spk2._quantise_2bit_stat = original
 
 
 def protect_controls(optimizers, steps, control_size, *, gpu=None, backend=None, case=None, budget=0):

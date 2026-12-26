@@ -13,6 +13,10 @@ from setup_env import selected_device
 from transfer import Nope
 
 
+class EncodeFailed(Nope):
+    """The GPU finished training but no valid packet was produced."""
+
+
 class ProfileFailed(Nope):
     """Local setup failed before a valid update could be uploaded."""
 

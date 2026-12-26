@@ -148,6 +148,7 @@ def run(case,cache,out,n):
         import full_gpu
         block=json.loads((out/'pilot.json').read_text('ascii'))['block']
         windows=full_gpu.window_indices(block,n)
+    precise = pilot and n==LONG['steps'] and os.environ.get('SENECA_ASYNC_HOST_ADAM')=='1'
     if exchange:
         import exchange_gpu
         block=int((out/'block').read_text('ascii'))
@@ -214,10 +215,20 @@ def run(case,cache,out,n):
     compile_s = time.monotonic()-start
     progress['phase'] = 'optimizer'
     snapshot(out)
+    if precise:
+        # A fresh worker replays the same block. Keep master parameters,
+        # gradients and both Adam moments in RAM (16 bytes per parameter).
+        import psutil
+        if psutil.virtual_memory().available < 16*full_gpu.MODEL + 2*2**30:
+            print('Async | Insufficient free system RAM for the FP32 retry.',flush=True)
+            return dict(status='retry_memory')
+        model.optim_offload=True
+        opt='adamw32'
+        print('Async | Retrying with FP32 Adam state in system RAM.',flush=True)
     ob,oe = c.adamw._build_optimizers(model,lr=1e-4,force_mode=opt,force_lr=True)
-    if not any('8bit' in type(o).__name__ for o in ob.opts):
+    if not precise and not any('8bit' in type(o).__name__ for o in ob.opts):
         return dict(status='needs_adam8')
-    if pilot:
+    if pilot and not precise:
         full_gpu.protect_controls(ob.opts, n, spk3.MAX_CONTROL_SIZE,
                                   gpu=gpu,backend=backend,case=case,budget=budget)
     warmup=1 if exchange or pilot else 10
@@ -292,9 +303,16 @@ def run(case,cache,out,n):
             snapshot(out)
             fields=dict(taskId='seneca-pilot',loss=sum(ce)/n,localSteps=n,tokensProcessed=n*8192)
             extra=dict(controlCodec=spk3.TAG, actualSteps=n, crossCheckUsed=False)
-            path,_,_=delta_encode.encode(model,iw,ie.view_as(table),fields,extra,emit)
+            from crowdgpt.client.transfer import spk2
+            with full_gpu.constant_centroids(spk2,n):
+                path,_,_=delta_encode.encode(model,iw,ie.view_as(table),fields,extra,emit)
             try:
                 full_gpu.strip_container(path,out,n)
+            except full_gpu.CentroidOutlier:
+                if n!=LONG['steps'] or precise:
+                    raise
+                print('Async | SPK2 centroid exceeded the limit. Discarding the update.',flush=True)
+                return dict(status='centroid_outlier')
             finally:
                 Path(path).unlink(missing_ok=True)
         first=0 if n==8 else 1

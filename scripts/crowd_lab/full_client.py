@@ -249,6 +249,24 @@ class AsyncPlan:
         return launch(dest,SPEC['steps'],case,relay)
 
 
+def encode_block(launch, dest, best, relay, check, placement):
+    """Retry a finite centroid outlier once, before the first upload byte."""
+    trial=(placement.run(launch,dest,best,relay,check) if placement else
+           launch(dest,SPEC['steps'],best,relay))
+    if trial['status']!='centroid_outlier':
+        return trial
+    check()
+    if (dest/'packet.bin').exists():
+        raise Nope('Unexpected packet after failed encoding')
+    if (dest/'run.log').exists():
+        (dest/'run.log').replace(dest/'first-attempt.log')
+    trial=launch(dest,SPEC['steps'],best,relay,host_adam=True)
+    if trial['status']!='ok':
+        from async_profile import EncodeFailed
+        raise EncodeFailed('Async update retry failed. No upload for this block. Check run.log and free system RAM.')
+    return trial
+
+
 def submit_turn(root,ticket,turn,launch,check,event,epoch=None,placement=None,monitor=None):
     from benchmark import calibrate
     check()
@@ -276,9 +294,11 @@ def submit_turn(root,ticket,turn,launch,check,event,epoch=None,placement=None,mo
             save(dest/'plan.json',dict(profile=best,block=assignment['block'],history=assignment['history'],snapshot=assignment.get('snapshot')))
             relay=Pilot(folder,assignment)
             started=time.monotonic()
-            trial=(placement.run(launch,dest,best,relay,check) if placement else
-                   launch(dest,SPEC['steps'],best,relay))
+            trial=encode_block(launch,dest,best,relay,check,placement)
             if trial['status']!='ok' or not packet.exists():
+                if trial['status']=='failed' and trial.get('phase')=='encode':
+                    from async_profile import EncodeFailed
+                    raise EncodeFailed('Async update encoding failed. Nothing was uploaded for this block. Check run.log.')
                 if placement and placement.cache and trial['status']!='time_limit':
                     from async_profile import ProfileFailed
                     placement.cache.forget()

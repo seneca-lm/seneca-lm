@@ -237,6 +237,69 @@ def async_lab(lab):
     return lab
 
 
+@pytest.mark.parametrize('value', [0., 2**-13, -2**-12, .01025])
+def test_constant_row_keeps_used_values_and_numeric_limit(async_lab,value):
+    import numpy as np
+    gpu=importlib.import_module('full_gpu')
+    wire=importlib.import_module('full_wire')
+    codes=np.full(256,2,dtype=np.uint8)
+    cents=np.array([-4.5,-1.5,value,4.5],dtype=np.float32)
+    def original(values):
+        return codes.copy(),cents.copy()
+    codec=SimpleNamespace(_quantise_2bit_stat=original)
+    with gpu.constant_centroids(codec,8):
+        assert codec._quantise_2bit_stat is original
+    with gpu.constant_centroids(codec,40):
+        ix,levels=codec._quantise_2bit_stat(np.full(256,value))
+        assert ix.tobytes()==codes.tobytes()
+        assert levels[ix].tobytes()==cents[codes].tobytes()
+        assert not levels[[0,1,3]].any()
+        if abs(value)>.01:
+            with pytest.raises(ValueError,match='Unstable'):
+                wire.bounded(levels,.01)
+        else:
+            wire.bounded(levels,.01)
+    assert codec._quantise_2bit_stat is original
+
+
+def test_nonconstant_and_nonfinite_rows_unchanged_on_failure(async_lab):
+    import numpy as np
+    gpu=importlib.import_module('full_gpu')
+    raw=np.array([-4.5,-1.5,0,4.5],dtype=np.float32)
+    def original(values):
+        return np.full(len(values),2,dtype=np.uint8),raw.copy()
+    codec=SimpleNamespace(_quantise_2bit_stat=original)
+    with pytest.raises(RuntimeError,match='abort'):
+        with gpu.constant_centroids(codec,40):
+            _,cents=codec._quantise_2bit_stat(np.array([0.,.0001]))
+            assert cents.tobytes()==raw.tobytes()
+            for bad in [np.nan,np.inf]:
+                raw[0]=bad
+                _,cents=codec._quantise_2bit_stat(np.zeros(256))
+                assert cents.tobytes()==raw.tobytes()
+            raise RuntimeError('abort')
+    assert codec._quantise_2bit_stat is original
+
+
+def test_async_encode_failure_preserves_working_profile(async_lab,monkeypatch,tmp_path):
+    profile=importlib.import_module('async_profile')
+    monkeypatch.setattr(profile,'selected_device',lambda _:('a'*64,16000,True))
+    cache=profile.ProfileCache(tmp_path,'python')
+    cache.remember('fla-tuned')
+    def request(path,*args,**kwargs):
+        assert path=='turn/0' and kwargs['body']==b''
+        return dict(epoch='0'*32,state='uploading',offset=0,history=[],block=0)
+    monkeypatch.setattr(async_lab.client,'request',request)
+    monkeypatch.setattr(async_lab.client,'history',lambda *a:None)
+    def failed(path,n,case,relay):
+        assert n==40 and case=='fla-tuned'
+        return dict(status='failed',phase='encode')
+    with pytest.raises(profile.EncodeFailed,match='run.log'):
+        async_lab.client.participate(tmp_path,'x'*43,failed,lambda:None,lambda *a,**kw:None,cache=cache)
+    assert cache.read()=='fla-tuned'
+    assert not list(tmp_path.rglob('packet.bin'))
+
+
 def test_extended_pilot_protects_controls_only_before_first_step(async_lab,monkeypatch):
     gpu=importlib.import_module('full_gpu')
     class AdamW8bit:
@@ -355,7 +418,25 @@ def test_async_skips_unnecessary_comparison_on_tight_budget(async_lab,tmp_path,m
     assert plan.choice is None
 
 
-@pytest.mark.parametrize('startup',['quick','cached','direct','optimize','pause','repeat'])
+@pytest.mark.parametrize('reason',['cancel','centroid_outlier','retry_memory','failed'])
+def test_host_retry_is_bounded_and_can_be_cancelled(async_lab,tmp_path,reason):
+    profile=importlib.import_module('async_profile')
+    attempts=[]
+    assignment=object()
+    def launch(dest,n,case,relay,*,host_adam=False):
+        assert relay is assignment and n==40 and case=='fla-tuned'
+        attempts.append(host_adam)
+        return dict(status=reason if host_adam else 'centroid_outlier')
+    def check():
+        if reason=='cancel':
+            raise InterruptedError()
+    with pytest.raises(InterruptedError if reason=='cancel' else profile.EncodeFailed):
+        async_lab.client.encode_block(launch,tmp_path,'fla-tuned',assignment,check,None)
+    assert attempts==([False] if reason=='cancel' else [False,True])
+    assert not (tmp_path/'packet.bin').exists()
+
+
+@pytest.mark.parametrize('startup',['quick','cached','direct','optimize','pause','repeat','outlier'])
 def test_desktop_pilot_runs_private_probes_then_only_uploads_the_three_full_packets(
         async_lab,tmp_path,monkeypatch,startup):
     from contextlib import nullcontext
@@ -374,7 +455,7 @@ def test_desktop_pilot_runs_private_probes_then_only_uploads_the_three_full_pack
     monkeypatch.setattr(profile,'selected_device',lambda exe:('a'*64,16384,True))
     cache=profile.ProfileCache(tmp_path,'python')
     cache.measure('fla-tuned',70)
-    if startup in ('cached','optimize'):
+    if startup in ('cached','optimize','outlier'):
         cache.remember('fla-tuned')
     stages=[]
     def request(path,auth=None,*,body=None,headers=None,**kwargs):
@@ -407,7 +488,13 @@ def test_desktop_pilot_runs_private_probes_then_only_uploads_the_three_full_pack
                 return probe()
             return probe(tok_s=1400,window_s=[47]*3,resident=tuning['resident'],peak_mib=4700)
         assert n==40
-        if startup=='optimize':
+        if startup=='outlier' and not uploads:
+            assert relay.assignment['block']==0
+            if len(stages)==1:
+                assert extra is None
+                return dict(status='centroid_outlier',phase='encode')
+            assert extra=={'SENECA_ASYNC_HOST_ADAM':'1'}
+        elif startup=='optimize':
             assert tuning['resident']==8
             assert extra['SENECA_EXPECT_PAIR']=='never-store-this'
         else:
@@ -427,7 +514,7 @@ def test_desktop_pilot_runs_private_probes_then_only_uploads_the_three_full_pack
             raise importlib.import_module('transfer').EnrollmentFull()
         (path/'session.token').write_text(current)
         return current,{}
-    app=SimpleNamespace(FOLDER=tmp_path,WORK=tmp_path,locked=nullcontext,
+    app=SimpleNamespace(FOLDER=tmp_path,WORK=tmp_path,locked=nullcontext,STEPS=async_lab.protocol.STEPS,
         choose=lambda *a,**k:'python',reserve=reserve,invoke=invoke,prepare_windows=lambda _:None,
         verify_windows=lambda _:None,verify=lambda _:None,checkpoint=lambda:tmp_path,
         call=lambda _:dict(assignment=desktop.PLAN,beta4=desktop.LAB))
@@ -455,6 +542,8 @@ def test_desktop_pilot_runs_private_probes_then_only_uploads_the_three_full_pack
     if startup=='optimize':
         assert phases==['baseline','candidate','candidate','tuned','tuned','tuned']
         assert stages.count(16)==4
+    elif startup=='outlier':
+        assert phases==['host_adam'] and stages==[40]*4
     else:
         assert not phases and stages==([16] if startup in ('quick','pause','repeat') else [])+[40]*total
     assert 'never-store-this' not in str(events)
