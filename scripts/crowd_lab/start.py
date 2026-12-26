@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.request
 
 BASE=Path(__file__).resolve().parent
@@ -23,7 +24,12 @@ from setup_env import choose
 
 WIN=os.name=='nt'
 WORK=(Path(os.environ['LOCALAPPDATA'])/'SenecaF17' if WIN else Path.home()/'.cache/seneca-falcon-v1')
-FOLDER=WORK/RUN/'beta4'
+def shared_folder():
+    # Keep one GPU lock and the existing Async tickets across launcher upgrades.
+    return WORK/RUN/'beta4'
+
+
+FOLDER=shared_folder()/'trainer-4.55'
 SLICE='9d52d2134c9a1df87d7a65c2ed305a4c3ff0480b4b992b56b2ab39ac73e733de'
 DATA_URL=f'https://huggingface.co/datasets/CrowdGPT/CrowdGPT-v2-600B/resolve/{DATA}/chunks/chunk_0072.bin'
 
@@ -92,7 +98,8 @@ def checkpoint():
 
 @contextlib.contextmanager
 def locked():
-    with (FOLDER/'busy.lock').open('a+b') as handle:
+    shared_folder().mkdir(mode=0o700,parents=True,exist_ok=True)
+    with (shared_folder()/'busy.lock').open('a+b') as handle:
         handle.seek(0)
         try:
             if WIN:
@@ -207,8 +214,40 @@ def async_test(receipt):
         print('Check the latest receipt with ASYNC-RESULTS.cmd or bash start.sh --async-results.')
 
 
+def spk3_check():
+    """Make one real update for an offline comparison with another GPU."""
+    print('Local 4.55 SPK3 check. 24 BF16/FLA microsteps, no enrollment or uploads.')
+    print('Close games and CrowdGPT. Missing model or sample files will be downloaded.')
+    print('The ZIP contains measurements and the compressed model update. Share it privately.')
+    if input('Run this check? [y/N] ').strip().lower() not in ('y','yes'):
+        return
+    with locked():
+        exe=choose(WORK)
+        if not exe:
+            return
+        if shutil.disk_usage(WORK).free<6*2**30:
+            raise RuntimeError('Please free 6 GiB on the system disk.')
+        prepare_windows(exe)
+        verify_windows(WORK/'windows.bin')
+        data=checkpoint()
+        verify(data)
+        with tempfile.TemporaryDirectory(dir=WORK) as tmp:
+            root=Path(tmp)
+            if invoke(exe,data,root/'24',WORK/'cache',24,case='fla-tuned') is False:
+                raise RuntimeError('No update saved. This check needs BF16, Triton and FLA 0.6.2.')
+            archive=package(root,local_check=True)
+            dest=Path(tempfile.mkdtemp(prefix='SPK3-',dir=BASE))/archive.name
+            shutil.copyfile(archive,dest)
+            if sha(dest)!=sha(archive):
+                raise RuntimeError('Copy failed. Discard the incomplete ZIP.')
+            print('Local update saved to',dest)
+
+
 def main():
     check_kit()
+    if sys.argv[1:]==['--spk3-check']:
+        spk3_check()
+        return
     if sys.argv[1:2]==['--desktop']:
         import desktop
         desktop.main(sys.modules[__name__], sys.argv[2:])
@@ -228,7 +267,8 @@ def main():
                 print(tune.summary(json.loads(path.read_text('ascii'))))
         repeats = sorted(FOLDER.glob('repeat-*/received.txt'))
         last = results(repeats[-1].parent) if repeats else ''
-        print('\n'.join(filter(None,[results(FOLDER) or summary(WORK/RUN/'adaptive2'),
+        old=results(shared_folder()) or summary(WORK/RUN/'adaptive2')
+        print('\n'.join(filter(None,[results(FOLDER), 'Previous trainer (4.49)\n'+old if old else '',
                                      'Latest repeat\n'+last if last else '',
                                      compare.results(WORK)])) or 'No saved test results yet.')
         return
@@ -264,10 +304,10 @@ def main():
         return
     repeat=sys.argv[1:]==['--repeat']
     if sys.argv[1:] and not repeat:
-        raise RuntimeError('Use --tune, --live-compare, --async, --async-results, --compare, --send-comparison, --repeat, --setup, --check, --results or no arguments.')
+        raise RuntimeError('Use --spk3-check, --tune, --live-compare, --async, --async-results, --compare, --send-comparison, --repeat, --setup, --check, --results or no arguments.')
     print('SENECA  |  Crowd-v1.7  |  GPU study   |   Beta 4.10\n')
     print('For a local memory test use TUNE.cmd or bash start.sh --tune.')
-    print('Compare clients 4.49 and 4.52 locally with LIVE-COMPARE.cmd or bash start.sh --live-compare.')
+    print('Compare clients 4.49 and 4.55 locally with LIVE-COMPARE.cmd or bash start.sh --live-compare.')
     print('For the longer asynchronous run, use ASYNC.cmd or bash start.sh --async.')
     print('For a separate local before/after FLA test, use COMPARE.cmd or bash start.sh --compare.')
     if (FOLDER/'received.txt').is_file() and not repeat:
@@ -290,7 +330,7 @@ def main():
     print('Two full benchmarks per public IP in 24 hours. An empty benchmark slot can')
     print('expire after 4 hours. Raw reference packets expire after 7 days. Private by default.')
     print('This test is separate from community training.')
-    print('Beta 4.10 reuses saved Beta 4 stages. It checks FLA and Triton before testing.')
+    print('The 4.55 trainer reuses model files and keeps its benchmarks separate from 4.49.')
     print('Package downloads require separate approval. Use --setup to check without joining.')
     if input('Participate and send those test results automatically? [y/N] ').strip().lower() not in ('y','yes'):
         print('Cancelled.')

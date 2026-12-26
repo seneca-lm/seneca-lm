@@ -149,6 +149,16 @@ def client(home,public=True):
 URL='/v1/lab/compare'
 
 
+def test_compare_version_allowlist(lab,monkeypatch,tmp_path):
+    from seneca.coordinator.lab_intake import ASSIGNMENT,TRAINER_455
+    payload=approved(lab,monkeypatch)
+    assert payload['client']==TRAINER_455
+    http=client(tmp_path)
+    for trainer in (TRAINER_455,ASSIGNMENT['client']):
+        assert http.post(URL,json=dict(payload,client=trainer),headers=HEADERS).status_code==200
+    assert http.post(URL,json=dict(payload,client='0'*40),headers=HEADERS).status_code==400
+
+
 def test_private_idempotent_intake(lab,monkeypatch,tmp_path):
     payload=approved(lab,monkeypatch)
     http=client(tmp_path)

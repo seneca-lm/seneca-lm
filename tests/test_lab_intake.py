@@ -55,6 +55,18 @@ def send(c,ticket,pos,data,full):
     return c.put('/v1/lab/part',headers=headers,content=data)
 
 
+def test_study_serves_only_supported_trainers(lab):
+    from seneca.coordinator.lab_intake import ASSIGNMENT,TRAINER_455
+    c,_=lab
+    url='/v1/lab/study'
+    old=c.get(url).json()
+    assert old['assignment']==ASSIGNMENT
+    response=c.get(url,headers={'X-Seneca-Trainer':TRAINER_455})
+    assert response.json()==dict(old,assignment=dict(ASSIGNMENT,client=TRAINER_455))
+    assert c.get(url,headers={'X-Seneca-Trainer':'unknown'}).status_code==400
+    assert c.get(url).json()==old
+
+
 def test_limited_enrollment_and_private_receipt(lab):
     c,inbox=lab
     assert c.get('/v1/lab/study').json()['access']=='open'

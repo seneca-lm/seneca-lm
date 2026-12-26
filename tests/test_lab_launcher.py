@@ -49,9 +49,26 @@ def cached(folder, t):
         (dest / 'packet.gz').write_bytes(packet)
         obj = dict.fromkeys(t.MEASUREMENTS, 0)
         del obj['platform']  # legacy exact kit
-        obj.update(status='ok', n=n, run=t.RUN, gpu='RTX5080', backend='CUDA',
+        obj.update(status='ok', n=n, run=t.RUN, client=t.RELEASE, gpu='RTX5080', backend='CUDA',
                    packet_bytes=len(packet), gzip_sha256=hashlib.sha256(packet).hexdigest())
         (dest / 'result.json').write_text(json.dumps(obj))
+
+
+@pytest.mark.parametrize('revision',[None,'9cea61090176e93e5b2a607641066f00fa8f1bdc','unknown'])
+def test_cached_reference_cannot_mix_trainers(tmp_path,transport,revision):
+    cached(tmp_path,transport)
+    dest=tmp_path/'24'
+    assert transport.complete(dest,24)
+    info=dest/'result.json'
+    data=json.loads(info.read_text())
+    if revision is None:
+        del data['client']
+    else:
+        data['client']=revision
+    info.write_text(json.dumps(data))
+    assert not transport.complete(dest,24)
+    with pytest.raises(transport.Nope):
+        transport.package(tmp_path)
 
 
 def test_deterministic_private_package(tmp_path, transport):
@@ -126,20 +143,21 @@ def test_expired_ticket_renews_only_unfinished_uploads(tmp_path,transport,monkey
 
 
 def test_same_task_on_every_device(transport):
-    from study import schedule,PLAN,hardware
-    from seneca.coordinator.lab_intake import ASSIGNMENT,STUDY
-    assert transport.RUN==STUDY and PLAN==ASSIGNMENT
+    from study import PLAN,hardware
+    from profiles import settings
+    from seneca.coordinator.lab_intake import ASSIGNMENT_455,STUDY
+    assert transport.RUN==STUDY and PLAN==ASSIGNMENT_455
     assert PLAN['steps']==[24,600] and PLAN['context']==4096 and PLAN['batch']==2
     assert PLAN['accumulation']==8 and PLAN['seed']==30
     for gib in (4,6,8,10,12):
-        memory=schedule(gib-2.5,gib,'torch','CUDA','RTX3060')
+        memory=settings('torch-lean',gib-2.5,gib,'RTX3060','CUDA')
         assert memory['serial'] and memory['ckpt']==28 and memory['chunk']<=128
-    assert not schedule(13.13,15.9,'fla','CUDA','RTX5080')['serial']
-    assert schedule(12,16,'fla','CUDA')['serial']
+    assert not settings('fla-tuned',13.13,15.9,'RTX5080','CUDA')['serial']
+    assert settings('fla-matched',12,16,'RTX5080','CUDA')['serial']
     assert hardware('AMD Radeon AI PRO R9700','ROCM')=='R9700'
-    assert schedule(29.3,31.8,'fla','ROCM','R9700')['ckpt']==8
-    assert schedule(27,31.8,'fla','ROCM','R9700')['ckpt'] is None
-    assert schedule(29.3,31.8,'torch','ROCM','R9700')['ckpt'] is None
+    assert settings('fla-tuned',29.3,31.8,'R9700','ROCM',legacy=True)['ckpt']==8
+    for kernel in ('fla','torch'):
+        assert settings(kernel+'-tuned',29.3,31.8,'R9700','ROCM')['ckpt'] is None
 
 
 def diagnostic(t,n):

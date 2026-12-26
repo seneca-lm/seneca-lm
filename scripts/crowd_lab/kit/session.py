@@ -1,7 +1,7 @@
 """Run one common BF16 task in a fresh process, with isolated client state."""
 import os, sys, json, time, subprocess, shutil, tempfile, signal
 from pathlib import Path
-from protocol import ROOT, RUN, STEPS, sha
+from protocol import ROOT, RUN, STEPS, RELEASE, sha
 from study import check_event
 from live_view import LiveView
 from profiles import TRIAL, PROBES, COMPARE
@@ -23,7 +23,7 @@ def stopped(out,wd,reason,elapsed):
 def complete(out, n):
     try:
         result=json.loads((out/'result.json').read_text('utf-8'))
-        return (result['run']==RUN and result['n']==n and result['status']=='ok'
+        return (result['run']==RUN and result.get('client')==RELEASE and result['n']==n and result['status']=='ok'
                 and (out/'packet.gz').stat().st_size==result['packet_bytes']
                 and sha(out/'packet.gz')==result['gzip_sha256'])
     except (OSError,ValueError,TypeError,KeyError):
@@ -50,8 +50,9 @@ def invoke(python, cache, out, scratch, n, check=None, extra=None, *, case='auto
     with tempfile.TemporaryDirectory(dir=scratch,ignore_cleanup_errors=True) as temp:
         wd=Path(temp)
         app=wd/'app'
-        live = tuning is not None and tuning['mode'] in ('live', 'native')
-        shutil.copytree(ROOT/('live452' if live else 'src'),app)
+        # Protocol 2's short exchanges and the A/B control use frozen 4.49.
+        legacy = n==8 or (tuning is not None and tuning['mode']=='legacy')
+        shutil.copytree(ROOT/('reference449' if legacy else 'src'),app)
         if tuning is not None:
             (wd/'tuning.json').write_text(json.dumps(tuning,allow_nan=False),'ascii')
         shutil.copyfile(scratch.parent/'windows.bin', app/'windows.bin')
@@ -76,7 +77,7 @@ def invoke(python, cache, out, scratch, n, check=None, extra=None, *, case='auto
             check()
         label=case if trial else f'Reference {STEPS.index(n)+1}/{len(STEPS)}  |  {case}'
         if case=='torch-production':
-            label='Torch FP32  |  CrowdGPT 4.49 profile'
+            label='Torch FP32  |  CrowdGPT 4.55 profile'
         print(f'\n{label}  |  {n} microsteps. First-time compilation may take several minutes.',flush=True)
         if relay:
             relay.prepare(wd)
@@ -131,7 +132,8 @@ def invoke(python, cache, out, scratch, n, check=None, extra=None, *, case='auto
         if result['status']!='ok':
             return stopped(out,wd,result['status'],time.monotonic()-t0)
         packet=wd/'local.gz'
-        if packet.stat().st_size!=result['packet_bytes'] or result['n']!=n or result['run']!=RUN:
+        if (packet.stat().st_size!=result['packet_bytes'] or result['n']!=n or result['run']!=RUN
+                or result.get('client')!=RELEASE):
             raise RuntimeError('Incomplete update.')
         result['gzip_sha256']=sha(packet)
         shutil.copyfile(packet,out/'packet.tmp')

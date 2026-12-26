@@ -278,7 +278,10 @@ def test_retry_missing_fla_only_before_profile_is_saved(tmp_path,beta):
 
 def test_unavailable_fla_and_oom_recovery(tmp_path,beta,monkeypatch):
     from profiles import settings
-    assert settings('torch-tuned',3.5,6,'RTX3060','CUDA')['serial']
+    assert settings('torch-tuned',3.5,6,'RTX3060','CUDA',legacy=True)['serial']
+    for kind in ('torch','fla'):
+        assert settings(kind+'-tuned',13.5,16,'RTX5080','CUDA')==dict(
+            serial=False,compile=True,ckpt=None,chunk=None)
     assert settings('torch-lean',3.5,6,'RTX3060','CUDA')['chunk']==32
     assert settings('torch-production',3.5,6,'RTX3060','CUDA')['ckpt'] is None
     def run(folder,n,case):

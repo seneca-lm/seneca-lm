@@ -25,6 +25,7 @@ def env(monkeypatch, tmp_path):
         launcher = importlib.import_module('start')
         monkeypatch.setattr(launcher, 'WORK', tmp_path)
         monkeypatch.setattr(launcher, 'FOLDER', tmp_path / 'study' / 'beta4')
+        monkeypatch.setattr(launcher, 'shared_folder', lambda:tmp_path / 'study' / 'beta4')
         monkeypatch.setattr(launcher, 'check_kit', lambda: None)
         for name in ('call', 'reserve', 'upload', 'run'):
             monkeypatch.setattr(launcher, name, lambda *a, **k: pytest.fail('study contacted'))
@@ -177,12 +178,47 @@ def test_release_includes_setup_and_wheel_manifest(env, monkeypatch, tmp_path):
     build.build(tmp_path, path)
     with zipfile.ZipFile(path) as z:
         assert b'--setup' in z.read('SENECA-Lab/START.cmd')
-        for action in ('tune','live-compare'):
+        for action in ('tune','live-compare','spk3-check'):
+            assert ('--'+action).encode() in z.read('SENECA-Lab/START.cmd')
             assert ('--'+action).encode() in z.read('SENECA-Lab/'+action.upper()+'.cmd')
         checks = z.read('SENECA-Lab/kit/SHA256SUMS').decode()
         for name in ('gpu_check.py', 'setup_env.py', 'wheels.json','placement_test.py','telemetry.py',
-                     'src/client.py','live452/client.py'):
+                     'src/client.py','reference449/client.py'):
             assert hashlib.sha256(z.read('SENECA-Lab/kit/'+name)).hexdigest()+'  '+name in checks
+
+
+def test_local_spk3_check_is_private_and_fla_only(env,tmp_path,monkeypatch):
+    _,app=env
+    import transfer
+    monkeypatch.setattr(app,'BASE',tmp_path)
+    monkeypatch.setattr(app,'choose',lambda work:'test')
+    monkeypatch.setattr(app.shutil,'disk_usage',lambda _:SimpleNamespace(free=20*2**30))
+    monkeypatch.setattr(app,'checkpoint',lambda:tmp_path)
+    for key in ('prepare_windows','verify_windows','verify'):
+        monkeypatch.setattr(app,key,lambda _:None)
+    calls=[]
+    def fake(exe,data,path,scratch,n,case):
+        calls.append((n,case))
+        path.mkdir()
+        (path/'run.log').write_text('private log')
+        (path/'packet.gz').write_bytes(b'test')
+        meta=dict.fromkeys(transfer.MEASUREMENTS,0)
+        meta.update(client=transfer.RELEASE,run=transfer.RUN,n=n,status='ok',packet_bytes=4,
+                    gzip_sha256=hashlib.sha256(b'test').hexdigest())
+        (path/'result.json').write_text(json.dumps(meta))
+    monkeypatch.setattr(app,'invoke',fake)
+    monkeypatch.setattr(sys,'argv',['start.py','--spk3-check'])
+    monkeypatch.setattr('builtins.input',lambda _:'')
+    app.main()
+    assert not calls
+    monkeypatch.setattr('builtins.input',lambda _:'y')
+    app.main()
+    assert calls==[(24,'fla-tuned')]
+    archive,=tmp_path.glob('SPK3-*/SENECA-455-SPK3.zip')
+    with zipfile.ZipFile(archive) as z:
+        assert sorted(z.namelist())==['24.gz','24.json']
+        assert json.loads(z.read('24.json'))['client']==transfer.RELEASE
+        assert z.read('24.gz')==b'test'
 
 
 @pytest.mark.parametrize('arch,version,fla,ok,detail', [

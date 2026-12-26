@@ -13,7 +13,7 @@ from typing import Annotated, Literal
 from fastapi import HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from seneca.coordinator.lab_intake import ASSIGNMENT, STUDY
+from seneca.coordinator.lab_intake import ASSIGNMENT, STUDY, TRAINER_455
 
 MAX_BYTES = 8192
 POLICY = 'private-compare-v1'
@@ -69,8 +69,10 @@ def validate(raw):
     data = Comparison.model_validate_json(raw)
     runs = data.runs
     expected = {'before','after'} if data.mode=='kernel-only' else {'before','control','after'}
+    if data.client not in (ASSIGNMENT['client'],TRAINER_455):
+        raise ValueError
     if set(runs)!=expected or data.sample!=INPUT or any(
-            getattr(data,k)!=ASSIGNMENT[k] for k in ('model','client','dataset')):
+            getattr(data,k)!=ASSIGNMENT[k] for k in ('model','dataset')):
         raise ValueError
     final = runs['after']
     control = runs.get('control',runs['before'])

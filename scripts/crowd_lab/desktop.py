@@ -85,6 +85,8 @@ def execute(app, mode, install, check, display=None, *, repeat=False, stop=None)
     if repeat and mode!='pilot':
         raise ValueError('Continuous mode requires Async')
     root = app.FOLDER
+    if mode in ('pilot','pilot_receipt','controls','receipt') and hasattr(app,'shared_folder'):
+        root = app.shared_folder()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     with app.locked():
         check()

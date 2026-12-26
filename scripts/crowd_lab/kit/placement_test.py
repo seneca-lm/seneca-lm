@@ -25,7 +25,7 @@ def validate(spec, n, case, *, pilot=False):
         if n!=COMPARE or set(spec)!={'mode','compiled'} or type(spec['compiled']) is not bool:
             raise ValueError('Fixed comparison must use the measured compilation mode')
         return
-    if spec.get('mode') in ('baseline','native'):
+    if spec.get('mode') in ('baseline','legacy','native'):
         if set(spec)!={'mode'} or n!=COMPARE:
             raise ValueError('Control runs are local only')
         return
@@ -94,6 +94,7 @@ def place(model, spec):
     model.head_on_gpu = spec['head']
     model.serial_cohort_rows = spec['serial']
     model.loss_chunk_hint = spec['chunk']
+    model._ckpt_order = tuple(model._ckpt_eff_order())
     model._place_modules()
     for i, block in enumerate(blocks):
         if any((p.device.type!='cpu') != (i in model.gpu_layer_set) for p in block.parameters()):

@@ -7,7 +7,7 @@ import zipfile
 
 BASE=Path(__file__).resolve().parent
 sys.path.insert(0,str(BASE/'kit'))
-from protocol import RELEASE, LIVE_RELEASE
+from protocol import RELEASE, LEGACY_RELEASE
 
 CMD=r'''@echo off
 setlocal
@@ -23,6 +23,7 @@ if /I "%~1"=="--setup" set "MODE=--setup"
 if /I "%~1"=="--compare" set "MODE=--compare"
 if /I "%~1"=="--tune" set "MODE=--tune"
 if /I "%~1"=="--live-compare" set "MODE=--live-compare"
+if /I "%~1"=="--spk3-check" set "MODE=--spk3-check"
 if /I "%~1"=="--repeat" set "MODE=--repeat"
 if /I "%~1"=="--send-comparison" set "MODE=--send-comparison"
 if /I "%~1"=="--check" set "MODE=--check"
@@ -65,7 +66,7 @@ def client_files(repo, revision, folder):
 
 def build(repo,output):
     files=client_files(repo, RELEASE, 'src')
-    files.update(client_files(repo, LIVE_RELEASE, 'live452'))
+    files.update(client_files(repo, LEGACY_RELEASE, 'reference449'))
     for name in ('kit/placement_test.py','kit/telemetry.py','tune.py','async_profile.py','async_run.py'):
         files[name]=(BASE/name).read_bytes().replace(b'\r\n',b'\n')
     files['kit/full_wire.py']=(BASE.parents[1]/'seneca/full_wire.py').read_bytes().replace(b'\r\n',b'\n')
@@ -75,7 +76,7 @@ def build(repo,output):
     files['START.cmd']=CMD.replace('\n','\r\n').encode('ascii')
     files['COMPARE.cmd']=(b'@echo off\r\ncall "%~dp0START.cmd" --compare\r\n'
                           b'set "RC=%ERRORLEVEL%"\r\npause\r\nexit /b %RC%\r\n')
-    for action in ('async','async-results','tune','live-compare'):
+    for action in ('async','async-results','tune','live-compare','spk3-check'):
         files[action.upper()+'.cmd']=files['COMPARE.cmd'].replace(b'--compare',b'--'+action.encode('ascii'))
     files['kit/compare.py']=(BASE/'kit/compare.py').read_bytes().replace(b'\r\n',b'\n')
     files['start.sh']=SH.encode('ascii')

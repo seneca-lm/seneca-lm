@@ -6,15 +6,6 @@ PLAN = dict(model=REV, client=RELEASE, dataset=DATA, windows=INPUT, steps=list(S
             seed=30, context=4096, batch=2, accumulation=8, precision='bf16',
             optimizer='adamw8bit', lr=0.0001, warmup=10, density=0.0625, protocol=2)
 
-def schedule(budget, total, kind, backend, gpu=None):
-    # Budget is AFTER subtracting space needed by the driver and the desktop.
-    small = total < 15 or budget < 13.13
-    if gpu=='R9700' and backend=='ROCM' and kind=='fla' and total>=31 and budget>=28.8:
-        return dict(serial=False,compile=False,ckpt=8,chunk=1024)
-    return dict(serial=small, compile=not small,
-                ckpt=28 if small else None,
-                chunk=(32 if budget<6 else 64 if budget<9 else 128) if small else None)
-
 def hardware(name,backend):
     match=re.search(r'(rtx|rx|w|r|a|l)\s*(\d{2,4})\s*(ti|xtx|xt|super)?',name.lower())
     return ''.join(match.groups('')).upper() if match else ('NVIDIA' if backend=='CUDA' else 'AMD')

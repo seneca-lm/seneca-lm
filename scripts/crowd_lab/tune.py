@@ -7,7 +7,7 @@ import statistics
 
 from placement_test import candidate, GUARD
 from profiles import COMPARE
-from protocol import RELEASE, LIVE_RELEASE, REV
+from protocol import RELEASE, LEGACY_RELEASE, REV
 
 
 def assess(control, row, live=False):
@@ -39,7 +39,7 @@ def faster(control, row):
 
 def summary(report):
     rows=report['runs']
-    lines=['Local 4.7 comparison · 32 microsteps each, last 24 timed']
+    lines=['Local comparison · 32 microsteps each, last 24 timed']
     for label,row in rows.items():
         if row.get('status')!='ok':
             lines.append(f"{label}: {row.get('status','failed')}")
@@ -67,7 +67,8 @@ def compare(root, launch, case='auto-bf16', *, live=False):
     """Use a fresh worker and the exact same initial state for every attempt."""
     key=secrets.token_hex(32)
     rows={}
-    report=dict(schema=1,model=REV,client=RELEASE,live_client=LIVE_RELEASE if live else None,runs=rows)
+    report=dict(schema=1,model=REV,client=LEGACY_RELEASE if live else RELEASE,
+                live_client=RELEASE if live else None,runs=rows)
     root.mkdir(exist_ok=True,parents=True)
     def finish(message, spec=None):
         report['decision']=message
@@ -82,24 +83,24 @@ def compare(root, launch, case='auto-bf16', *, live=False):
         result=launch(root/label,COMPARE,profile,tuning=spec,extra={'SENECA_PAIR_KEY':key})
         # The ephemeral board match and random key never enter the saved report.
         row=rows[label]={k:v for k,v in result.items() if k!='pair'}
-        check=assess(baseline if label!='baseline' else result,result,label=='client-4.52-planner')
-        if (label=='client-4.52-fixed' and check=='matched' and
+        check=assess(baseline if label!='baseline' else result,result,label=='client-4.55-planner')
+        if (label=='client-4.55-fixed' and check=='matched' and
                 any(baseline.get(k)!=result.get(k) for k in ('block_ids','resident','chunk'))):
             check='client chose a different placement'
         row['check']=check
         if result.get('status')=='ok' and label.startswith('client-'):
-            row['implementation']=LIVE_RELEASE
+            row['implementation']=RELEASE
         if check=='matched' and label!='baseline':
             row['change_pct']=round(100*(result['tok_s']/baseline['tok_s']-1),2)
         return result,check
 
-    baseline,check=run('baseline',dict(mode='baseline'),case)
+    baseline,check=run('baseline',dict(mode='legacy' if live else 'baseline'),case)
     if check!='matched':
         return finish('Baseline unavailable. Keeping the original profile.')
     profile=baseline['placement_case']
     if live:
-        _, fixed=run('client-4.52-fixed',dict(mode='live',compiled=baseline['compiled']),profile)
-        _, native=run('client-4.52-planner',dict(mode='native'),profile)
+        _, fixed=run('client-4.55-fixed',dict(mode='live',compiled=baseline['compiled']),profile)
+        _, native=run('client-4.55-planner',dict(mode='native'),profile)
         count=(fixed=='matched')+(native=='matched')
         return finish(f'{count}/2 local comparisons matched the baseline workload. No live task was requested.')
     best=baseline

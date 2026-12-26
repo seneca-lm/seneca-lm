@@ -65,9 +65,10 @@ def test_reorder_only_placement_preserves_parameter_order(lab):
     def place():
         for i,b in enumerate(blocks):
             b.parameters()[0].device.type='cuda' if i in model.gpu_layer_set else 'cpu'
-    model=SimpleNamespace(blocks=blocks,_place_modules=place)
+    model=SimpleNamespace(blocks=blocks,_place_modules=place,_ckpt_eff_order=lambda:[2,1,0])
     identity=list(map(id,blocks))
     plan.place(model,plan.candidate(probe()))
+    assert model._ckpt_order==(2,1,0)
     assert model.gpu_layer_set==set(range(6,14))
     assert model.gpu_layers==8 and model.serial_cohort_rows and not model.head_on_gpu
     assert list(map(id,blocks))==identity
@@ -129,8 +130,8 @@ def test_live_versions_remain_offline(lab,tmp_path):
         runs.append(tuning['mode'])
         return probe()
     assert lab.tune.compare(tmp_path,launch,live=True) is None
-    assert runs==['baseline','live','native']
-    assert json.loads((tmp_path/'comparison.json').read_text())['live_client']==lab.protocol.LIVE_RELEASE
+    assert runs==['legacy','live','native']
+    assert json.loads((tmp_path/'comparison.json').read_text())['live_client']==lab.protocol.RELEASE
 
 
 def test_reference_retries_without_placement_and_excludes_private_data(lab,tmp_path,monkeypatch):
@@ -147,7 +148,7 @@ def test_reference_retries_without_placement_and_excludes_private_data(lab,tmp_p
         dest.mkdir()
         (dest/'packet.gz').write_bytes(b'test')
         from transfer import MEASUREMENTS
-        event=dict(dict.fromkeys(MEASUREMENTS,0),run=lab.protocol.RUN,n=n,status='ok',gzip_sha256=hashlib.sha256(b'test').hexdigest(),
+        event=dict(dict.fromkeys(MEASUREMENTS,0),run=lab.protocol.RUN,client=lab.protocol.RELEASE,n=n,status='ok',gzip_sha256=hashlib.sha256(b'test').hexdigest(),
                    packet_bytes=4,execution=dict(chunk=128))
         (dest/'result.json').write_text(json.dumps(event))
     module.run(tmp_path,None,launch,mode='reference',tune_memory=True)
@@ -205,8 +206,8 @@ def test_unmatched_fixed_settings_reported_without_speed_claim(lab,tmp_path):
     lab.tune.compare(tmp_path,launch,live=True)
     report=json.loads((tmp_path/'comparison.json').read_text())
     assert report['decision'].startswith('1/2')
-    assert 'change_pct' not in report['runs']['client-4.52-fixed']
-    assert report['runs']['client-4.52-planner']['change_pct']==0
+    assert 'change_pct' not in report['runs']['client-4.55-fixed']
+    assert report['runs']['client-4.55-planner']['change_pct']==0
 
 
 def test_only_confirmed_plan_is_reused_in_reference_runs(lab,tmp_path,monkeypatch):
@@ -256,6 +257,23 @@ def test_extended_pilot_protects_controls_only_before_first_step(async_lab,monke
     assert replay.args.min_8bit_size==4096
     gpu.protect_controls([replay],40,6144)
     assert replay.args.min_8bit_size>gpu.MODEL
+
+
+def test_full_precision_moments_are_limited_to_roomy_r9700_async(async_lab,monkeypatch):
+    gpu=importlib.import_module('full_gpu')
+    monkeypatch.delenv('SENECA_VERIFIER_FP32_MOMENTS',raising=False)
+    class AdamW8bit:
+        def __init__(self):
+            self.args=SimpleNamespace(min_8bit_size=4096)
+    def cutoff(**changes):
+        opts=dict(steps=40,case='fla-tuned',gpu='R9700',backend='ROCM',budget=30.29)
+        opt=AdamW8bit()
+        gpu.protect_controls([opt],control_size=6144,**{**opts,**changes})
+        return opt.args.min_8bit_size
+    assert cutoff()==gpu.MODEL+1
+    assert cutoff(budget=16)==cutoff(case='torch-tuned')==cutoff(case='fla-lean')==6145
+    assert cutoff(gpu='RTX5090',backend='CUDA')==cutoff(gpu='RX9070XT')==6145
+    assert all(cutoff(steps=n)==4096 for n in (8,16,24,32,600))
 
 
 def test_only_long_pilot_allows_calibrated_placement(async_lab):

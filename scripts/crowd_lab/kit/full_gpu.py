@@ -9,7 +9,7 @@ from full_wire import BASE, decode, weight, LONG, MODEL, SNAP_BYTES
 from protocol import sha
 
 
-def protect_controls(optimizers, steps, control_size):
+def protect_controls(optimizers, steps, control_size, *, gpu=None, backend=None, case=None, budget=0):
     """Keep FP32 Adam moments for every SPK3 control in the 40-step pilot.
 
     AdamW8bit normally switches to quantized moments at 4096 elements.
@@ -18,11 +18,13 @@ def protect_controls(optimizers, steps, control_size):
     """
     if steps != LONG['steps']:
         return
-    # session.invoke strips inherited SENECA_* flags. Only the trusted
-    # verifier sets this in the GPU child, after a failed local replay.
-    # Keep the AdamW update, LR and all wire bounds unchanged.
-    if os.environ.get('SENECA_VERIFIER_FP32_MOMENTS') == '1':
+    # The full-size R9700 FLA plan can produce an out-of-range SPK2
+    # centroid after five optimizer steps. Allow the same higher precision
+    # as a verifier retry only where the extra optimizer state fits.
+    roomy = (backend=='ROCM' and gpu=='R9700' and case=='fla-tuned' and budget>=28.8)
+    if roomy or os.environ.get('SENECA_VERIFIER_FP32_MOMENTS') == '1':
         control_size = MODEL
+        print('Async | Using FP32 Adam moments for the base model. Training remains BF16.',flush=True)
     for opt in optimizers:
         if '8bit' not in type(opt).__name__:
             continue

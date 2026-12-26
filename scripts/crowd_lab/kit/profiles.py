@@ -10,10 +10,10 @@ CONTROL_COUNT = 151441
 LAB = dict(version=4, probes=TRIAL, controls=CONTROL_COUNT, exchanges=ROUNDS,
            steps_per_exchange=8, blocks=72, half_steps=32, profile='4.49-fixed-v1')
 
-def settings(case, budget, total, gpu, backend):
+def settings(case, budget, total, gpu, backend, *, legacy=False):
     kernel, variant = case.split('-')
     small = total < 15 or budget < 13.13
-    if variant == 'production':
+    if variant == 'production' or (variant == 'tuned' and not legacy):
         # The pinned production planner makes its own placement and compile decisions.
         return dict(serial=False,compile=True,ckpt=None,chunk=None)
     if variant == 'lean':
@@ -51,7 +51,7 @@ def describe(folder):
             detail=f"{r['tok_s']:,.0f} tok/s  {r['peak_mib']/1024:.2f} GiB  CE {r['ce']:.4f}"
         else:
             detail=r['status']
-        label='Torch FP32 (4.49)' if case=='torch-production' else 'BF16 '+case.replace('-',' ')
+        label='Torch FP32 (4.55)' if case=='torch-production' else 'BF16 '+case.replace('-',' ')
         lines.append(f"{label:19} {detail}")
     if 'fla-matched' in good and 'torch-matched' in good:
         a,b=good['fla-matched'],good['torch-matched']

@@ -4,7 +4,7 @@ from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 from protocol import ROOT, CASES, STEPS, INPUT, SHORT, REV, RELEASE, DATA, RUN
 from sketch import measure
-from study import hardware, schedule
+from study import hardware
 from live_view import publish, rate
 from profiles import PROBES, TRIAL, COMPARE, settings
 
@@ -75,7 +75,7 @@ def run(case,cache,out,n):
     experiment=out/'tuning.json'
     spec=json.loads(experiment.read_text('ascii')) if experiment.exists() else None
     optimizing=spec is not None and spec['mode']=='candidate'
-    native=spec is not None and spec['mode']=='native'
+    mode=spec['mode'] if spec else None
     if n==COMPARE or spec is not None:
         try:
             pair = device_check(torch.cuda.get_device_properties(0), backend)
@@ -98,11 +98,14 @@ def run(case,cache,out,n):
                 kernel=kind,serial=False,resident=0,ckpt=0,chunk=0)
     snapshot(out)
     import client as c
+    legacy = n==8 or mode=='legacy'
+    if c.CLIENT_VERSION != ('4.49' if legacy else '4.55'):
+        raise ValueError('Unexpected trainer version')
     from crowdgpt.client.transfer import delta_codec,delta_encode,spk3,weights
     kind = 'fla' if version('fla-core')=='0.6.2' and c.crowd_v17._v17_fla_compatible_for_device(d) else 'torch'
     if case!='auto-bf16':
         if case.startswith('fla-') and kind!='fla':
-            return dict(status='unavailable')
+            return dict(status='dependency' if n in STEPS else 'unavailable')
         kind=case.split('-')[0]
     c.device_state.train_backend = backend
     c.device_state.train_device = d
@@ -119,16 +122,14 @@ def run(case,cache,out,n):
         torch.cuda.set_per_process_memory_fraction(min(cap,limit,total)/total, d)
         c.vram_budget.apply_vram_override(budget)
     c.device_state.memory_config['ram_gb']=budget
-    # Both sides use the same plan, including on 32 GiB ROCm devices.
-    if spec is not None and case=='auto-bf16':
+    # 4.55 plans the tuned workload. Keep fixed plans for a controlled
+    # comparison, the old 8-step protocol and explicit low-memory retries.
+    if case=='auto-bf16':
         case=kind+'-tuned'
-    policy=(schedule(budget,total,kind,backend,gpu) if case=='auto-bf16'
-            else settings('torch-tuned' if n==COMPARE and not spec else case,budget,total,gpu,backend))
-    if native:
+    policy=settings(case,budget,total,gpu,backend,legacy=legacy or mode=='live')
+    if mode=='native':
         policy=dict(serial=False,compile=True,chunk=None,ckpt=None)
-    if spec and spec['mode']=='live':
-        # 4.52 enables compilation on some ROCm GPUs where 4.49 ran eager.
-        # Match the measured baseline here and test the new defaults separately.
+    if mode=='live':
         policy['compile']=spec['compiled']
     if optimizing:
         if int(budget*1024)<spec['required_mib']:
@@ -168,6 +169,9 @@ def run(case,cache,out,n):
     forced = forced or policy['serial']
     width = 2 if bf else 4
     offload = c.offload_plan.decide(backend,d,opt,2,4096,width,emit)
+    if forced and offload and not policy['serial'] and not legacy and mode!='live':
+        estimate=c.batch_sizing.recommend_batch_size_v17(4096,force_mode=opt,offload=True)
+        forced=c.placement._cohort_predegrade(2,estimate)
     if optimizing and offload:
         return dict(status='failed')
     attention = c.kernel_select._select_attention(d,4096,(bf,dtype),emit)
@@ -214,7 +218,8 @@ def run(case,cache,out,n):
     if not any('8bit' in type(o).__name__ for o in ob.opts):
         return dict(status='needs_adam8')
     if pilot:
-        full_gpu.protect_controls(ob.opts, n, spk3.MAX_CONTROL_SIZE)
+        full_gpu.protect_controls(ob.opts, n, spk3.MAX_CONTROL_SIZE,
+                                  gpu=gpu,backend=backend,case=case,budget=budget)
     warmup=1 if exchange or pilot else 10
     guard = c.guard._NonFiniteGuard(warmup_steps=warmup,base_lr=1e-4,eng_lr=1e-4)
     class Fixed(c.degrade_ladder.DegradeLadder):

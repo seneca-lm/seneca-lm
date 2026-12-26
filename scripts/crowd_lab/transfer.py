@@ -9,7 +9,7 @@ import urllib.error
 import urllib.request
 import zipfile
 
-from protocol import RUN, STEPS, sha
+from protocol import RUN, STEPS, RELEASE, sha
 from session import complete
 from study import check_event
 
@@ -61,6 +61,8 @@ def limit_label(phase):
 
 def call(action, ticket=None, data=None, extra=None):
     headers = {'User-Agent':'SENECA-Lab/1.0', 'X-Seneca-Study':RUN, 'Cache-Control':'no-store'}
+    if action=='study':
+        headers['X-Seneca-Trainer']=RELEASE
     if ticket:
         headers['Authorization']='Bearer '+ticket
     if extra:
@@ -108,17 +110,19 @@ def reserve(folder, *, mode='benchmark'):
     return ticket,call('receipt',ticket)
 
 
-def package(folder):
-    archive=folder/'updates.zip'
+def package(folder, *, local_check=False):
+    archive=folder/('SENECA-455-SPK3.zip' if local_check else 'updates.zip')
     tmp=folder/'updates.tmp'
     stop=None
     diag=folder/'failure.json'
+    if local_check and diag.exists():
+        raise Nope('The local check did not finish.')
     if diag.exists():
         if diag.is_symlink() or diag.stat().st_size>4096:
             raise Nope('Invalid diagnostic.')
         stop=check_event(json.loads(diag.read_text('ascii')))
     with zipfile.ZipFile(tmp,'w',compression=zipfile.ZIP_STORED) as z:
-        for n in STEPS:
+        for n in ((24,) if local_check else STEPS):
             if stop and stop['n']==n:
                 z.writestr(zipfile.ZipInfo('failure.json'),json.dumps(stop,sort_keys=True).encode('ascii'))
                 break
