@@ -148,6 +148,11 @@ def execute(app, mode, install, check, display=None, *, repeat=False, stop=None)
             value = app.invoke(exe, data, dest, app.WORK/'cache', n,
                                check=progress_check or check, case=case, relay=relay, **options)
             check()
+            try:
+                active=json.loads((dest/'attention.json').read_text('ascii'))
+                detail.update(attention=active['attention'], fallback=active['fallback'])
+            except (OSError,ValueError,TypeError,KeyError):
+                pass
             if isinstance(value, dict) and value.get('status') == 'ok':
                 notify('result', case=case, speed=value['tok_s'], loss=value['ce'],
                       reserved=value['peak_mib']/1024, **detail)
@@ -155,8 +160,8 @@ def execute(app, mode, install, check, display=None, *, repeat=False, stop=None)
                 notify('skipped', case=case, phase='unavailable')
             elif n in app.STEPS and app.complete(dest, n):
                 row = json.loads((dest/'result.json').read_text('utf-8'))
-                notify('result', case=case, speed=(n-8)*8192/sum(row['seconds'][1:]),
-                      loss=sum(row['ce'][8:])/(n-8), reserved=max(row['reserved'])/1024)
+                notify('result', case=case, total=n, speed=(n-8)*8192/sum(row['seconds'][1:]),
+                      loss=sum(row['ce'][8:])/(n-8), reserved=max(row['reserved'])/1024, **detail)
             return value
 
         if mode == 'speed':

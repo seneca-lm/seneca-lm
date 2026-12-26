@@ -34,12 +34,12 @@ def rate(steps, windows, partial=0.0):
     return None
 
 
-def publish(phase, steps, reserved, speed=None, loss=None):
+def publish(phase, steps, reserved, speed=None, loss=None, **attention):
     """One bounded record in the local worker log, independent of failure.json."""
     if loss is not None and not math.isfinite(loss):
         loss = None
     print(PREFIX + json.dumps(dict(phase=phase, steps=steps, reserved=reserved,
-                                   speed=speed, loss=loss), allow_nan=False), flush=True)
+                                   speed=speed, loss=loss, **attention), allow_nan=False), flush=True)
 
 
 class LiveView:
@@ -101,17 +101,24 @@ class LiveView:
         text = f'{steps:3}/{self.total}   {tps} tok/s   VRAM {memory} GiB   Loss {ce}   ETA {eta}'
         if len(text) > width:
             text = f'{steps}/{self.total} {tps} t/s {memory}GiB CE {ce} ETA {eta}'
+        kernel = frame.get('attention')
+        if kernel:
+            text += '   Attention ' + ('cuDNN' if kernel=='cudnn' else kernel)
+            if frame.get('fallback'):
+                text += ' (fallback)'
         return text
 
     def refresh(self, path, elapsed, final=False):
         before = self.phase
+        previous = (self.frame or {}).get('attention')
         try:
             self._read(path)
             if self.details:
                 self.clear()
                 print(*self.details, sep='\n', file=self.stream, flush=True)
                 self.details.clear()
-            if not self.tty and before == self.phase and not final and elapsed-self.last < 10:
+            if (not self.tty and before == self.phase and not final and elapsed-self.last < 10
+                    and previous == (self.frame or {}).get('attention')):
                 return
             self.last = elapsed
             if os.environ.get('SENECA_DESKTOP') == '1' and self.frame:

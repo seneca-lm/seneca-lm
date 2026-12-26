@@ -67,7 +67,7 @@ def client_files(repo, revision, folder):
 def build(repo,output):
     files=client_files(repo, RELEASE, 'src')
     files.update(client_files(repo, LEGACY_RELEASE, 'reference449'))
-    for name in ('kit/placement_test.py','kit/telemetry.py','tune.py','async_profile.py','async_run.py'):
+    for name in ('kit/placement_test.py','kit/telemetry.py','kit/lab_attention.py','tune.py','async_profile.py','async_run.py'):
         files[name]=(BASE/name).read_bytes().replace(b'\r\n',b'\n')
     files['kit/full_wire.py']=(BASE.parents[1]/'seneca/full_wire.py').read_bytes().replace(b'\r\n',b'\n')
     for name in ('async_download.py','full_client.py','kit/full_gpu.py','desktop.py','kit/gpu_check.py','kit/setup_env.py','kit/wheels.json','kit/session.py','kit/worker.py','kit/sketch.py','kit/protocol.py','kit/study.py','kit/live_view.py','kit/profiles.py','kit/exchange_gpu.py','start.py','benchmark.py','online.py','transfer.py','README.md','build_release.py'):
@@ -80,6 +80,9 @@ def build(repo,output):
         files[action.upper()+'.cmd']=files['COMPARE.cmd'].replace(b'--compare',b'--'+action.encode('ascii'))
     files['kit/compare.py']=(BASE/'kit/compare.py').read_bytes().replace(b'\r\n',b'\n')
     files['start.sh']=SH.encode('ascii')
+    for action, target in (('CUDNN.cmd','START.cmd'), ('ASYNC-CUDNN.cmd','ASYNC.cmd')):
+        files[action]=('@echo off\r\nsetlocal\r\ncd /d "%~dp0"\r\n'
+                       'set "SENECA_LAB_ATTN=cudnn"\r\ncall "'+target+'"\r\nexit /b %ERRORLEVEL%\r\n').encode('ascii')
     files['kit/SHA256SUMS']=''.join(f'{hashlib.sha256(data).hexdigest()}  {name[4:]}\n'
         for name,data in sorted(files.items()) if name.startswith('kit/')).encode()
     with zipfile.ZipFile(output,'w',zipfile.ZIP_DEFLATED) as z:

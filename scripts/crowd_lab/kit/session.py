@@ -4,6 +4,7 @@ from pathlib import Path
 from protocol import ROOT, RUN, STEPS, RELEASE, sha
 from study import check_event
 from live_view import LiveView
+from lab_attention import requested
 from profiles import TRIAL, PROBES, COMPARE
 
 def stopped(out,wd,reason,elapsed):
@@ -30,6 +31,23 @@ def complete(out, n):
         return False
 
 def invoke(python, cache, out, scratch, n, check=None, extra=None, *, case='auto-bf16', relay=None, tuning=None):
+    # A failed forced backend must never continue from a partly trained model.
+    # Each attempt has fresh state and the same inputs. Legacy controls stay fixed.
+    force = requested() and n!=8 and (tuning or {}).get('mode')!='legacy'
+    args = (python,cache,out,scratch,n,check,extra,case,relay,tuning)
+    result = _attempt(*args,'cudnn' if force else 'auto')
+    if result is _RETRY:
+        print('cuDNN training failed. Restarting this test once with Auto.',flush=True)
+        if check:
+            check()
+        return _attempt(*args,'fallback')
+    return result
+
+
+_RETRY = object()
+
+
+def _attempt(python,cache,out,scratch,n,check,extra,case,relay,tuning,attention):
     from setup_env import first_device
     from full_wire import LONG
     trial=n in (TRIAL,COMPARE) or relay is not None
@@ -56,7 +74,7 @@ def invoke(python, cache, out, scratch, n, check=None, extra=None, *, case='auto
         if tuning is not None:
             (wd/'tuning.json').write_text(json.dumps(tuning,allow_nan=False),'ascii')
         shutil.copyfile(scratch.parent/'windows.bin', app/'windows.bin')
-        for script in ('protocol.py','sketch.py','study.py','live_view.py','profiles.py','exchange_gpu.py','full_gpu.py','full_wire.py','placement_test.py','telemetry.py'):
+        for script in ('protocol.py','sketch.py','study.py','live_view.py','lab_attention.py','profiles.py','exchange_gpu.py','full_gpu.py','full_wire.py','placement_test.py','telemetry.py'):
             shutil.copyfile(ROOT/script,app/script)
         shutil.copyfile(ROOT/'worker.py',app/'offline_test.py')
         env={k:v for k,v in os.environ.items() if not k.upper().startswith(
@@ -73,6 +91,7 @@ def invoke(python, cache, out, scratch, n, check=None, extra=None, *, case='auto
             env['SENECA_DESKTOP_CAP']=os.environ['SENECA_DESKTOP_CAP']
         if extra:
             env.update(extra)
+        env['SENECA_LAB_ATTN'] = attention
         if check:
             check()
         label=case if trial else f'Reference {STEPS.index(n)+1}/{len(STEPS)}  |  {case}'
@@ -96,7 +115,7 @@ def invoke(python, cache, out, scratch, n, check=None, extra=None, *, case='auto
             own_group=os.name!='nt' and os.environ.get('SENECA_DESKTOP')!='1'
             p=subprocess.Popen([str(python),'-B','-X','utf8','offline_test.py',case,str(cache),str(wd),str(n)],
                 cwd=app,env=env,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,
-                start_new_session=own_group)
+                start_new_session=own_group,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
             try:
                 next_check=0
                 while p.poll() is None:
@@ -123,6 +142,13 @@ def invoke(python, cache, out, scratch, n, check=None, extra=None, *, case='auto
         if p.returncode or not (wd/'result.json').is_file():
             return abort('runtime_exit')
         result=json.loads((wd/'result.json').read_text('utf-8'))
+        if result['status']=='attention_retry' and attention=='cudnn':
+            return _RETRY
+        if result['status']=='ok' and view.frame and 'attention' in view.frame:
+            # Local UI metadata only, outside the uploaded archive.
+            (out/'attention.json').write_text(json.dumps({
+                'attention':view.frame['attention'], 'fallback':view.frame.get('fallback',False)
+            }),'ascii')
         if trial:
             if relay:
                 relay.pump(wd)

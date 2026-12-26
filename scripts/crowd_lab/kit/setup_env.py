@@ -17,6 +17,7 @@ from gpu_check import TORCH_ONLY
 ROOT = Path(__file__).resolve().parent
 _probed = {}
 WIN = os.name == 'nt'
+NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 EXE = Path('Scripts/python.exe' if WIN else 'bin/python')
 PIP_URL = ('https://files.pythonhosted.org/packages/81/58/267b69da183283de67d6f1567dca30b7725f556a5a96451a096e426097e4/'
            'pip-26.3.1-py3-none-any.whl')
@@ -76,8 +77,8 @@ def install_packages(target, key, *, baseline=False, extras_only=False):
                 '--require-virtualenv', '--disable-pip-version-check', '--no-cache-dir']
         subprocess.run([*base, 'install', '--only-binary=:all:', '--index-url', 'https://pypi.org/simple',
                         '--timeout', '90', '--no-compile', *pins], check=True, env=env,
-                       stdin=subprocess.DEVNULL)
-        subprocess.run([*base, 'check'], check=True, env=env, stdin=subprocess.DEVNULL)
+                       stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
+        subprocess.run([*base, 'check'], check=True, env=env, stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
     return py
 
 
@@ -96,6 +97,7 @@ def probe(py, key='', *, require_fla=False):
         # Only the desktop watcher reads stdin. Inheriting its open pipe can
         # block Windows Python startup even when the probe never reads stdin.
         proc = subprocess.run(cmd, timeout=120, capture_output=True, stdin=subprocess.DEVNULL,
+                              creationflags=NO_WINDOW,
                               env=dict(os.environ, HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1',
                                        **first_device()))
     except (OSError, subprocess.TimeoutExpired):
@@ -140,7 +142,7 @@ def device():
         try:
             r = subprocess.run([smi, '-i', '0', '--query-gpu=driver_version,compute_cap',
                                 '--format=csv,noheader,nounits'], capture_output=True, timeout=15,
-                               stdin=subprocess.DEVNULL)
+                               stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
             if r.returncode == 0:
                 return cuda_profile(r.stdout.decode('ascii', 'replace'))
         except (OSError, subprocess.TimeoutExpired):

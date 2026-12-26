@@ -29,7 +29,8 @@ def shared_folder():
     return WORK/RUN/'beta4'
 
 
-FOLDER=shared_folder()/'trainer-4.55'
+from lab_attention import requested
+FOLDER=shared_folder()/('trainer-4.55-cudnn' if requested() else 'trainer-4.55')
 SLICE='9d52d2134c9a1df87d7a65c2ed305a4c3ff0480b4b992b56b2ab39ac73e733de'
 DATA_URL=f'https://huggingface.co/datasets/CrowdGPT/CrowdGPT-v2-600B/resolve/{DATA}/chunks/chunk_0072.bin'
 
@@ -57,7 +58,8 @@ data=sys.stdin.buffer.read()
 ix=np.random.RandomState([30,0]).permutation(len(data)//8194)[:1200]
 sys.stdout.buffer.write(b''.join(data[i*8194:(i+1)*8194] for i in ix))
 """
-    buf=subprocess.check_output([str(exe),'-I','-B','-c',script],input=raw,timeout=60)
+    buf=subprocess.check_output([str(exe),'-I','-B','-c',script],input=raw,timeout=60,
+                                creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
     if hashlib.sha256(buf).hexdigest()!=INPUT:
         raise RuntimeError('Unexpected sample order.')
     temp=path.with_suffix('.partial')
@@ -311,7 +313,7 @@ def main():
     repeat=sys.argv[1:]==['--repeat']
     if sys.argv[1:] and not repeat:
         raise RuntimeError('Use --spk3-check, --tune, --live-compare, --async, --async-results, --compare, --send-comparison, --repeat, --setup, --check, --results or no arguments.')
-    print('SENECA  |  Crowd-v1.7  |  GPU study   |   Beta 4.12\n')
+    print('SENECA  |  Crowd-v1.7  |  GPU study   |   Beta 4.13\n')
     print('For a local memory test use TUNE.cmd or bash start.sh --tune.')
     print('Compare clients 4.49 and 4.55 locally with LIVE-COMPARE.cmd or bash start.sh --live-compare.')
     print('For the longer asynchronous run, use ASYNC.cmd or bash start.sh --async.')

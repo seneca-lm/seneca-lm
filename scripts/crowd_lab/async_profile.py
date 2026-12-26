@@ -11,6 +11,7 @@ from profiles import LAB, PROBES, TRIAL
 from protocol import RELEASE, REV
 from setup_env import selected_device
 from transfer import Nope
+from lab_attention import requested
 
 
 class EncodeFailed(Nope):
@@ -27,6 +28,8 @@ class ProfileCache:
         cap = os.getenv('SENECA_DESKTOP_CAP') if os.getenv('SENECA_DESKTOP') == '1' else None
         self.small = memory < 15 * 1024 or (cap is not None and float(cap) < 13.13)
         key = ['async-bf16-v1', RELEASE, REV, LAB['profile'], device, memory, self.fla, cap]
+        if requested():
+            key.append('cudnn')
         self.key = sha256(json.dumps(key).encode()).hexdigest() if device else None
         self.file = work/'async-profiles'/f'{self.key}.json'
 

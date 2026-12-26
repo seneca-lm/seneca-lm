@@ -4,10 +4,16 @@
 
 1. Use a checkout of CrowdGPT that contains commits `9cea61090176e93e5b2a607641066f00fa8f1bdc` and `eed9b81f6b3ca66ec1d5864fc4dea9c314aa2677`. The builder reads Git objects at these revisions and ignores local changes in that checkout.
 2. Run `python scripts/crowd_lab/build_release.py ../CrowdGPT SENECA-Lab.zip` in the SENECA repository. Extract to a clean directory and run `python -I -B SENECA-Lab/start.py --check`. The check needs neither a GPU nor an account.
-3. Review the entire ZIP and compare its SHA-256 with the pin in the companion CrowdGPT desktop change. Publish the reviewed bytes as `SENECA-Lab.zip` under `lab-v1.0.0-beta.4.12` after approval. Verify the public download against the client pin before releasing CrowdGPT. Keep earlier standalone releases available.
+3. Review the entire ZIP and compare its SHA-256 with the pin in the companion CrowdGPT desktop change. Publish the reviewed bytes as `SENECA-Lab.zip` under `lab-v1.0.0-beta.4.13` after approval. Verify the public download against the client pin before releasing CrowdGPT. Keep earlier standalone releases available.
 4. For a local desktop check before publication, copy the verified ZIP to `~/.cache/crowdgpt-lab/<sha256>.zip` with the exact lower-case digest as the filename. The desktop rechecks it on every launch. Never bypass verification.
 
 The desktop offers two tests. **Speed** benchmarks locally without enrollment. **Async** requires consent to share compressed model updates and the selected BF16 profile. Each test checks the runtime before offering an isolated installation. Each prompt accepts one answer bound to that request. Closing the input pipe requests cancellation. Only numeric progress and allowlisted events from lines starting with `LAB ` belong in the dashboard. The benchmark subprocess runs with the desktop user's OS permissions and receives no SENECA ticket.
+
+### Beta 4.13 attention and worker windows
+
+The parent forwards an explicit cuDNN request as `SENECA_LAB_ATTN=cudnn`. Installation, package preflight and the historical controls do not depend on that setting. The isolated 4.55 trainer probes cuDNN locally for compatible CUDA BF16 work, preserves the CPU reference and checks forward and backward operators during the eighth warm-up microstep. It restarts once on Auto if it cannot confirm the requested backend. No partial update is reused. The legacy 4.49 controls are unchanged.
+
+The optional local fields `attention` and `fallback` on progress and result events describe the SDPA backend. The existing study payload continues to report the trainer policy (such as SDPA). The local trace, backend observation and fallback flag are excluded from the uploaded files. The Windows worker, interpreter probes, sample generator and setup tools use hidden children.
 
 ### Beta 4.12 Async transfers
 

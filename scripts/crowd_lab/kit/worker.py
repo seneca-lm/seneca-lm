@@ -1,15 +1,21 @@
 """One isolated benchmark process. No client entry point, network or task lease."""
 import sys, os, time, shutil, json, traceback, importlib.metadata as md, re, math
 from pathlib import Path
+from contextlib import nullcontext
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 from protocol import ROOT, CASES, STEPS, INPUT, SHORT, REV, RELEASE, DATA, RUN
 from sketch import measure
 from study import hardware
-from live_view import publish, rate
+from live_view import publish as send_frame, rate
+from lab_attention import Attention
 from profiles import PROBES, TRIAL, COMPARE, settings
 
 progress = dict(phase='startup',steps=0)
 plan = {}
+dispatch = Attention()
+
+def publish(*args):
+    send_frame(*args, **dispatch.fields())
 
 def snapshot(out):
     if not plan:
@@ -175,7 +181,8 @@ def run(case,cache,out,n):
         forced=c.placement._cohort_predegrade(2,estimate)
     if optimizing and offload:
         return dict(status='failed')
-    attention = c.kernel_select._select_attention(d,4096,(bf,dtype),emit)
+    # The wire report uses the trainer's policy. Live events show its SDPA backend.
+    attention = dispatch.select(torch,c,d,bf,dtype,emit)
     progress['phase'] = 'model'
     snapshot(out)
     model = c.crowd_v17.CrowdV17(backend,d,deltanet_kernel=kind,bs=2,sl=4096,
@@ -261,8 +268,13 @@ def run(case,cache,out,n):
             elif progress['steps']%8==0:
                 # Preserve the exact diagnostic schema independently of live output.
                 save_progress(out)
-            loss,_ = c.trainstep._train_step(model,seq[:,:-1],seq[:,1:],4096,bf,dtype,
-                                             1/8,False,ladder,emit,window=prefix)
+            trace = len(ce)==7 and n>8
+            with dispatch.warmup(torch) if trace else nullcontext():
+                loss,_ = c.trainstep._train_step(model,seq[:,:-1],seq[:,1:],4096,bf,dtype,
+                                                 1/8,False,ladder,emit,window=prefix)
+            dispatch.check_policy()
+            if trace:
+                print('Attention kernel:',dispatch.current(),flush=True)
             obj,ntp = c.trainstep._step_metrics(model,loss)
             objective.append(float(obj))
             ce.append(float(ntp))
@@ -381,15 +393,19 @@ if __name__ == '__main__':
     out = Path(out)
     sys.addaudithook(restrict)
     try:
-        result = run(case,Path(cache),out,n)
+        with dispatch.stack:
+            result = run(case,Path(cache),out,n)
     except Exception as exc:
         traceback.print_exc()
         msg = str(exc).lower()
         reason = 'oom' if 'out of memory' in msg or 'outofmemory' in type(exc).__name__.lower() else (
             'dependency' if isinstance(exc,ImportError) else 'failed')
+        if (dispatch.forced and progress['phase'] in ('compile','forward_backward','optimizer')
+                and ('cudnn' in msg or 'no available kernel' in msg or 'no viable backend' in msg)):
+            reason = 'attention_retry'
         result = dict(status=reason)
     if result['status']!='ok':
-        if 'first_oom' in progress:
+        if 'first_oom' in progress and result['status']!='attention_retry':
             result = dict(status='oom')
             progress['phase'] = progress.pop('first_oom')
         result = failure(result['status'])
