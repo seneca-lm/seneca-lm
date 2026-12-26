@@ -2,12 +2,18 @@
 
 ## Running a review build
 
-1. Use a checkout of CrowdGPT that contains commits `9cea61090176e93e5b2a607641066f00fa8f1bdc` and `e62d20b855ba35912f7ee8bc8c6b02a2c9ead00a`. The builder reads Git objects at these revisions and ignores local changes in that checkout.
+1. Use a checkout of CrowdGPT that contains commits `9cea61090176e93e5b2a607641066f00fa8f1bdc` and `eed9b81f6b3ca66ec1d5864fc4dea9c314aa2677`. The builder reads Git objects at these revisions and ignores local changes in that checkout.
 2. Run `python scripts/crowd_lab/build_release.py ../CrowdGPT SENECA-Lab.zip` in the SENECA repository. Extract to a clean directory and run `python -I -B SENECA-Lab/start.py --check`. The check needs neither a GPU nor an account.
 3. Review the entire ZIP and compare its SHA-256 with the pin in the companion CrowdGPT desktop change. The public Beta 4.2 ZIP is standalone only and lacks the desktop entry point. Keep it unchanged. Publish the exact reviewed bytes as `SENECA-Lab.zip` under `lab-v1.0.0-beta.4.10` after approval. Verify the public download against the client pin before releasing CrowdGPT. If the hash changes, review the new artifact and update the pin before signing CrowdGPT. Keep the existing standalone release available.
 4. For a local desktop check before publication, copy the verified ZIP to `~/.cache/crowdgpt-lab/<sha256>.zip` with the exact lower-case digest as the filename. The desktop rechecks it on every launch. Never bypass verification.
 
 The desktop offers two tests. **Speed** benchmarks locally without enrollment. **Async** requires consent to share compressed model updates and the selected BF16 profile. Each test checks the runtime before offering an isolated installation. Each prompt accepts one answer bound to that request. Closing the input pipe requests cancellation. Only numeric progress and allowlisted events from lines starting with `LAB ` belong in the dashboard. The benchmark subprocess runs with the desktop user's OS permissions and receives no SENECA ticket.
+
+### Beta 4.10 trainer
+
+Lab uses the pinned 4.55 trainer for speed, extended Async and reference runs. The 8-step protocol and the comparison control still use 4.49. The desktop can also offer the 24 + 600 microstep benchmark. A desktop app update is separate from the Lab release.
+
+Deploy the private reference evaluator and coordinator before publishing. The evaluator must recognize both pinned revisions and reject an archive that mixes them. Requests for the study use the `X-Seneca-Trainer` header. Missing headers select the original assignment for older clients. Verify both responses and the existing pilot journal after restart.
 
 ### Beta 4.10 admission
 
