@@ -1,4 +1,5 @@
 """Fixed SENECA API. The offline GPU process receives only checked numeric packets."""
+import http.client
 import json
 import re
 import shutil
@@ -42,9 +43,15 @@ def request(path, ticket=None, *, body=None, headers=None, length=None):
             if error.headers and error.headers.get('X-Seneca-Limit'):
                 raise EnrollmentFull.from_headers(error.headers) from None
             raise EnrollmentFull('All study blocks are assigned.',phase='assignments') from None
-    except (OSError, ValueError):
+    except (OSError, ValueError, http.client.HTTPException):
         pass
     raise Nope('Pilot unavailable, closed or interrupted')
+
+
+# Older desktop adapters wrap request() with a sequential byte counter. All
+# parallel transfer events now come from the single ordered writer instead.
+_part_request = request
+PARALLEL_HISTORY = True
 
 
 def available():
@@ -74,39 +81,30 @@ def history(folder, ticket, assignment, check):
         weight(item['lag'])
     for index in range(1,first+1):
         (folder/f'{index}.bin').unlink(missing_ok=True)
+    from async_download import Progress, fetch
+    progress = Progress(([snap] if first else [])+packets, assignment.get('_event', lambda *a, **k: None))
+    cache = assignment.get('_cache')
+
+    def download(dest, route, item):
+        def link():
+            if assignment.get('mirror') is True:
+                try:
+                    reply = request('mirror/'+route, ticket)
+                    if isinstance(reply, dict):
+                        return reply.get('url')
+                except (RuntimeError, ValueError, OSError):
+                    pass
+            return None
+
+        def source(pos, length):
+            return _part_request(f'{route}/{pos}', ticket, length=length)
+
+        fetch(dest, item, SPEC['part'], check, source, link, cache, progress)
+
     if first:
-        fetch(folder/'snapshot.bf16',f'snapshot/{first}',snap,ticket,check)
+        download(folder/'snapshot.bf16',f'snapshot/{first}',snap)
     for index, item in enumerate(packets,first+1):
-        fetch(folder/f'{index}.bin',f'packet/{index}',item,ticket,check)
-
-
-def fetch(dest,route,item,ticket,check):
-    digest=item['sha']
-    if not re.fullmatch('[a-f0-9]{64}',digest):
-        raise Nope('Invalid update digest')
-    if dest.exists() and sha(dest)==digest:
-        return
-    dest.unlink(missing_ok=True)
-    tmp=dest.with_suffix('.partial')
-    marker=dest.with_suffix('.digest')
-    size=item['size']
-    if (not marker.exists() or marker.read_text('ascii')!=digest or
-            (tmp.exists() and tmp.stat().st_size>size)):
-        tmp.unlink(missing_ok=True)
-        marker.write_text(digest,'ascii')
-    part=SPEC['part']
-    offset=tmp.stat().st_size//part*part if tmp.exists() else 0
-    with tmp.open('r+b' if tmp.exists() else 'wb') as f:
-        f.truncate(offset)
-        f.seek(offset)
-        for pos in range(offset,size,part):
-            check()
-            f.write(request(f'{route}/{pos}',ticket,length=min(part,size-pos)))
-    if sha(tmp)!=digest:
-        tmp.unlink()
-        raise Nope('Wrong update digest')
-    tmp.replace(dest)
-    marker.unlink(missing_ok=True)
+        download(folder/f'{index}.bin',f'packet/{index}',item)
 
 
 class Pilot:
@@ -289,7 +287,8 @@ def submit_turn(root,ticket,turn,launch,check,event,epoch=None,placement=None,mo
             if monitor:
                 monitor.block(turn,best)
             event('download')
-            history(folder,ticket,assignment,check)
+            history(folder, ticket, dict(assignment, _cache=root.parent/'async-cache-v3',
+                                         _event=event), check)
             dest.mkdir(exist_ok=True)
             save(dest/'plan.json',dict(profile=best,block=assignment['block'],history=assignment['history'],snapshot=assignment.get('snapshot')))
             relay=Pilot(folder,assignment)

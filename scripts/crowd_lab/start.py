@@ -173,6 +173,9 @@ def async_status(name, **d):
         print('No receipt available. Check the connection or run Async first.')
     elif name=='upload':
         print('Uploading the compressed update...')
+    elif name=='transfer' and d.get('phase')=='updates':
+        print(f"\rAsync updates {d['index']}/{d['count']}  {d['received']/1e6:.0f}/{d['size']/1e6:.0f} MB"
+              f"  {d['bps']/1e6:.2f} MB/s    ", end='\n' if d['received']==d['size'] else '', flush=True)
     elif name=='download':
         print('Checking model files and downloading verified updates as needed...',flush=True)
 
@@ -190,6 +193,7 @@ def async_test(receipt):
         print('SENECA Async | 3 x 40 microsteps. Close CrowdGPT first.')
         print('Send your BF16 profile and three compressed updates to SENECA for GPU verification.')
         print('Participants can download accepted updates and derived checkpoints. No public GPU listing.')
+        print('Verified files may download from a private Hugging Face mirror. Local cache up to 4 GiB.')
         print('Allow 14 GiB free after setup, up to 2.1 GB initial download, then up to 11.3 GB')
         print('of verified history per run and 340 MB upload. Setup may need additional space.')
         print('REPEAT requests another session after each set of 3 uploads. Transfer limits apply')
@@ -307,7 +311,7 @@ def main():
     repeat=sys.argv[1:]==['--repeat']
     if sys.argv[1:] and not repeat:
         raise RuntimeError('Use --spk3-check, --tune, --live-compare, --async, --async-results, --compare, --send-comparison, --repeat, --setup, --check, --results or no arguments.')
-    print('SENECA  |  Crowd-v1.7  |  GPU study   |   Beta 4.11\n')
+    print('SENECA  |  Crowd-v1.7  |  GPU study   |   Beta 4.12\n')
     print('For a local memory test use TUNE.cmd or bash start.sh --tune.')
     print('Compare clients 4.49 and 4.55 locally with LIVE-COMPARE.cmd or bash start.sh --live-compare.')
     print('For the longer asynchronous run, use ASYNC.cmd or bash start.sh --async.')

@@ -4,10 +4,18 @@
 
 1. Use a checkout of CrowdGPT that contains commits `9cea61090176e93e5b2a607641066f00fa8f1bdc` and `eed9b81f6b3ca66ec1d5864fc4dea9c314aa2677`. The builder reads Git objects at these revisions and ignores local changes in that checkout.
 2. Run `python scripts/crowd_lab/build_release.py ../CrowdGPT SENECA-Lab.zip` in the SENECA repository. Extract to a clean directory and run `python -I -B SENECA-Lab/start.py --check`. The check needs neither a GPU nor an account.
-3. Review the entire ZIP and compare its SHA-256 with the pin in the companion CrowdGPT desktop change. The public Beta 4.2 ZIP is standalone only and lacks the desktop entry point. Keep it unchanged. Publish the exact reviewed bytes as `SENECA-Lab.zip` under `lab-v1.0.0-beta.4.11` after approval. Verify the public download against the client pin before releasing CrowdGPT. If the hash changes, review the new artifact and update the pin before signing CrowdGPT. Keep the existing standalone release available.
+3. Review the entire ZIP and compare its SHA-256 with the pin in the companion CrowdGPT desktop change. Publish the reviewed bytes as `SENECA-Lab.zip` under `lab-v1.0.0-beta.4.12` after approval. Verify the public download against the client pin before releasing CrowdGPT. Keep earlier standalone releases available.
 4. For a local desktop check before publication, copy the verified ZIP to `~/.cache/crowdgpt-lab/<sha256>.zip` with the exact lower-case digest as the filename. The desktop rechecks it on every launch. Never bypass verification.
 
 The desktop offers two tests. **Speed** benchmarks locally without enrollment. **Async** requires consent to share compressed model updates and the selected BF16 profile. Each test checks the runtime before offering an isolated installation. Each prompt accepts one answer bound to that request. Closing the input pipe requests cancellation. Only numeric progress and allowlisted events from lines starting with `LAB ` belong in the dashboard. The benchmark subprocess runs with the desktop user's OS permissions and receives no SENECA ticket.
+
+### Beta 4.12 Async transfers
+
+The kit checks each whole file against the SHA-256 in the assignment before it is used. It writes up to four concurrent ranges in order and resumes only at a complete range boundary. Its own transfer events report committed bytes. Existing sessions can continue on the previous kit. The desktop v1 bridge can receive 4.12 via a signed Lab manifest or a new client pin.
+
+The optional publisher runs separately from the web process. Set `SENECA_LAB_INBOX` to the same absolute inbox path as the coordinator and `SENECA_LAB_DATASET` to an existing, dedicated private dataset. Use an account with access to that dataset and install `huggingface_hub` and `requests` for the worker. Run `python -m seneca.coordinator.lab_mirror` on a timer without overlap, for example two minutes after each completion. Retain the private dataset setting. Protect the inbox and its `async-cdn` directory as secrets and exclude them from web roots, diagnostics and public backups.
+
+Only accepted packets and committed snapshots are eligible. The publisher checks the local digest before upload and the remote digest and length before storing a short-lived URL. A participant can request a link only within an assigned version range. Treat the signed URL as a temporary bearer capability until it expires. The client sends its participation token only to the coordinator. Older clients continue to request direct ranges. To stop issuing new links, stop the timer and move the private `async-cdn` directory outside the inbox. Already issued links can remain usable until expiry.
 
 ### Beta 4.11 Async encoding
 

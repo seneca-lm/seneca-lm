@@ -136,8 +136,31 @@ class Journal:
                 raise HTTPException(410, 'Pilot complete')
             history = self.history(db,r['base'])
             return dict(epoch=self.epoch, base=r['base'], block=r['id']-1, history=history,
+                        **({'mirror': True} if self.long and (self.path.parent/'async-cdn').is_dir() else {}),
                         snapshot=self.snapshot(db,r['base']), offset=r['pos'],
                         accepted=r['version'], sha=r['sha'],state=r['state'],profile=r['profile'])
+
+    def mirror(self, key, kind, version):
+        """Only issue a link for a verified object in this participant's assigned prefix."""
+        from seneca.coordinator.lab_mirror import lookup
+        interval = LONG['interval']
+        expected = 'packet' if version % interval else 'snapshot'
+        if not self.long or not 0 < version < LONG['versions'] or kind != expected:
+            raise HTTPException(400, 'Unknown object')
+        with self.write() as db:
+            self.check_open(db)
+            end = version - version % interval + interval
+            if not db.execute('SELECT 1 FROM turns WHERE client=? AND base>=? AND base<?',
+                              (key, version, end)).fetchone():
+                raise HTTPException(403, 'Outside assigned history')
+            if kind == 'snapshot':
+                row = db.execute('SELECT sha, ? AS size FROM snapshots WHERE version=?',
+                                 (SNAP_BYTES, version)).fetchone()
+            else:
+                row = db.execute("SELECT sha,size FROM turns WHERE version=? AND state='accepted'",
+                                 (version,)).fetchone()
+        if row:
+            return lookup(self.path.parent, row['sha'], row['size'])
 
     def get(self, key, version, pos):
         if not (1 <= version <= self.spec['versions'] and 0 <= pos < LIMIT and pos % self.spec['part'] == 0):
@@ -393,6 +416,12 @@ def routes(inbox, *, long=False, rolling=False):
                         headers={'Cache-Control':'private, no-store'})
 
     if long:
+        @api.get('/mirror/{kind}/{version}')
+        def mirror(kind: str, version: int, req: Request):
+            from fastapi.responses import JSONResponse
+            url = journal.mirror(journal.authorize(req), kind, version)
+            return JSONResponse({'url': url}, headers={'Cache-Control': 'private, no-store'})
+
         @api.get('/snapshot/{version}/{pos}')
         def snapshot(version: int, pos: int, req: Request):
             data = journal.get_snapshot(journal.authorize(req),version,pos)

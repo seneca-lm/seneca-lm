@@ -70,7 +70,7 @@ def build(repo,output):
     for name in ('kit/placement_test.py','kit/telemetry.py','tune.py','async_profile.py','async_run.py'):
         files[name]=(BASE/name).read_bytes().replace(b'\r\n',b'\n')
     files['kit/full_wire.py']=(BASE.parents[1]/'seneca/full_wire.py').read_bytes().replace(b'\r\n',b'\n')
-    for name in ('full_client.py','kit/full_gpu.py','desktop.py','kit/gpu_check.py','kit/setup_env.py','kit/wheels.json','kit/session.py','kit/worker.py','kit/sketch.py','kit/protocol.py','kit/study.py','kit/live_view.py','kit/profiles.py','kit/exchange_gpu.py','start.py','benchmark.py','online.py','transfer.py','README.md','build_release.py'):
+    for name in ('async_download.py','full_client.py','kit/full_gpu.py','desktop.py','kit/gpu_check.py','kit/setup_env.py','kit/wheels.json','kit/session.py','kit/worker.py','kit/sketch.py','kit/protocol.py','kit/study.py','kit/live_view.py','kit/profiles.py','kit/exchange_gpu.py','start.py','benchmark.py','online.py','transfer.py','README.md','build_release.py'):
         files[name]=(BASE/name).read_bytes().replace(b'\r\n',b'\n')
     files['LICENSE']=files['kit/src/LICENSE']
     files['START.cmd']=CMD.replace('\n','\r\n').encode('ascii')

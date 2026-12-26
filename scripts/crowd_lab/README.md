@@ -1,14 +1,20 @@
-# SENECA Lab beta 4.11
+# SENECA Lab beta 4.12
 
 Compare Crowd-v1.7 GPU settings, contribute three short asynchronous updates and run a fixed cross-check against a Radeon AI PRO R9700. The whole session runs separately from community training.
 
-## Async update fix
+## Faster Async downloads
 
-Extract Beta 4.11 into a fresh folder and start Async again. Verified downloads and saved receipts are reused. For constant data the 40-step encoder now clears unused quantisation entries that could make a valid update fail the local packet check. Every value used by the decoder and all validation limits stay the same. If an actual finite centroid exceeds the limit, the Lab discards the packet. It retries the same 40 steps once with FP32 Adam state in system RAM when about 12 GiB of RAM is free. This can add a few minutes. The retry must pass the same checks before upload. If encoding still fails, keep the block’s run.log for diagnosis. Your saved GPU profile is preserved.
+Extract 4.12 into a new folder. Run `ASYNC.cmd` on Windows or `bash start.sh --async` on Linux or WSL. Verified snapshots and model updates can come from a private Hugging Face mirror. The launcher uses a temporary link for each file. You do not need a Hugging Face account. Your participation code stays with SENECA. If a link is missing, expired or returns bad data, the launcher retries through SENECA.
+
+Up to four 4 MiB ranges download at once. The launcher checks the whole file against the coordinator's SHA-256 before training. It rechecks cached files before reuse across sessions. The cache keeps up to 4 GiB under `async-cache-v3` beside the Async session directory. You can delete this cache with the Lab closed. Existing receipts and benchmark results are separate.
+
+## Async update fix in 4.11
+
+Extract Beta 4.12 into a fresh folder and start Async again. Verified downloads and saved receipts are reused. For constant data the 40-step encoder now clears unused quantisation entries that could make a valid update fail the local packet check. Every value used by the decoder and all validation limits stay the same. If an actual finite centroid exceeds the limit, the Lab discards the packet. It retries the same 40 steps once with FP32 Adam state in system RAM when about 12 GiB of RAM is free. This can add a few minutes. The retry must pass the same checks before upload. If encoding still fails, keep the block’s run.log for diagnosis. Your saved GPU profile is preserved.
 
 ## Trainer and private update check
 
-Beta 4.11 uses the CrowdGPT 4.55 trainer. Tuned BF16 profiles let the trainer choose where layers run, which activations to checkpoint and how many tokens to process at once for loss. The matched comparison and low-memory fallback keep their own settings. The original eight-step control exchange still runs on 4.49. The 40-step Async pilot uses 4.55.
+Beta 4.12 uses the CrowdGPT 4.55 trainer. Tuned BF16 profiles let the trainer choose where layers run, which activations to checkpoint and how many tokens to process at once for loss. The matched comparison and low-memory fallback keep their own settings. The original eight-step control exchange still runs on 4.49. The 40-step Async pilot uses 4.55.
 
 The launcher reuses verified weights and data. A fresh benchmark has its own results folder, so a saved 4.49 measurement cannot stand in for a 4.55 measurement. Existing Async receipts remain available.
 
@@ -81,13 +87,13 @@ The report stays local by default. After reading it, type **SEND** to contribute
 
 To repeat a completed study on the same PC, open the extracted folder in a terminal and use `.\START.cmd --repeat` on Windows or `bash start.sh --repeat` on Linux or WSL2. This keeps the original receipt and model cache, recalibrates the GPU, and asks for fresh participation and publication consent. An interrupted repeat resumes with the same command. If the original is unfinished, it resumes first. Enrollment limits still apply.
 
-1. Close CrowdGPT and games. Download **SENECA-Lab.zip** from the [release](https://github.com/seneca-lm/seneca-lm/releases/tag/lab-v1.0.0-beta.4.8) and extract it to a new folder. [Terminal instructions](https://seneca-lm.net/#install) are also available.
+1. Close CrowdGPT and games. Download **SENECA-Lab.zip** from the [release](https://github.com/seneca-lm/seneca-lm/releases/tag/lab-v1.0.0-beta.4.12) and extract it to a new folder. [Terminal instructions](https://seneca-lm.net/#install) are also available.
 2. On Windows, double-click **START.cmd**. On Linux or WSL2, run `bash start.sh` from the extracted folder.
 3. Read the notice and press **Y** to participate. In the separate publication prompt, press Enter to keep results private or type **PUBLIC** to list your summary after both reference checks pass. The launcher checks FLA and Triton automatically before GPU work. If it offers a separate install, press **Y** to install or **Enter** to keep using Torch. Without a usable Torch environment, Enter exits before registration. Leave the console open until the receipt appears.
 
 You need a native BF16 GPU and a compatible driver. Allow 6 GiB free for the test with an existing GPU PyTorch environment such as CrowdGPT Full. SENECA checks for bitsandbytes AdamW8bit, fla-core 0.6.2 and Triton 3.3.0 or later (3.7.1 on Blackwell). It checks the Gated DeltaNet import and prefers a compatible installation even when it finds Torch alone first. If setup is unavailable or fails, a working Torch environment can still run the study. The short benchmarks measure which kernel works best.
 
-Beta 4.11 can resume unfinished 4.10 benchmarks. It reuses verified model files and keeps earlier results separate. Finish an older benchmark with its original launcher. Existing Async receipts remain available. Press Ctrl+C to stop. Use `START.cmd --results` or `bash start.sh --results` to see saved results offline. The `--check` option verifies packaged files without network or GPU work.
+Beta 4.12 can resume unfinished 4.10 and 4.11 benchmarks. It reuses verified model files and keeps earlier results separate. Finish an older benchmark with its original launcher. Existing Async receipts remain available. Press Ctrl+C to stop. Use `START.cmd --results` or `bash start.sh --results` to see saved results offline. The `--check` option verifies packaged files without network or GPU work.
 
 ## Optional CrowdGPT desktop entry
 
