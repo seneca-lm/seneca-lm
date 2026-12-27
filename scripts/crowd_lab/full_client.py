@@ -4,6 +4,7 @@ import json
 import os
 import re
 import shutil
+import ssl
 from pathlib import Path
 import tempfile
 import secrets
@@ -17,6 +18,14 @@ from online import save
 from protocol import RELEASE, RUN, sha
 from profiles import ASYNC_PROFILES, FP32, precision
 from transfer import SITE, EnrollmentFull, NoRedirect, Nope, PeerUnavailable
+
+
+class _Retryable(Nope):
+    """Only the saved Async upload loop retries these transport failures."""
+    def __init__(self, delay=0, *, conflict=False):
+        super().__init__('Async transfer interrupted. Reopen the same mode to resume.')
+        self.delay = delay
+        self.conflict = conflict
 
 
 def request(path, ticket=None, *, body=None, headers=None, length=None):
@@ -38,13 +47,26 @@ def request(path, ticket=None, *, body=None, headers=None, length=None):
             if len(raw)==length:
                 return raw
     except urllib.error.HTTPError as error:
+        error.close()
         if error.code in (410,429) and (path=='study' or method=='POST'):
             if error.code==410:
                 raise EnrollmentFull('The Async study has ended.',phase='closed') from None
             if error.headers and error.headers.get('X-Seneca-Limit'):
                 raise EnrollmentFull.from_headers(error.headers) from None
             raise EnrollmentFull('All study blocks are assigned.',phase='assignments') from None
-    except (OSError, ValueError, http.client.HTTPException):
+        if error.code==409 and method=='PUT':
+            # A timed-out PUT may finish just after we query the saved offset.
+            raise _Retryable(conflict=True) from None
+        if error.code in (408,429,500,502,503,504,520,521,522,523,524):
+            retry=(error.headers or {}).get('Retry-After','').strip()
+            if retry and (not re.fullmatch('[0-9]{1,3}',retry) or int(retry)>60):
+                raise Nope('Server requested a longer pause. Reopen Async later.') from None
+            raise _Retryable(int(retry or 0)) from None
+    except (OSError, http.client.HTTPException, json.JSONDecodeError) as error:
+        if isinstance(getattr(error,'reason',error),ssl.SSLError):
+            raise Nope('Secure connection failed.') from None
+        raise _Retryable() from None
+    except ValueError:
         pass
     raise Nope('Pilot unavailable, closed or interrupted')
 
@@ -293,6 +315,78 @@ class _ReviewEnded(Exception):
     """This turn is terminal. Do not retry its upload or abort the session."""
 
 
+_BACKOFF = (2, 4, 8, 16, 32)
+_SUBMITTED = ('queued','running','accepted','rejected','failed','matched','disputed','comparing')
+
+
+def _valid_state(state,offset,size):
+    return state in _SUBMITTED if offset==size else state=='uploading'
+
+
+def _resume_offset(current, original, pos, end, size, digest, profile, conflict):
+    # Accept at most the single PUT that was in flight. Never skip forward
+    # based on a response for another block, model, peer role or packet.
+    if not isinstance(current,dict) or any(current.get(k)!=original.get(k)
+            for k in ('epoch','base','block','history','snapshot','role')):
+        raise Nope('Saved assignment changed')
+    if current.get('role')=='reviewer' and current.get('state')=='failed':
+        raise _ReviewEnded(original['epoch'])
+    offset=current.get('offset')
+    if (type(offset) is not int or offset not in (pos,end)
+            or (conflict and offset==pos)
+            or current.get('sha')!=(digest if offset else None)
+            or current.get('profile')!=(profile if offset else original.get('profile'))
+            or not _valid_state(current.get('state'),offset,size)):
+        raise Nope('Could not confirm the saved update. Keeping the local packet.')
+    return offset
+
+
+def _send_packet(packet,ticket,turn,assignment,profile,size,digest,peer_headers,check,cancel,event):
+    headers={'X-Pilot-Epoch':assignment['epoch'],'X-Packet-Size':str(size),
+             'X-Packet-SHA256':digest,'X-Seneca-Profile':profile,
+             'Content-Type':'application/octet-stream'}
+    pos=assignment['offset']
+    retries=0
+    resync=conflict=False
+    end=pos
+    with packet.open('rb') as f:
+        while pos<size:
+            try:
+                if resync:
+                    cancel()
+                    # The existing ticket and turn recover the original assignment.
+                    # Reconcile before any heartbeat: a sealed reviewer is already done.
+                    current=request(f'turn/{turn}',ticket,body=b'',headers=peer_headers)
+                    pos=_resume_offset(current,assignment,pos,end,size,digest,profile,conflict)
+                    resync=conflict=False
+                    if pos==size:
+                        return
+                end=pos
+                check()
+                f.seek(pos)
+                data=f.read(SPEC['part'])
+                end=min(pos+SPEC['part'],size)
+                if len(data)!=end-pos:
+                    raise Nope('Saved packet changed')
+                reply=request(f'turn/{turn}/{pos}',ticket,body=data,headers=headers)
+                if not isinstance(reply,dict) or reply.get('offset')!=end:
+                    raise Nope('Upload position changed')
+                if not _valid_state(reply.get('state'),end,size):
+                    raise Nope('Missing verification receipt')
+                pos=end
+            except _Retryable as error:
+                if retries>=len(_BACKOFF):
+                    raise Nope('Upload interrupted. Reopen the same Async mode to resume.') from None
+                seconds=max(error.delay,_BACKOFF[retries])
+                retries+=1
+                resync=True
+                conflict=conflict or error.conflict
+                event('upload',eta=seconds)
+                for _ in range(seconds):
+                    cancel()
+                    time.sleep(1)
+
+
 def submit_turn(root,ticket,turn,launch,check,event,epoch=None,placement=None,monitor=None):
     try:
         return _submit_turn(root,ticket,turn,launch,check,event,epoch,placement,monitor)
@@ -308,6 +402,8 @@ def _submit_turn(root,ticket,turn,launch,check,event,epoch,placement,monitor):
     check()
     backend=getattr(getattr(placement,'cache',None),'peer_backend',None)
     share=backend and getattr(placement.cache,'share_pace',False)
+    cancel=check
+    peer_headers=None
     if backend:
         profile=placement.prepare(launch,check)
         extra={}
@@ -317,9 +413,10 @@ def _submit_turn(root,ticket,turn,launch,check,event,epoch,placement,monitor):
         if (backend not in ('CUDA','ROCM','CPU','MPS') or profile not in ASYNC_PROFILES
                 or (backend=='CPU')!=(profile=='torch-cpu') or (backend=='MPS')!=(profile=='torch-mps')):
             raise Nope('Missing peer profile')
-        assignment=request(f'turn/{turn}',ticket,body=b'',headers={
+        peer_headers={
             'X-Seneca-Peer':'blind-v1','X-Seneca-Backend':backend,'X-Seneca-Profile':profile,
-            'X-Seneca-Memory':placement.cache.memory_tier,'X-Seneca-Trainer':RELEASE,**extra})
+            'X-Seneca-Memory':placement.cache.memory_tier,'X-Seneca-Trainer':RELEASE,**extra}
+        assignment=request(f'turn/{turn}',ticket,body=b'',headers=peer_headers)
         if assignment.get('role') not in ('producer','reviewer'):
             raise Nope('Server did not confirm peer mode')
         event('peer_role',phase=assignment['role'])
@@ -398,7 +495,6 @@ def _submit_turn(root,ticket,turn,launch,check,event,epoch,placement,monitor):
                     placement.cache.peer_rates=rates
                     relay.progress=dict(steps=SPEC['steps'],speed=trial.get('tok_s'))
                     next_beat=0
-                    check()
                 if backend:
                     save(dest/'plan.json',dict(plan,backend=backend,role=assignment['role'],trainer=RELEASE))
             if placement and placement.cache and placement.direct:
@@ -410,27 +506,17 @@ def _submit_turn(root,ticket,turn,launch,check,event,epoch,placement,monitor):
         best=plan['profile']
         size=packet.stat().st_size
         digest=sha(packet)
-        if (best not in ASYNC_PROFILES or
+        if (best not in ASYNC_PROFILES or type(assignment.get('offset')) is not int or
                 (backend and (plan.get('backend'),plan.get('role'),best,plan.get('trainer'))!=
                  (backend,assignment['role'],profile,RELEASE)) or
                 plan['block']!=assignment['block'] or plan.get('snapshot')!=assignment.get('snapshot') or plan['history']!=assignment['history']
                 or assignment['profile'] not in (None,best)
-                or assignment['sha'] not in (None,digest) or not BASE<size<=LIMIT
+                or assignment['sha']!=(digest if assignment['offset'] else None) or not BASE<size<=LIMIT
                 or not 0<=assignment['offset']<size or assignment['offset']%SPEC['part']):
             raise Nope('Saved assignment changed')
         event('upload')
-        with packet.open('rb') as f:
-            f.seek(assignment['offset'])
-            while f.tell()<size:
-                check()
-                reply=request(f'turn/{turn}/{f.tell()}',ticket,body=f.read(SPEC['part']),
-                    headers={'X-Pilot-Epoch':epoch,'X-Packet-Size':str(size),'X-Packet-SHA256':digest,
-                             'X-Seneca-Profile':best,'Content-Type':'application/octet-stream'})
-                if reply['offset']!=f.tell():
-                    raise Nope('Upload position changed')
-        if reply['state'] not in ('queued','running','accepted','rejected','failed','matched','disputed','comparing'):
-            raise Nope('Missing verification receipt')
-    elif assignment['state'] not in ('queued','running','accepted','rejected','failed','matched','disputed','comparing'):
+        _send_packet(packet,ticket,turn,assignment,best,size,digest,peer_headers,check,cancel,event)
+    elif assignment['state'] not in _SUBMITTED:
         raise Nope('Pilot closed')
     packet.unlink(missing_ok=True)
     event('submitted',steps=turn+1,total=SPEC['turns'])

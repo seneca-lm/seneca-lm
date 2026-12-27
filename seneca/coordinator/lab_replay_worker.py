@@ -121,13 +121,11 @@ def replay_env(job, index):
             # Recover from local encoding failures without changing the comparison.
             env['SENECA_VERIFIER_FP32_MOMENTS'] = '1'
     if job.get('steps') == LONG['steps'] and job['case'] == 'fla-tuned':
-        # On the R9700 the large eager plan can exceed the centroid bound
-        # after 40 steps. Start with the 256-token loss tiles. Only a
-        # failed local replay can retry with higher precision Adam moments.
-        # A completed comparison is final, including a rejected update.
-        env['SENECA_DESKTOP_CAP'] = '16' if job['attempt'] < 3 else '24'
-        if job['attempt'] > 1:
-            env['SENECA_VERIFIER_FP32_MOMENTS'] = '1'
+        # R9700: 8-bit Adam can produce invalid centroids and FP32 moments
+        # can exceed 16 GiB. Use the proven 24 GiB plan even for the first
+        # attempt. BF16 training and the packet comparison are unchanged.
+        env['SENECA_DESKTOP_CAP'] = '24'
+        env['SENECA_VERIFIER_FP32_MOMENTS'] = '1'
     return env
 
 
@@ -303,7 +301,8 @@ def main():
             guard()
             extra = replay_env(job, index)
             if 'SENECA_VERIFIER_FP32_MOMENTS' in extra:
-                print(f"GPU replay retry gpu={index} block={job['block']} Adam moments=FP32",flush=True)
+                print(f"GPU replay gpu={index} block={job['block']} attempt={job['attempt']} "
+                      f"cap={extra['SENECA_DESKTOP_CAP']} GiB Adam moments=FP32",flush=True)
             result = invoke(sys.executable,args.model,Path(temp),args.cache/'replay-cache',
                             (job['steps'] if args.full else lab_async.SPEC['steps_per_exchange']),
                             case=case,relay=relay,check=guard,

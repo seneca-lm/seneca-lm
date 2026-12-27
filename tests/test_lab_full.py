@@ -307,15 +307,15 @@ def test_long_fla_replay_plans_only_retry_local_failures(tmp_path,numeric):
     j.assign(key,0)
     data = numeric()
     j.append(key,0,0,len(data),hashlib.sha256(data).hexdigest(),data,'fla-tuned')
-    for attempt,cap in enumerate(('16','16','24'),1):
+    for attempt in (1,2,3):
         job = api.claim(j)
         assert job['attempt'] == attempt
         assert job['block'] == job['base'] == 0 and not job['history']
         assert job['steps'] == 40 and job['case'] == 'fla-tuned'
         env = replay_env(job,1)
         assert env['HIP_VISIBLE_DEVICES'] == env['CUDA_VISIBLE_DEVICES'] == '1'
-        assert env.get('SENECA_DESKTOP_CAP') == cap
-        assert env.get('SENECA_VERIFIER_FP32_MOMENTS') == ('1' if attempt > 1 else None)
+        assert env.get('SENECA_DESKTOP_CAP') == '24'
+        assert env.get('SENECA_VERIFIER_FP32_MOMENTS') == '1'
         assert api.finish(j,job, None if attempt<3 else data)
     assert j.available()['version'] == 1
     for other in (dict(steps=8,case='fla-tuned'),dict(case='fla-tuned'),
@@ -631,6 +631,148 @@ def peer_lab(tmp_path,monkeypatch):
             def beat(self,h):
                 return c.post(self.base+'/peer/0/heartbeat',headers={**h,'X-Pilot-Epoch':journal.epoch})
         yield Pilot()
+
+
+@pytest.fixture
+def upload_client(monkeypatch):
+    import importlib
+    import sys
+    from pathlib import Path
+    from types import SimpleNamespace
+    harness=Path(__file__).parents[1]/'scripts/crowd_lab'
+    monkeypatch.syspath_prepend(str(harness))
+    monkeypatch.syspath_prepend(str(harness/'kit'))
+    monkeypatch.setitem(sys.modules,'full_wire',wire)
+    monkeypatch.delitem(sys.modules,'full_client',raising=False)
+    client=importlib.import_module('full_client')
+    monkeypatch.setattr(client,'time',SimpleNamespace(sleep=lambda _:None,monotonic=time.monotonic))
+    return client
+
+
+@pytest.mark.parametrize('mode',['regular','producer','reviewer'])
+def test_async_resume_after_missing_chunk_and_lost_receipts(
+        peer_lab,numeric,upload_client,tmp_path,monkeypatch,mode):
+    import urllib.error
+    from types import SimpleNamespace
+    client=upload_client
+    monkeypatch.setenv('SENECA_LAB_SPEED_MATCHING','1')
+    monkeypatch.setitem(wire.LONG,'part',512)
+    monkeypatch.setitem(wire.SPEC,'part',512)
+    lab=peer_lab
+    source=lab.user('source')
+    if mode=='reviewer':
+        assert lab.assign(source).json()['role']=='producer'
+    ticket=lab.user('participant','CUDA')['Authorization'].split()[1]
+    sent=[]
+    events=[]
+    launched=[]
+    assignment_calls=[]
+    data=numeric()
+    class Opener:
+        def open(self,req,timeout):
+            path=req.full_url.split('/full-long')[1]
+            head=dict(req.header_items())
+            assert head['Authorization']=='Bearer '+ticket
+            if path=='/turn/0':
+                assignment_calls.append(head.get('X-seneca-peer'))
+                if len(assignment_calls)==2:
+                    raise TimeoutError()
+            if req.method=='PUT':
+                pos=int(path.split('/')[-1])
+                sent.append(pos)
+                assert req.data==data[pos:pos+512]
+                if sent==[0]:
+                    raise urllib.error.HTTPError(req.full_url,503,'busy',{'Retry-After':'3'},None)
+            res=lab.http.request(req.method,lab.base+path,headers=head,content=req.data)
+            assert res.status_code==200,res.status_code
+            if req.method=='PUT':
+                if pos==512 or pos+len(req.data)==len(data):
+                    raise ConnectionResetError()
+            return io.BytesIO(res.content)
+    monkeypatch.setattr(client.urllib.request,'build_opener',lambda *args:Opener())
+    def launch(dest,n,case,relay,**kwargs):
+        launched.append(n)
+        if mode!='regular':
+            assert relay.assignment['role']==mode
+        (dest/'packet.bin').write_bytes(data)
+        return dict(status='ok',steps=n,backend='CUDA',kernel='fla',precision='bf16')
+    cache=SimpleNamespace(peer_backend=None if mode=='regular' else 'CUDA',memory_tier='medium',
+                          quick=lambda *a,**kwargs:'fla-tuned')
+    placement=client.AsyncPlan(tmp_path,launch,lambda:None,cache=cache,optimize=False)
+    folder=client.submit_turn(tmp_path,ticket,0,launch,lambda:None,
+        lambda name,**d:events.append((name,d)),placement=placement)
+    assert sent==[0,*range(0,len(data),512)] and launched==[40]
+    assert assignment_calls==[None if mode=='regular' else 'blind-v1']*5
+    assert [d['eta'] for e,d in events if 'eta' in d]==[3,4,8,16]
+    assert events[-1][0]=='submitted' and not (folder/'0'/'packet.bin').exists()
+    if mode=='reviewer':
+        for offset in range(0,len(data),512):
+            receipt=lab.send(source,data,pos=offset)
+            assert receipt.status_code==200,(offset,receipt.json())
+        # With parallel matching the HTTP response precedes the comparison.
+        assert receipt.json()['state']=='running'
+        assert lab.checks(source)[0]['state']=='accepted'
+        assert lab.j.available()['version']==1
+    with lab.j.write() as db:
+        assert db.execute('select count(*) from turns where id>0').fetchone()[0]==1
+        assert db.execute('select count(*) from turns where id<0').fetchone()[0]==int(mode=='reviewer')
+
+
+@pytest.mark.parametrize('code',[400,401,403,410,413,422])
+def test_async_permanent_error_never_resends(upload_client,monkeypatch,tmp_path,code):
+    import urllib.error
+    client=upload_client
+    packet=tmp_path/'packet.bin'
+    packet.write_bytes(b'num')
+    calls=[]
+    def deny(req,timeout):
+        calls.append(req.method)
+        raise urllib.error.HTTPError(req.full_url,code,'declined',{},None)
+    from types import SimpleNamespace
+    monkeypatch.setattr(client.urllib.request,'build_opener',lambda *args:SimpleNamespace(open=deny))
+    with pytest.raises(client.Nope):
+        client._send_packet(packet,'token',0,dict(offset=0,epoch='abc'),'fla-tuned',3,
+                            client.sha(packet),None,lambda:None,lambda:None,lambda *a,**kw:None)
+    assert calls==['PUT'] and packet.read_bytes()==b'num'
+
+
+@pytest.mark.parametrize('cancel',[False,True])
+def test_async_upload_retry_bounded_and_cancellable(upload_client,monkeypatch,tmp_path,cancel):
+    client=upload_client
+    packet=tmp_path/'packet.bin'
+    packet.write_bytes(b'num')
+    calls=[]
+    def offline(path,*args,**kwargs):
+        calls.append(path)
+        raise client._Retryable()
+    def control():
+        if cancel and calls:
+            raise InterruptedError()
+    monkeypatch.setattr(client,'request',offline)
+    with pytest.raises(InterruptedError if cancel else client.Nope):
+        client._send_packet(packet,'token',0,dict(offset=0,epoch='abc'),'fla-tuned',3,
+                            client.sha(packet),None,control,control,lambda *a,**kw:None)
+    assert calls==['turn/0/0']+['turn/0']*(0 if cancel else 5)
+    assert packet.read_bytes()==b'num'
+
+
+@pytest.mark.parametrize('change',[dict(sha='other'),dict(offset=42),dict(block=1),dict(base=1),
+                         dict(profile='torch-tuned'),dict(epoch='other'),dict(role='reviewer'),
+                         dict(history=[{}]),dict(snapshot={}),dict(state='accepted')])
+def test_async_resync_rejects_changed_assignment(upload_client,change):
+    client=upload_client
+    original=dict(block=0,base=0,role='producer',epoch='test',state='uploading',history=[],
+                  profile='fla-tuned',sha='digest',offset=4)
+    with pytest.raises(client.Nope):
+        client._resume_offset({**original,**change},original,4,8,12,'digest','fla-tuned',False)
+
+
+def test_async_conflict_requires_confirmed_progress(upload_client):
+    c=upload_client
+    r=dict(offset=4,profile='fla-tuned',sha='s',state='uploading')
+    with pytest.raises(c.Nope):
+        c._resume_offset(r,r,4,8,12,'s','fla-tuned',True)
+    assert c._resume_offset(dict(r,offset=8),r,4,8,12,'s','fla-tuned',True)==8
 
 
 @pytest.mark.parametrize('device,profile',[('CUDA','fla-tuned'),('ROCM','torch-tuned'),('CUDA','torch-lean')])
