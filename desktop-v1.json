@@ -1,11 +1,11 @@
 {
   "signed": {
     "channel": "seneca-lab-desktop-v1",
-    "version": "4.18",
-    "sha256": "6589c5aaf07344fb2c8e98cbdbd8f7a2f88deb373cd33215b761fdbaa955d892",
-    "size": 1840779,
-    "issued": 1798397741,
-    "expires": 1800989741
+    "version": "4.19",
+    "sha256": "3733d2d91e0c8541b1c17a6c26ad072c0561d393007b61f48c18896a6a8ddcb7",
+    "size": 1841992,
+    "issued": 1798411017,
+    "expires": 1801003017
   },
-  "signature": "47/gBcL8PZ/CcmnTMXDHYqL6J6WYuxxBq8v3xsdNhbCms2Rr01YET4WfC22mZLU6+d+POEOHcxBzNqjEVma+BQ=="
+  "signature": "g+ZrqBGU1FjE1DSKZNXpYN64IKLyIUdkSh40VplZgz/IzFx4GiOiAOdGclcvQNTAcxMSyj6V1sXciLaGr7DnAw=="
 }
