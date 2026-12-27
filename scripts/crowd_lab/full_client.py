@@ -15,7 +15,7 @@ import urllib.request
 from full_wire import LONG as SPEC, BASE, LIMIT, SNAP_BYTES, weight
 from online import save
 from protocol import RELEASE, RUN, sha
-from profiles import PROBES
+from profiles import ASYNC_PROFILES, FP32, precision
 from transfer import SITE, EnrollmentFull, NoRedirect, Nope, PeerUnavailable
 
 
@@ -63,6 +63,7 @@ def available(*,peer=False):
         raise EnrollmentFull('Extended Async run closed.',phase='closed')
     if peer and info.get('peers')!='blind-v1':
         raise PeerUnavailable('Peer checks are currently unavailable. Use regular Async instead.')
+    return info
 
 
 def history(folder, ticket, assignment, check):
@@ -205,7 +206,7 @@ class AsyncPlan:
     def prepare(self, launch, check):
         if self.profile:
             return self.profile
-        if not self.optimize:
+        if not self.optimize or getattr(self.cache,'single',None):
             self.profile=self.cache.quick(self.path,launch,check,direct=self.direct)
             return self.profile
         check()
@@ -260,6 +261,10 @@ def encode_block(launch, dest, best, relay, check, placement):
            launch(dest,SPEC['steps'],best,relay))
     if trial['status']!='centroid_outlier':
         return trial
+    if best in ('torch-cpu','torch-mps'):
+        # Already using FP32 Adam. The fallback would repeat the same calculation.
+        from async_profile import EncodeFailed
+        raise EncodeFailed('Async update outside the numeric limit. No upload for this block.')
     check()
     if (dest/'packet.bin').exists():
         raise Nope('Unexpected packet after failed encoding')
@@ -278,7 +283,8 @@ def submit_turn(root,ticket,turn,launch,check,event,epoch=None,placement=None,mo
     backend=getattr(getattr(placement,'cache',None),'peer_backend',None)
     if backend:
         profile=placement.prepare(launch,check)
-        if backend not in ('CUDA','ROCM') or profile not in PROBES or profile=='torch-production':
+        if (backend not in ('CUDA','ROCM','CPU','MPS') or profile not in ASYNC_PROFILES
+                or (backend=='CPU')!=(profile=='torch-cpu') or (backend=='MPS')!=(profile=='torch-mps')):
             raise Nope('Missing peer profile')
         assignment=request(f'turn/{turn}',ticket,body=b'',headers={
             'X-Seneca-Peer':'blind-v1','X-Seneca-Backend':backend,'X-Seneca-Profile':profile,
@@ -340,14 +346,15 @@ def submit_turn(root,ticket,turn,launch,check,event,epoch=None,placement=None,mo
                 if placement and placement.cache and trial['status']!='time_limit':
                     from async_profile import ProfileFailed
                     placement.cache.forget()
-                    raise ProfileFailed('GPU block failed. Try Optimize or check your VRAM limit.')
+                    raise ProfileFailed('Training block failed. Check free memory and the local run.log.')
                 raise Nope('Incomplete local update')
-            if backend:
-                if (trial.get('backend')!=backend or trial.get('kernel')!=best.split('-')[0]
-                        or trial.get('precision')!='bf16' or trial.get('steps')!=SPEC['steps']):
+            if backend or best in FP32:
+                if ((backend and trial.get('backend')!=backend) or trial.get('kernel')!=best.split('-')[0]
+                        or trial.get('precision')!=precision(best) or trial.get('steps')!=SPEC['steps']):
                     packet.unlink()
                     raise Nope('Peer profile changed during computation')
-                save(dest/'plan.json',dict(plan,backend=backend,role=assignment['role'],trainer=RELEASE))
+                if backend:
+                    save(dest/'plan.json',dict(plan,backend=backend,role=assignment['role'],trainer=RELEASE))
             if placement and placement.cache and placement.direct:
                 # Direct has no local probe. Only remember a completed GPU block.
                 placement.cache.remember(best)
@@ -357,7 +364,7 @@ def submit_turn(root,ticket,turn,launch,check,event,epoch=None,placement=None,mo
         best=plan['profile']
         size=packet.stat().st_size
         digest=sha(packet)
-        if (best not in PROBES or best=='torch-production' or
+        if (best not in ASYNC_PROFILES or
                 (backend and (plan.get('backend'),plan.get('role'),best,plan.get('trainer'))!=
                  (backend,assignment['role'],profile,RELEASE)) or
                 plan['block']!=assignment['block'] or plan.get('snapshot')!=assignment.get('snapshot') or plan['history']!=assignment['history']

@@ -12,6 +12,22 @@ WAIT = 180
 LEASE = 240
 MAX_TIME = 3600
 MAX_REVIEWS = 2
+FP32 = ('torch-fp32','torch-mps','torch-cpu')
+
+
+def valid_profile(profile):
+    return profile in FP32 or (profile in PROBES and profile!='torch-production')
+
+
+def compatible(backend,profile):
+    if backend in ('MPS','CPU'):
+        return profile == 'torch-'+backend.lower()
+    return backend in ('CUDA','ROCM') and valid_profile(profile) and profile not in ('torch-cpu','torch-mps')
+
+
+def mixed_enabled():
+    # Allow operators to restrict pairings without interrupting existing leases.
+    return os.getenv('SENECA_LAB_MIXED_PRECISION') == '1'
 
 
 def enabled():
@@ -28,6 +44,30 @@ def setup(db):
         UNIQUE(source, actor))""")
 
 
+def reporting(db):
+    """Private, live aggregates. Count only completed comparisons in the pass rate."""
+    db.execute("""CREATE VIEW IF NOT EXISTS lab_peer_rates AS
+        WITH outcomes AS (
+            SELECT a.backend AS producer, a.profile AS producer_profile,
+                   a.memory AS producer_memory,
+                   CASE WHEN a.profile IN ('torch-cpu','torch-mps','torch-fp32') THEN 'fp32'
+                        ELSE 'bf16' END AS producer_precision,
+                   b.backend AS reviewer, b.profile AS reviewer_profile,
+                   b.memory AS reviewer_memory,
+                   CASE WHEN b.profile IN ('torch-cpu','torch-mps','torch-fp32') THEN 'fp32'
+                        ELSE 'bf16' END AS reviewer_precision, t.state
+            FROM peer_blocks b JOIN peer_blocks a ON a.id=b.source
+            JOIN turns t ON t.id=b.id WHERE b.id<0)
+        SELECT producer,producer_profile,producer_memory,producer_precision,
+               reviewer,reviewer_profile,reviewer_memory,reviewer_precision,
+               SUM(state='matched') AS matches,SUM(state='disputed') AS disputes,
+               SUM(state='failed') AS incomplete,
+               SUM(state IN ('uploading','comparing')) AS pending,
+               ROUND(100.0*SUM(state='matched') /
+                     NULLIF(SUM(state IN ('matched','disputed')),0),2) AS pass_percent
+        FROM outcomes GROUP BY 1,2,3,4,5,6,7,8""")
+
+
 def identify(journal, req, key):
     mode = req.headers.get('x-seneca-peer')
     if mode is None:
@@ -40,7 +80,7 @@ def identify(journal, req, key):
     memory = req.headers.get('x-seneca-memory')
     if memory not in ('small','medium','large'):
         raise HTTPException(400,'Unknown memory tier')
-    if backend not in ('CUDA', 'ROCM') or profile not in PROBES or profile=='torch-production':
+    if not compatible(backend,profile):
         raise HTTPException(400, 'Unknown peer profile')
     with journal.inbox.db() as db:
         origin = journal.inbox.lookup(db,key)['origin']
@@ -64,9 +104,11 @@ def assign(db, key, turn, identity, now):
         WHERE t.state='queued' AND t.id>0 AND t.attempts=0 AND p.deadline>?
         AND t.client!=? AND p.actor!=? AND (p.backend!=? OR p.profile!=? OR p.memory!=?)
         AND NOT EXISTS (SELECT 1 FROM peer_blocks WHERE source=t.id AND actor=?)
+        AND (? OR (p.profile IN (?,?,?))=?)
         ORDER BY p.backend=?,
                  substr(p.profile,1,instr(p.profile,'-')-1)=?, t.id LIMIT 1""",
-        (now,key,actor,backend,profile,memory,actor,backend,profile.split('-')[0])).fetchone()
+        (now,key,actor,backend,profile,memory,actor,mixed_enabled(),*FP32,profile in FP32,
+         backend,profile.split('-')[0])).fetchone()
     if not row:
         return False
     number = min(0,db.execute('SELECT min(id) FROM turns').fetchone()[0])-1
@@ -75,7 +117,10 @@ def assign(db, key, turn, identity, now):
                (owner,now+LEASE,row['id']))
     db.execute("""INSERT INTO turns(id,client,turn,base,owner,profile)
                   VALUES(?,?,?,?,?,?)""", (number,key,turn,row['base'],owner,profile))
-    register(db,number,identity,row['id'],now+MAX_TIME)
+    # Heartbeats still expire after four minutes without progress from the client.
+    # Allow slower clients time for setup and a full block, bounded by admission.
+    maximum = 3*3600+1200 if profile in FP32 else MAX_TIME
+    register(db,number,identity,row['id'],now+maximum)
     return True
 
 

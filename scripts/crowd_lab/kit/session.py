@@ -1,11 +1,11 @@
-"""Run one common BF16 task in a fresh process, with isolated client state."""
+"""Run one Lab task in a fresh process, with isolated client state."""
 import os, sys, json, time, subprocess, shutil, tempfile, signal
 from pathlib import Path
 from protocol import ROOT, RUN, STEPS, RELEASE, sha
 from study import check_event
 from live_view import LiveView
 from lab_attention import requested
-from profiles import TRIAL, PROBES, COMPARE
+from profiles import TRIAL, PROBES, COMPARE, FP32
 
 def stopped(out,wd,reason,elapsed):
     source=wd/('result.json' if (wd/'result.json').is_file() else 'progress.json')
@@ -47,6 +47,21 @@ def invoke(python, cache, out, scratch, n, check=None, extra=None, *, case='auto
 _RETRY = object()
 
 
+def block_limit(case, steps, frame, elapsed):
+    """Bound startup and scale with actual completed steps, including optimizer time."""
+    import math
+    cap = 3*3600 if case in FP32 else 3600
+    floor = 1800 if case in FP32 else 900
+    count = (frame or {}).get('steps',0)
+    if type(count) is not int or not 1 <= count <= steps:
+        return floor
+    speed = (frame or {}).get('speed')
+    remaining = (steps-count)*elapsed/count
+    if isinstance(speed,(float,int)) and math.isfinite(speed) and speed>0:
+        remaining = max(remaining, (steps-count)*8192/speed)
+    return min(cap,max(floor, elapsed+300+1.6*remaining))
+
+
 def _attempt(python,cache,out,scratch,n,check,extra,case,relay,tuning,attention):
     from setup_env import first_device
     from full_wire import LONG
@@ -58,7 +73,7 @@ def _attempt(python,cache,out,scratch,n,check,extra,case,relay,tuning,attention)
             raise ValueError('Missing Async device check')
     if n==COMPARE and ((tuning is None and case not in ('torch-tuned','fla-tuned')) or not (extra or {}).get('SENECA_PAIR_KEY')):
         raise ValueError('Missing local comparison settings')
-    if n not in (*STEPS,TRIAL,COMPARE,8,LONG['steps']) or (n in (8,LONG['steps']))!=(relay is not None) or case not in (*PROBES,'auto-bf16'):
+    if n not in (*STEPS,TRIAL,COMPARE,8,LONG['steps']) or (n in (8,LONG['steps']))!=(relay is not None) or case not in (*PROBES,*FP32,'auto-bf16'):
         raise ValueError('Unknown measurement')
     if not trial and complete(out,n):
         print(f'{n} steps already saved, skipping.',flush=True)
@@ -91,20 +106,35 @@ def _attempt(python,cache,out,scratch,n,check,extra,case,relay,tuning,attention)
             env['SENECA_DESKTOP_CAP']=os.environ['SENECA_DESKTOP_CAP']
         if extra:
             env.update(extra)
+        if case in ('torch-cpu','torch-mps'):
+            env.update(CUDA_VISIBLE_DEVICES='',HIP_VISIBLE_DEVICES='',ROCR_VISIBLE_DEVICES='',
+                       OMP_NUM_THREADS=str(min(16,max(1,(os.cpu_count() or 2)//2))),
+                       MKL_NUM_THREADS=str(min(16,max(1,(os.cpu_count() or 2)//2))))
         env['SENECA_LAB_ATTN'] = attention
         if check:
             check()
         label=case if trial else f'Reference {STEPS.index(n)+1}/{len(STEPS)}  |  {case}'
-        if case=='torch-production':
+        if case=='torch-production' or case in FP32:
             label='Torch FP32  |  CrowdGPT 4.60 profile'
         print(f'\n{label}  |  {n} microsteps. First-time compilation may take several minutes.',flush=True)
         if relay:
             relay.prepare(wd)
-        print('Live VRAM is reserved by PyTorch. Loss is next-token CE.',flush=True)
-        print('ETA excludes setup and transfers. Probe estimates cover this probe only.',flush=True)
         view=LiveView(n)
+        if case=='torch-cpu':
+            view.memory_label='RAM'
+            print('RAM shows process memory. Loss is next-token CE.',flush=True)
+        elif case=='torch-mps':
+            view.memory_label='MPS'
+            print('MPS shows driver memory. Loss is next-token CE.',flush=True)
+        else:
+            print('Live VRAM is reserved by PyTorch. Loss is next-token CE.',flush=True)
+        print('ETA excludes setup and transfers. Probe estimates cover this probe only.',flush=True)
         t0=time.monotonic()
         limit=1800 if tuning is not None and n==COMPARE else 900 if trial else 1800 if n==24 else 10800
+        adaptive = n==LONG['steps'] or (case in FP32 and n==TRIAL)
+        last_count = 0
+        if adaptive:
+            limit = block_limit(case,n,None,0)
         def abort(reason):
             if not trial:
                 return stopped(out,wd,reason,time.monotonic()-t0)
@@ -129,6 +159,9 @@ def _attempt(python,cache,out,scratch,n,check,extra,case,relay,tuning,attention)
                     if relay:
                         relay.pump(wd)
                     view.refresh(out/'run.log',elapsed)
+                    if adaptive and view.frame and view.frame.get('steps',0)>last_count:
+                        last_count=view.frame['steps']
+                        limit=block_limit(case,n,view.frame,elapsed)
                     time.sleep(1)
                 view.refresh(out/'run.log',time.monotonic()-t0,final=True)
             finally:

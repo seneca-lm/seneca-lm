@@ -1,4 +1,4 @@
-"""Only the name of a working BF16 profile may survive a Lab activation."""
+"""Remember a verified profile and timing for this device and runtime only."""
 from hashlib import sha256
 import json
 import math
@@ -7,7 +7,7 @@ from pathlib import Path
 import tempfile
 
 from online import save
-from profiles import LAB, PROBES, TRIAL
+from profiles import LAB, PROBES, TRIAL, FP32, precision
 from protocol import RELEASE, REV
 from setup_env import selected_device
 from transfer import Nope
@@ -36,7 +36,21 @@ class ProfileCache:
         self.key = sha256(json.dumps(key).encode()).hexdigest() if device else None
         self.file = work/'async-profiles'/f'{self.key}.json'
 
+    single = None
+    compare = False
+
+    def configure(self, single):
+        if single and single not in FP32:
+            raise ProfileFailed('Unknown FP32 profile')
+        self.single = single
+        self.compare = self.fla and not single
+        if single and self.key:
+            self.key = sha256((self.key+single).encode()).hexdigest()
+            self.file = self.file.with_name(self.key+'.json')
+
     def valid(self, case):
+        if self.single:
+            return case==self.single
         return (case in PROBES and case != 'torch-production'
                 and (self.fla or case.startswith('torch-')))
 
@@ -76,13 +90,13 @@ class ProfileCache:
                     row = json.loads(path.read_text('ascii'))
                     value = row['seconds']
                     if (row['profile'] == case and row['key'] == self.key
-                            and type(value) in (float, int) and 0 < value <= 3600):
+                            and type(value) in (float, int) and 0 < value <= 10800):
                         return value
             except (OSError, ValueError, KeyError, TypeError, RecursionError):
                 pass
 
     def measure(self, case, seconds):
-        if self.key and self.valid(case) and 0 < seconds <= 3600:
+        if self.key and self.valid(case) and 0 < seconds <= 10800:
             previous = self.seconds(case)
             if previous:
                 seconds = (previous + seconds) / 2
@@ -97,23 +111,47 @@ class ProfileCache:
         check()
         case = self.read()
         if case:
-            print('Async | Reusing local BF16 profile', case, flush=True)
+            print('Async | Reusing local profile', case, flush=True)
             return case
+        if self.single:
+            # There is no alternative kernel on CPU, MPS or an FP32-only accelerator.
+            print('Async | Using',self.single,flush=True)
+            return self.single
         kernel = 'fla' if self.fla else 'torch'
         case = kernel + ('-lean' if self.small else '-tuned')
         if direct:
             print('Async | Starting directly with', case, flush=True)
             return case
-        print('Async | One local compatibility check', case, flush=True)
+        if self.compare:
+            candidates = [case,case.replace('fla-', 'torch-')]
+            speeds = {}
+            for candidate in candidates:
+                check()
+                try:
+                    speeds[candidate] = self.measure_candidate(path,launch,check,candidate)
+                except ProfileFailed:
+                    continue
+            if not speeds:
+                raise ProfileFailed('No working BF16 profile')
+            case = max(speeds, key=speeds.get)
+            print('Async | Fastest measured profile',case,round(speeds[case]),'tok/s',flush=True)
+        else:
+            self.measure_candidate(path,launch,check,case)
+        self.remember(case)
+        return case
+
+    def measure_candidate(self,path,launch,check,case):
+        kernel = case.split('-')[0]
+        print('Async | Local compatibility check', case, flush=True)
         path.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=path) as temp:
             trial = launch(Path(temp), TRIAL, case)
             check()
         if (trial.get('status') != 'ok' or trial.get('steps') != TRIAL
-                or trial.get('kernel') != kernel or trial.get('precision') != 'bf16'
+                or trial.get('kernel') != kernel or trial.get('precision') != precision(case)
                 or not math.isfinite(trial.get('ce', math.nan))
-                or not math.isfinite(trial.get('tok_s', math.nan)) or trial['tok_s'] <= 0):
+                or not math.isfinite(trial.get('tok_s', math.nan)) or trial['tok_s'] <= 0
+                or trial.get('peak_mib',0)>trial.get('budget_mib',math.inf)):
             print('Compatibility check failed. Reopen Async and select performance optimization.', flush=True)
             raise ProfileFailed('No working BF16 profile')
-        self.remember(case)
-        return case
+        return trial['tok_s']

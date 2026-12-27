@@ -17,6 +17,7 @@ from gpu_check import TORCH_ONLY
 ROOT = Path(__file__).resolve().parent
 _probed = {}
 _backends = {}
+_async_profiles = {}
 WIN = os.name == 'nt'
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 EXE = Path('Scripts/python.exe' if WIN else 'bin/python')
@@ -90,10 +91,16 @@ def first_device():
     return dict(CUDA_VISIBLE_DEVICES=cuda, HIP_VISIBLE_DEVICES=hip)
 
 
-def probe(py, key='', *, require_fla=False):
+def probe(py, key='', *, require_fla=False, target=None):
+    _async_profiles.pop(str(py),None)
     _probed.pop(str(py), None)
     _backends.pop(str(py), None)
     mode = 'managed' if key else 'extras' if require_fla else 'existing'
+    if target:
+        mode,key='async',target
+    masks = first_device()
+    if target in ('cpu','mps'):
+        masks.update(CUDA_VISIBLE_DEVICES='', HIP_VISIBLE_DEVICES='', ROCR_VISIBLE_DEVICES='')
     cmd = [str(py), '-I', '-B', '-X', 'utf8', str(ROOT/'gpu_check.py'), mode, key]
     try:
         # Only the desktop watcher reads stdin. Inheriting its open pipe can
@@ -101,19 +108,31 @@ def probe(py, key='', *, require_fla=False):
         proc = subprocess.run(cmd, timeout=120, capture_output=True, stdin=subprocess.DEVNULL,
                               creationflags=NO_WINDOW,
                               env=dict(os.environ, HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1',
-                                       **first_device()))
+                                       **masks))
     except (OSError, subprocess.TimeoutExpired):
         return 'failed', 'Python environment failed to start'
     state = {0: 'ready', TORCH_ONLY: 'torch'}.get(proc.returncode, 'failed')
+    if target and proc.returncode==43:
+        state = 'fp32'
     output = proc.stderr if state == 'failed' else proc.stdout
     lines = output.decode('utf-8', 'replace').strip().splitlines()
     if state != 'failed':
-        if len(lines)>2 and lines[-3] in ('SENECA_BACKEND ROCM','SENECA_BACKEND CUDA'):
+        names = ('CUDA','ROCM','CPU','MPS') if target else ('CUDA','ROCM')
+        if len(lines)>2 and lines[-3] in tuple('SENECA_BACKEND '+name for name in names):
             _backends[str(py)] = lines[-3].split()[1]
-        match = re.fullmatch(r'SENECA_DEVICE ([0-9a-f]{64}) ([0-9]{1,9})', lines[-2]) if len(lines)>1 else None
+        if state=='fp32':
+            backend = selected_backend(py)
+            if backend not in names:
+                return 'failed','Missing backend'
+            _async_profiles[str(py)] = {'CPU':'torch-cpu','MPS':'torch-mps'}.get(backend,'torch-fp32')
+        match = re.fullmatch(r'SENECA_DEVICE ([0-9a-f]{64}|-) ([0-9]{1,9})', lines[-2]) if len(lines)>1 else None
         digest, mib = match.groups() if match else (None, 0)
-        _probed[str(py)] = (digest, int(mib), state=='ready')
+        _probed[str(py)] = (None if digest=='-' else digest, int(mib), state=='ready')
     return state, lines[-1][:260] if lines else 'GPU probe failed'
+
+
+def async_profile(py):
+    return _async_profiles.get(str(py))
 
 
 def selected_backend(py):
@@ -232,6 +251,37 @@ def create_runtime(work, key, *, before=None):
         shutil.rmtree(target, ignore_errors=True)
         raise
     return py
+
+
+def choose_async(work, target, *, install=None):
+    """No implicit CPU workload or package installation on a different device."""
+    if target=='auto' and sys.platform=='darwin':
+        target='mps'
+    if target not in ('auto','cpu','mps','fp32'):
+        raise ValueError('Unknown Async device')
+    fallback=None
+    errors=[]
+    runtimes = candidates(work) if target == 'auto' else (Path(sys.executable), *candidates(work))
+    for py in dict.fromkeys(runtimes):
+        if not py.is_file():
+            continue
+        state,message=probe(py,target=target)
+        if state=='ready' or (target!='auto' and state=='fp32'):
+            print(message,flush=True)
+            return py
+        if state in ('fp32','torch') and (not fallback or (fallback[0]=='fp32' and state=='torch')):
+            fallback=(state,py,message)
+        if message not in errors:
+            errors.append(message)
+    if fallback:
+        state,py,message=fallback
+        print(message,flush=True)
+        if state=='fp32':
+            return py
+        # Preserve the optional FLA installation offer for a native BF16 GPU.
+    elif target!='auto':
+        raise RuntimeError('No matching Async runtime. See README.md. '+' / '.join(errors)[:360])
+    return choose(work,install=install)
 
 
 def choose(work, setup_only=False, *, install=None):

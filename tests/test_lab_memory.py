@@ -281,6 +281,108 @@ def test_nonconstant_and_nonfinite_rows_unchanged_on_failure(async_lab):
     assert codec._quantise_2bit_stat is original
 
 
+@pytest.mark.parametrize('flag,target,peer',[
+    ('--async-peer','auto',True), ('--async-peer-cpu','cpu',True),
+    ('--async-peer-fp32','fp32',True), ('--async-fp32','fp32',False),
+    ('--async-cpu','cpu',False)])
+def test_standalone_async_device_flags(async_lab,monkeypatch,flag,target,peer):
+    seen=[]
+    monkeypatch.setattr(async_lab.start,'check_kit',lambda:None)
+    monkeypatch.setattr(async_lab.start,'async_test',lambda receipt,**kw:seen.append((receipt,kw)))
+    monkeypatch.setattr(sys,'argv',['start.py',flag])
+    async_lab.start.main()
+    assert seen==[(False,dict(target=target,peer=peer))]
+
+
+@pytest.mark.parametrize('target,backend',[('cpu','CPU'),('mps','MPS')])
+def test_async_portable_probes_do_not_use_cuda(async_lab,tmp_path,monkeypatch,capsys,target,backend):
+    env=importlib.import_module('setup_env')
+    probe=importlib.import_module('gpu_check')
+    metal=SimpleNamespace(is_available=lambda:True)
+    torch=SimpleNamespace(backends=SimpleNamespace(mps=metal),__version__='test')
+    mem=SimpleNamespace(available=24*2**30,total=32*2**30)
+    monkeypatch.setitem(sys.modules,'torch',torch)
+    monkeypatch.setitem(sys.modules,'psutil',SimpleNamespace(virtual_memory=lambda:mem))
+    monkeypatch.setattr(importlib.util,'find_spec',lambda name:True)
+    assert probe.async_device(target)==43
+    log=capsys.readouterr().out.encode()
+    def run(cmd,**kwargs):
+        assert cmd[-2:]==['async',target]
+        assert all(kwargs['env'][k]=='' for k in ('CUDA_VISIBLE_DEVICES','HIP_VISIBLE_DEVICES','ROCR_VISIBLE_DEVICES'))
+        return SimpleNamespace(returncode=43,stdout=log)
+    monkeypatch.setattr(env.subprocess,'run',run)
+    if target=='mps':
+        monkeypatch.setattr(sys,'platform','darwin')
+    exe=env.choose_async(tmp_path,'auto' if target=='mps' else target)
+    assert env.selected_backend(exe)==backend
+    assert env.async_profile(exe)=='torch-'+target
+    mem.available=10*2**30
+    with pytest.raises(SystemExit,match='20 GiB'):
+        probe.async_device(target)
+    metal.is_available=lambda:False
+    with pytest.raises(SystemExit,match='MPS unavailable'):
+        probe.async_device('mps')
+
+
+@pytest.mark.parametrize('cuda,hip,backend',[
+    ('13.0',None,'CUDA'),(None,'7.2','ROCM')])
+def test_auto_fp32_only_for_gpu_without_native_bf16(async_lab,monkeypatch,capsys,cuda,hip,backend):
+    probe=importlib.import_module('gpu_check')
+    gpu=SimpleNamespace(is_available=lambda:True,is_bf16_supported=lambda including_emulation:False)
+    torch=SimpleNamespace(cuda=gpu,version=SimpleNamespace(cuda=cuda,hip=hip),__version__='test')
+    monkeypatch.setitem(sys.modules,'torch',torch)
+    monkeypatch.setitem(sys.modules,'psutil',SimpleNamespace())
+    monkeypatch.setitem(sys.modules,'bitsandbytes.optim',SimpleNamespace(AdamW8bit=object()))
+    monkeypatch.setattr(importlib.util,'find_spec',lambda name:True)
+    monkeypatch.setattr(probe,'device_key',lambda *args:('e'*64,12288))
+    assert probe.async_device('auto')==43
+    assert 'SENECA_BACKEND '+backend in capsys.readouterr().out
+    gpu.is_bf16_supported=lambda including_emulation:not including_emulation
+    monkeypatch.setattr(probe,'main',lambda mode,key:(mode,key))
+    assert probe.async_device('auto')==('existing','')
+    assert probe.async_device('fp32')==43
+    gpu.is_available=lambda:False
+    with pytest.raises(SystemExit,match='CUDA or ROCm unavailable'):
+        probe.async_device('auto')
+
+
+def test_quick_uses_fastest_successful_kernel_and_keeps_fp32_separate(async_lab,monkeypatch,tmp_path):
+    profile=importlib.import_module('async_profile')
+    monkeypatch.setattr(profile,'selected_device',lambda _:('a'*64,20000,True))
+    cache=profile.ProfileCache(tmp_path,'exe')
+    cache.configure(None)
+    seen=[]
+    def launch(dest,n,case):
+        seen.append(case)
+        assert n==16
+        return dict(status='ok',kernel=case.split('-')[0],precision='bf16',steps=n,
+                    ce=4.,tok_s=6000 if case=='torch-tuned' else 5000)
+    for _ in range(2):
+        assert cache.quick(tmp_path,launch,lambda:None)=='torch-tuned'
+    assert seen==['fla-tuned','torch-tuned']
+    for case in ('torch-fp32','torch-mps','torch-cpu'):
+        other=profile.ProfileCache(tmp_path,'exe')
+        other.configure(case)
+        assert not other.read()
+        assert other.quick(tmp_path,launch,lambda:None)==case
+        assert not other.valid('fla-tuned')
+        other.measure(case,7200)
+        assert other.seconds(case)==7200
+    assert len(seen)==2
+
+
+def test_adaptive_compute_limits(async_lab):
+    from session import block_limit
+    assert block_limit('torch-tuned',40,None,0)==900
+    assert block_limit('torch-cpu',40,None,0)==1800
+    slow=dict(steps=8,speed=40)
+    fast=dict(steps=8,speed=8000)
+    assert block_limit('torch-tuned',40,fast,10)==900
+    assert block_limit('torch-fp32',40,slow,1600)==10800
+    assert block_limit('torch-tuned',40,slow,1600)==3600
+    assert 1800<block_limit('torch-fp32',40,dict(steps=8,speed=175),400)<10800
+
+
 def test_async_encode_failure_preserves_working_profile(async_lab,monkeypatch,tmp_path):
     profile=importlib.import_module('async_profile')
     monkeypatch.setattr(profile,'selected_device',lambda _:('a'*64,16000,True))

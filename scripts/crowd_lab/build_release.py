@@ -19,6 +19,10 @@ if not exist "%PY%" set "PY=python"
 set "MODE="
 if /I "%~1"=="--async" set "MODE=--async"
 if /I "%~1"=="--async-peer" set "MODE=--async-peer"
+if /I "%~1"=="--async-peer-fp32" set "MODE=--async-peer-fp32"
+if /I "%~1"=="--async-peer-cpu" set "MODE=--async-peer-cpu"
+if /I "%~1"=="--async-fp32" set "MODE=--async-fp32"
+if /I "%~1"=="--async-cpu" set "MODE=--async-cpu"
 if /I "%~1"=="--async-results" set "MODE=--async-results"
 if /I "%~1"=="--setup" set "MODE=--setup"
 if /I "%~1"=="--compare" set "MODE=--compare"
@@ -77,7 +81,7 @@ def build(repo,output):
     files['START.cmd']=CMD.replace('\n','\r\n').encode('ascii')
     files['COMPARE.cmd']=(b'@echo off\r\ncall "%~dp0START.cmd" --compare\r\n'
                           b'set "RC=%ERRORLEVEL%"\r\npause\r\nexit /b %RC%\r\n')
-    for action in ('async','async-peer','async-results','tune','live-compare','spk3-check'):
+    for action in ('async','async-peer','async-peer-cpu','async-peer-fp32','async-results','tune','live-compare','spk3-check'):
         files[action.upper()+'.cmd']=files['COMPARE.cmd'].replace(b'--compare',b'--'+action.encode('ascii'))
     files['kit/compare.py']=(BASE/'kit/compare.py').read_bytes().replace(b'\r\n',b'\n')
     files['start.sh']=SH.encode('ascii')

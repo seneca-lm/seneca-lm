@@ -85,7 +85,43 @@ def import_problem(name, exc):
     return f'{name} import failed ({type(exc).__name__})'
 
 
+def async_device(target):
+    """Probe only the selected backend in an isolated interpreter. No downloads."""
+    import torch
+    import psutil
+    for name in ('numpy','requests','psutil','safetensors','rich','einops','transformers','huggingface_hub'):
+        if not importlib.util.find_spec(name):
+            sys.exit('missing '+name)
+    if target in ('cpu','mps'):
+        if target=='mps' and not torch.backends.mps.is_available():
+            sys.exit('MPS unavailable')
+        if psutil.virtual_memory().available < 20*2**30:
+            sys.exit('Allow at least 20 GiB of free system memory')
+        memory = psutil.virtual_memory().total//2**20
+        identity = [target, platform.machine(), platform.system(), sys.prefix,
+                    torch.__version__, os.cpu_count(), memory]
+        key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+        backend = target.upper()
+    else:
+        if not torch.cuda.is_available() or not (torch.version.cuda or torch.version.hip):
+            sys.exit('CUDA or ROCm unavailable')
+        backend = 'ROCM' if torch.version.hip else 'CUDA'
+        if target=='auto' and torch.cuda.is_bf16_supported(including_emulation=False):
+            return main('existing','')
+        from bitsandbytes.optim import AdamW8bit
+        try:
+            key, memory = device_key(torch,False,'fp32')
+        except (RuntimeError, OSError, AttributeError):
+            key, memory = '-', torch.cuda.get_device_properties(0).total_memory//2**20
+    print('SENECA_BACKEND',backend)
+    print('SENECA_DEVICE',key,memory)
+    print('Async |',backend,'Torch FP32 | PyTorch',torch.__version__)
+    return 43
+
+
 def main(mode, key):
+    if mode=='async':
+        return async_device(key)
     need = [name for name in ('numpy','torch','bitsandbytes','psutil','requests','safetensors',
                              'rich','einops','transformers','huggingface_hub')
             if importlib.util.find_spec(name) is None]

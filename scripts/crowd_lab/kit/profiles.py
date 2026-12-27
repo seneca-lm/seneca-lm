@@ -4,16 +4,24 @@ from pathlib import Path
 
 PROBES = ('torch-matched','fla-matched','torch-production','fla-tuned','torch-tuned','fla-lean','torch-lean')
 TRIAL = 16
+FP32 = ('torch-fp32', 'torch-mps', 'torch-cpu')
+ASYNC_PROFILES = tuple(k for k in PROBES if k != 'torch-production') + FP32
+
 COMPARE = 32  # Local only. One warm-up and three timed optimizer windows.
 ROUNDS = 3
 CONTROL_COUNT = 151441
 LAB = dict(version=4, probes=TRIAL, controls=CONTROL_COUNT, exchanges=ROUNDS,
            steps_per_exchange=8, blocks=72, half_steps=32, profile='4.49-fixed-v1')
 
+def precision(case):
+    return 'fp32' if case in FP32 or case == 'torch-production' else 'bf16'
+
 def settings(case, budget, total, gpu, backend, *, legacy=False):
     kernel, variant = case.split('-')
     small = total < 15 or budget < 13.13
-    if variant == 'production' or (variant == 'tuned' and not legacy):
+    if variant in ('cpu', 'mps'):
+        return dict(serial=True,compile=False,ckpt=28,chunk=128)
+    if variant in ('production', 'fp32') or (variant == 'tuned' and not legacy):
         # The pinned production planner makes its own placement and compile decisions.
         return dict(serial=False,compile=True,ckpt=None,chunk=None)
     if variant == 'lean':

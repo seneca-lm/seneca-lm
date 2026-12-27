@@ -146,7 +146,7 @@ def async_status(name, **d):
         else:
             print(f"Block {d['steps']+1}/{d['total']} | {d['case']}",flush=True)
             if d.get('eta'):
-                print(f"Estimated GPU time left this session: ~{(d['eta']+59)//60} min (excludes transfers).",flush=True)
+                print(f"Estimated compute time left this session ~{(d['eta']+59)//60} min (excludes transfers).",flush=True)
     elif name=='verification':
         if 'matched' in d or 'disputed' in d:
             print(f"Peer reviews | {d.get('matched',0)} matched, {d.get('disputed',0)} referred to the Lab.")
@@ -189,7 +189,7 @@ def async_status(name, **d):
         print('Checking model files and downloading verified updates as needed...',flush=True)
 
 
-def async_test(receipt, *, peer=False):
+def async_test(receipt, *, peer=False, target='auto'):
     import desktop
     import async_run
     repeat=False
@@ -200,13 +200,17 @@ def async_test(receipt, *, peer=False):
         from full_client import available
         if peer:
             available(peer=True)
-            print('Peer checks | Share CUDA or ROCm, VRAM tier and BF16 profile with SENECA.')
+            print('Peer checks | Share backend, memory tier and BF16 or FP32 profile with SENECA.')
             print('Each block can train or independently check a previous block. Only one update counts.')
             print('Checks use the same starting weights and sample. Your upload stays private until accepted.')
         else:
             available()
         print('SENECA Async | 3 x 40 microsteps. Close CrowdGPT first.')
-        print('Send your BF16 profile and three compressed updates to SENECA for GPU verification.')
+        print('Device',target,'| Auto uses native GPU BF16 when available, otherwise GPU Torch FP32.')
+        print('FP32 is experimental. Allow up to 3 hours per block on slow devices.')
+        if target=='cpu':
+            print('CPU training uses system RAM and can be very slow. No GPU work.')
+        print('Send your training profile and three compressed updates to SENECA for independent verification.')
         print('Participants can download accepted updates and derived checkpoints. No public GPU listing.')
         print('Verified files may download from a private Hugging Face mirror. Local cache up to 4 GiB.')
         print('Allow 14 GiB free after setup, up to 2.1 GB initial download, then up to 11.3 GB')
@@ -217,7 +221,8 @@ def async_test(receipt, *, peer=False):
         if choice not in ('y','yes','repeat'):
             return
         repeat=choice=='repeat'
-        print('[Q]     Quick     Use a saved profile or run one 16-microstep check.')
+        print('FP32 uses one Torch profile and skips local comparisons in all modes.')
+        print('[Q]     Quick     Reuse a profile or time compatible kernels, 16 steps each.')
         print('[D]     Direct    Skip all benchmarks and start the first block.')
         print('[O]     Optimize  Compare profiles and run up to 3 extra local memory tests')
         print('                  of 32 microsteps each (up to 30 minutes each).')
@@ -231,7 +236,7 @@ def async_test(receipt, *, peer=False):
                 mode=modes[answer]
                 break
     desktop.execute(sys.modules[__name__],mode,None,lambda:None,async_status,repeat=repeat,
-                    **({'peer':True} if peer else {}))
+                    target=None if receipt else target, peer=peer)
     if not receipt:
         print('Check the latest receipt with ASYNC-RESULTS.cmd or bash start.sh --async-results.')
 
@@ -274,8 +279,11 @@ def main():
         import desktop
         desktop.main(sys.modules[__name__], sys.argv[2:])
         return
-    if sys.argv[1:]==['--async-peer']:
-        async_test(False,peer=True)
+    if len(sys.argv)==2 and sys.argv[1] in ('--async-peer','--async-peer-fp32','--async-peer-cpu',
+                                              '--async-fp32','--async-cpu'):
+        option=sys.argv[1]
+        target=option.split('-')[-1] if option.endswith(('-fp32','-cpu')) else 'auto'
+        async_test(False,peer='-peer' in option,target=target)
         return
     if sys.argv[1:] in (['--async'],['--async-results']):
         async_test(sys.argv[1]=='--async-results')
@@ -330,7 +338,7 @@ def main():
     repeat=sys.argv[1:]==['--repeat']
     if sys.argv[1:] and not repeat:
         raise RuntimeError('Use --spk3-check, --tune, --live-compare, --async, --async-results, --compare, --send-comparison, --repeat, --setup, --check, --results or no arguments.')
-    print('SENECA  |  Crowd-v1.7  |  GPU study   |   Beta 4.14\n')
+    print('SENECA  |  Crowd-v1.7  |  GPU study   |   Beta 4.15\n')
     print('For a local memory test use TUNE.cmd or bash start.sh --tune.')
     print('Compare clients 4.49 and 4.60 locally with LIVE-COMPARE.cmd or bash start.sh --live-compare.')
     print('For the longer asynchronous run, use ASYNC.cmd or bash start.sh --async.')

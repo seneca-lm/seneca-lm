@@ -1,4 +1,4 @@
-# SENECA Lab beta 4.14
+# SENECA Lab beta 4.15
 
 Compare Crowd-v1.7 GPU settings, train a test model or check another participant's work. The Lab is separate from community training.
 
@@ -6,11 +6,25 @@ Compare Crowd-v1.7 GPU settings, train a test model or check another participant
 
 Use **ASYNC-PEER.cmd** on Windows or `bash start.sh --async-peer` on Linux and WSL. In a client with the companion update, choose **SENECA Lab → Async → Peer cross-checks**. The desktop skips benchmarks in this mode. This choice applies to one launch.
 
-Each session has three blocks of 40 microsteps. Your GPU either trains a new block or recomputes an earlier block from the same weights and sample. The server sees your BF16 profile, CUDA or ROCm, a VRAM tier and the compressed result. Device identifiers stay local. The reviewer never receives the original pending update. Only the producer's verified update can enter the test model.
+### Choose a device for Async
+
+* **GPU Auto** uses native BF16 on CUDA or ROCm when available. GPUs without native BF16 use Torch FP32. On macOS, Auto checks the Apple Metal backend (MPS) for FP32. CPU work always requires an explicit choice.
+* **Force FP32 on GPU** with `ASYNC-PEER-FP32.cmd` or `bash start.sh --async-peer-fp32` on CUDA or ROCm. This needs a working GPU PyTorch environment with bitsandbytes. On macOS, use `bash start.sh --async-peer` for Metal.
+* **CPU only** with `ASYNC-PEER-CPU.cmd` or `bash start.sh --async-peer-cpu`. The process hides CUDA and ROCm devices. CPU and MPS need at least 20 GiB of free system memory at startup and a compatible PyTorch environment. They use Torch FP32 with FP32 Adam states. If needed, activate a fresh Python 3.11 or 3.12 virtual environment and install `torch numpy requests psutil safetensors rich einops transformers huggingface-hub` with pip. For regular Async with dedicated verification, use `--async-cpu` or `--async-fp32` instead.
+* FP32 is experimental and can be much slower. Block timeouts adapt to measured progress up to one hour for BF16 and three hours for FP32. Plan for extra transfer time. FP32 uses a single profile and skips local comparisons. Speed and the fixed 600-step test still require a BF16 GPU.
+* In CrowdGPT, **Peer cross-checks** skips the benchmark and volunteers for verification. The FP32 and CPU options above require the standalone package while the integrated client offers BF16 only.
+
+Each session has three blocks of 40 microsteps. Your device either trains a new block or recomputes an earlier block from the same weights and sample. The server sees your precision and profile, backend, memory tier and the compressed result. Device identifiers stay local. The reviewer never receives the original pending update. Only the producer's verified update can enter the test model.
 
 **Peer matched** means the two results passed all five checks. **Sent to Lab for review** means the independent verifier will decide. If a volunteer drops out, the server can reassign the check. A solo run also works. Regular Async keeps the dedicated verifier.
 
 To resume a paused block, select the same mode and GPU profile again. Peer checks and regular Async keep separate sessions. **ASYNC-RESULTS.cmd** or `bash start.sh --async-results` shows the last session you started or resumed. When peer checks are unavailable, you can still start regular Async.
+
+### Verifier settings for operators
+
+`SENECA_LAB_PEER_CHECKS=1` enables voluntary reviews on the long pilot. With `SENECA_LAB_MIXED_PRECISION=1` reviewers may use another precision. The default keeps pairs within the same precision. In either mode, reviewers must be independent and differ in backend, profile or memory tier. A disagreement leaves the producer's packet pending for the dedicated verifier. FP32 work is replayed with ROCm Torch FP32. All five acceptance tests use the same thresholds as before.
+
+The private SQLite view `lab_peer_rates` in the long pilot database reports results for each pair of backends, profiles, memory tiers and precisions. Run `SELECT * FROM lab_peer_rates` on a read-only connection. The match rate covers completed comparisons only. Incomplete and pending reviews have separate counts. The view reports initial peer agreement, even when a trusted replay later accepts an update.
 
 ## Attention on NVIDIA GPUs
 
@@ -22,17 +36,17 @@ cuDNN can change speed and rounding. The reference checks and upload rules stay 
 
 ## Faster Async downloads
 
-Extract 4.14 into a new folder. Run `ASYNC.cmd` on Windows or `bash start.sh --async` on Linux or WSL. Verified snapshots and model updates can come from a private Hugging Face mirror. The launcher uses a temporary link for each file. You do not need a Hugging Face account. Your participation code stays with SENECA. If a link is missing, expired or returns bad data, the launcher retries through SENECA.
+Extract 4.15 into a new folder. Run `ASYNC.cmd` on Windows or `bash start.sh --async` on Linux or WSL. Verified snapshots and model updates can come from a private Hugging Face mirror. The launcher uses a temporary link for each file. You do not need a Hugging Face account. Your participation code stays with SENECA. If a link is missing, expired or returns bad data, the launcher retries through SENECA.
 
 Up to four 4 MiB ranges download at once. The launcher checks the whole file against the coordinator's SHA-256 before training. It rechecks cached files before reuse across sessions. The cache keeps up to 4 GiB under `async-cache-v3` beside the Async session directory. You can delete this cache with the Lab closed. Existing receipts and benchmark results are separate.
 
 ## Async update fix in 4.11
 
-Extract Beta 4.14 into a fresh folder and start Async again. Verified downloads and saved receipts are reused. For constant data the 40-step encoder now clears unused quantisation entries that could make a valid update fail the local packet check. Every value used by the decoder and all validation limits stay the same. If an actual finite centroid exceeds the limit, the Lab discards the packet. It retries the same 40 steps once with FP32 Adam state in system RAM when about 12 GiB of RAM is free. This can add a few minutes. The retry must pass the same checks before upload. If encoding still fails, keep the block’s run.log for diagnosis. Your saved GPU profile is preserved.
+Extract Beta 4.15 into a fresh folder and start Async again. Verified downloads and saved receipts are reused. For constant data the 40-step encoder now clears unused quantisation entries that could make a valid update fail the local packet check. Every value used by the decoder and all validation limits stay the same. If an actual finite centroid exceeds the limit, the Lab discards the packet. It retries the same 40 steps once with FP32 Adam state in system RAM when about 12 GiB of RAM is free. This can add a few minutes. The retry must pass the same checks before upload. If encoding still fails, keep the block’s run.log for diagnosis. Your saved GPU profile is preserved.
 
 ## Trainer and private update check
 
-Beta 4.14 uses the CrowdGPT 4.60 trainer. Tuned BF16 profiles let the trainer choose where layers run, which activations to checkpoint and how many tokens to process at once for loss. The matched comparison and low-memory fallback keep their own settings. The original eight-step control exchange still runs on 4.49. The 40-step Async pilot uses 4.60.
+Beta 4.15 uses the CrowdGPT 4.60 trainer. Tuned BF16 profiles let the trainer choose where layers run, which activations to checkpoint and how many tokens to process at once for loss. The matched comparison and low-memory fallback keep their own settings. The original eight-step control exchange still runs on 4.49. The 40-step Async pilot uses 4.60.
 
 The launcher reuses verified weights and data. A fresh benchmark has its own results folder, so a saved 4.49 measurement cannot stand in for a 4.60 measurement. Existing Async receipts remain available.
 
@@ -69,23 +83,23 @@ Check results update during the run. Pending means the verifier has yet to decid
 
 Enter selects the last startup mode you chose on this installation, initially Quick. Each run asks again for upload and repeat permission.
 
-* **Quick (Q)** reuses a saved BF16 profile. If none matches, one local 16-microstep check runs first.
+* **Quick (Q)** reuses a saved BF16 profile. If none matches, the standalone launcher measures 16 microsteps per compatible BF16 kernel and selects a successful profile.
 * **Direct (D)** skips every benchmark, even on the first run. It uses a matching saved profile or a BF16 default based on available acceleration and GPU memory. The first 40-microstep block is real work. If it fails, try Optimize.
 * **Optimize (O)** compares BF16 profiles and, if another plan fits, runs up to three extra local tests of 32 microsteps each (up to 30 minutes per test). These local probes count towards the app's time allowance and never produce uploads.
 
-All three modes check dependencies, verify the input files and require native BF16. On a matching setup, Quick and Direct can reuse a successful local profile from Speed, a fresh study calibration or Async. A new GPU, runtime, package version or VRAM cap can require a new check. The local cache contains a hash and an allowed BF16 profile name. The raw device ID, model updates and temporary memory plans stay out of it. If the device cannot be identified, reuse is disabled.
+All three modes check dependencies and verify the input files. On a matching setup, Quick and Direct can reuse a successful local profile from Speed, a fresh study calibration or Async. A new GPU, runtime, package version or VRAM cap can require a new check. The local cache contains a hash and an allowed BF16 profile name. The raw device ID, model updates and temporary memory plans stay out of it. If the device cannot be identified, reuse is disabled.
 
 With Optimize the blocks share the winning settings until the launcher exits. A placement failure starts that block over in a fresh process with the original profile, identical starting weights and input order. Later blocks keep that profile. Resuming an interrupted assignment keeps saved packets and drops the device-specific optimization. Stopping or reaching the time limit does not trigger a retry.
 
-The verifier repeats each 40-microstep block independently with its own memory plan. The server still checks the full SPK3 and Q4 update. The request format and acceptance thresholds are unchanged. Only the original profile and update go to SENECA. Device matching keys and probe diagnostics stay local.
+A volunteer or the dedicated verifier repeats each 40-microstep block independently with its own memory plan. The server still checks the full SPK3 and Q4 update. The request format and acceptance thresholds are unchanged. Only the original profile and update go to SENECA. Device matching keys and probe diagnostics stay local.
 
-During 40-microstep blocks the worker keeps Adam moments for all SPK3 control tensors in FP32. On the R9700 with ROCm, tuned FLA and at least 28.8 GiB of usable training memory, it also uses FP32 moments for the larger base model tensors to prevent unstable updates. Training stays in BF16. The same SPK3 limits apply to all participants. This policy only affects the 40-step pilot.
+During 40-microstep blocks the worker keeps Adam moments for all SPK3 control tensors in FP32. On the R9700 with ROCm, tuned FLA and at least 28.8 GiB of usable training memory, it also uses FP32 moments for the larger base model tensors to prevent unstable updates. This R9700 optimization keeps training in BF16. The same SPK3 limits apply to all participants. This policy only affects the 40-step pilot.
 
 Extract the ZIP and use **ASYNC.cmd** on Windows or `bash start.sh --async` on Linux or WSL2. Confirm sharing to join. Use **ASYNC-RESULTS.cmd** or `bash start.sh --async-results` to check the latest receipt. Reopen Async to resume an interrupted block. After three uploads, starting again requests a new ticket subject to the daily limit.
 
 One ticket runs three blocks of 40 microsteps (five optimizer steps each). The group targets 102 verified updates over at most 28 days, with up to 204 assignments. The fixed 600-microstep benchmark corpus is reused in a deterministic order after the first 16 calibration microsteps. The test measures asynchronous verification on repeated data. Each accepted update is weighted by 32 / (32 + lag). The verifier checks the original SPK3 and Q4 values before weighting.
 
-Allow 14 GiB free after dependency setup. Up to 2.1 GB for model and data, 340 MB uploaded and up to 11.3 GB of history downloaded across three blocks, excluding retries. Enrolled participants can retrieve verified updates and derived BF16 snapshots. The selected BF16 profile goes to SENECA. No public GPU listing. The older eight-microstep batches stay separate. START still runs the original study.
+Allow 14 GiB free after dependency setup. Up to 2.1 GB for model and data, 340 MB uploaded and up to 11.3 GB of history downloaded across three blocks, excluding retries. Enrolled participants can retrieve verified updates and derived BF16 snapshots. The selected BF16 or FP32 profile goes to SENECA. No public GPU listing. The older eight-microstep batches stay separate. START still runs the original study.
 
 ## Compare Triton and FLA on one GPU
 
@@ -105,13 +119,13 @@ The report stays local by default. After reading it, type **SEND** to contribute
 
 To repeat a completed study on the same PC, open the extracted folder in a terminal and use `.\START.cmd --repeat` on Windows or `bash start.sh --repeat` on Linux or WSL2. This keeps the original receipt and model cache, recalibrates the GPU, and asks for fresh participation and publication consent. An interrupted repeat resumes with the same command. If the original is unfinished, it resumes first. Enrollment limits still apply.
 
-1. Close CrowdGPT and games. Download **SENECA-Lab.zip** from the [release](https://github.com/seneca-lm/seneca-lm/releases/tag/lab-v1.0.0-beta.4.14) and extract it to a new folder. [Terminal instructions](https://seneca-lm.net/#install) are also available.
+1. Close CrowdGPT and games. Download **SENECA-Lab.zip** from the [release](https://github.com/seneca-lm/seneca-lm/releases/tag/lab-v1.0.0-beta.4.15) and extract it to a new folder. [Terminal instructions](https://seneca-lm.net/#install) are also available.
 2. On Windows, double-click **START.cmd**. On Linux or WSL2, run `bash start.sh` from the extracted folder.
 3. Read the notice and press **Y** to participate. In the separate publication prompt, press Enter to keep results private or type **PUBLIC** to list your summary after both reference checks pass. The launcher checks FLA and Triton automatically before GPU work. If it offers a separate install, press **Y** to install or **Enter** to keep using Torch. Without a usable Torch environment, Enter exits before registration. Leave the console open until the receipt appears.
 
-You need a native BF16 GPU and a compatible driver. Allow 6 GiB free for the test with an existing GPU PyTorch environment such as CrowdGPT Full. SENECA checks for bitsandbytes AdamW8bit, fla-core 0.6.2 and Triton 3.3.0 or later (3.7.1 on Blackwell). It checks the Gated DeltaNet import and prefers a compatible installation even when it finds Torch alone first. If setup is unavailable or fails, a working Torch environment can still run the study. The short benchmarks measure which kernel works best.
+For the reference benchmark you need a native BF16 GPU and a compatible driver. Allow 6 GiB free for the test with an existing GPU PyTorch environment such as CrowdGPT Full. SENECA checks for bitsandbytes AdamW8bit, fla-core 0.6.2 and Triton 3.3.0 or later (3.7.1 on Blackwell). It checks the Gated DeltaNet import and prefers a compatible installation even when it finds Torch alone first. If setup is unavailable or fails, a working Torch environment can still run the study. The short benchmarks measure which kernel works best.
 
-Beta 4.14 reuses verified model files. Finish older benchmarks with their original launcher to keep both stages on the same trainer. Existing Async receipts remain available. Press Ctrl+C to stop. Use `START.cmd --results` or `bash start.sh --results` to see saved results offline. The `--check` option verifies packaged files without network or GPU work.
+Beta 4.15 reuses verified model files. Finish older benchmarks with their original launcher to keep both stages on the same trainer. Existing Async receipts remain available. Press Ctrl+C to stop. Use `START.cmd --results` or `bash start.sh --results` to see saved results offline. The `--check` option verifies packaged files without network or GPU work.
 
 ## Optional CrowdGPT desktop entry
 

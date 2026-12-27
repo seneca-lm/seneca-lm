@@ -90,7 +90,10 @@ class FullReplay:
 def check_result(result, job, index):
     """Keep the failure stage after the temporary GPU directory is removed."""
     status = result.get('status')
-    if status == 'ok' and result.get('backend') == 'ROCM':
+    if (status == 'ok' and result.get('backend') == 'ROCM'
+            and (job.get('case') not in ('torch-cpu','torch-mps','torch-fp32')
+                 or (result.get('precision')=='fp32' and result.get('kernel')=='torch'
+                     and result.get('steps')==job['steps']))):
         return
     phase = result.get('phase')
     if phase not in ('startup', 'model', 'compile', 'optimizer', 'forward_backward',
@@ -111,6 +114,8 @@ def check_result(result, job, index):
 def replay_env(job, index):
     from seneca.full_wire import LONG
     env = dict(HIP_VISIBLE_DEVICES=str(index), CUDA_VISIBLE_DEVICES=str(index))
+    if job.get('steps') == LONG['steps'] and job['case'] in ('torch-fp32','torch-mps','torch-cpu'):
+        env['SENECA_DESKTOP_CAP'] = '24'
     if job.get('steps') == LONG['steps'] and job['case'] == 'fla-tuned':
         # On the R9700 the large eager plan can exceed the centroid bound
         # after 40 steps. Start with the 256-token loss tiles. Only a
@@ -280,7 +285,10 @@ def main():
 
     def compute(job,index,path,check):
         case = job['case']
-        if case not in lab_async.PROBES or case=='torch-production':
+        if expanded and job.get('steps')==full_wire.LONG['steps'] and case in ('torch-cpu','torch-mps','torch-fp32'):
+            # Trusted ROCm replay uses the same precision and the Torch implementation.
+            case = 'torch-fp32'
+        elif case not in lab_async.PROBES or case=='torch-production':
             raise ValueError('Invalid test profile')
         relay = FullReplay(store,job) if args.full else Replay(job)
         with tempfile.TemporaryDirectory(dir=args.cache) as temp:

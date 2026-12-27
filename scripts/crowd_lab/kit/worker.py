@@ -8,7 +8,7 @@ from sketch import measure
 from study import hardware
 from live_view import publish as send_frame, rate
 from lab_attention import Attention
-from profiles import PROBES, TRIAL, COMPARE, settings
+from profiles import PROBES, TRIAL, COMPARE, settings, FP32, precision
 
 progress = dict(phase='startup',steps=0)
 plan = {}
@@ -17,11 +17,27 @@ dispatch = Attention()
 def publish(*args):
     send_frame(*args, **dispatch.fields())
 
+def reserved_bytes(torch):
+    if plan['backend']=='CPU':
+        import psutil
+        return psutil.Process().memory_info().rss
+    if plan['backend']=='MPS':
+        return torch.mps.driver_allocated_memory()
+    return torch.cuda.memory_reserved()
+
+
+def synchronize(torch, device):
+    if device.type=='cuda':
+        torch.cuda.synchronize()
+    elif device.type=='mps':
+        torch.mps.synchronize()
+
+
 def snapshot(out):
     if not plan:
         return
     import torch
-    publish(progress['phase'], progress['steps'], torch.cuda.memory_reserved()/2**30)
+    publish(progress['phase'], progress['steps'], reserved_bytes(torch)/2**30)
     save_progress(out)
 
 def save_progress(out):
@@ -71,13 +87,23 @@ def device_check(props, backend):
 def run(case,cache,out,n):
     import torch
     import numpy as np
-    if not torch.cuda.is_available():
-        return dict(status='no_gpu')
-    backend = 'ROCM' if torch.version.hip else 'CUDA'
-    name = torch.cuda.get_device_name(0).lower()
-    if torch.cuda.device_count()!=1:
-        return dict(status='unexpected_gpu')
-    d = torch.device('cuda',0)
+    portable = case in ('torch-cpu','torch-mps')
+    if portable:
+        import psutil
+        backend = 'CPU' if case=='torch-cpu' else 'MPS'
+        if backend=='MPS' and not torch.backends.mps.is_available():
+            return dict(status='no_gpu')
+        if psutil.virtual_memory().available < 20*2**30:
+            return dict(status='low_budget')
+        d = torch.device(backend.lower())
+    else:
+        if not torch.cuda.is_available():
+            return dict(status='no_gpu')
+        backend = 'ROCM' if torch.version.hip else 'CUDA'
+        name = torch.cuda.get_device_name(0).lower()
+        if torch.cuda.device_count()!=1:
+            return dict(status='unexpected_gpu')
+        d = torch.device('cuda',0)
     experiment=out/'tuning.json'
     spec=json.loads(experiment.read_text('ascii')) if experiment.exists() else None
     optimizing=spec is not None and spec['mode']=='candidate'
@@ -89,18 +115,18 @@ def run(case,cache,out,n):
             return dict(status='identity_unavailable')
         if n!=COMPARE and pair!=os.environ.get('SENECA_EXPECT_PAIR'):
             return dict(status='failed')
-    bf = case!='torch-production'
-    if not bf:
+    bf = precision(case)=='bf16'
+    if not bf and not portable:
         torch.backends.cuda.matmul.allow_tf32=False
         torch.backends.cudnn.allow_tf32=False
     kind = 'auto'
     dtype = torch.bfloat16 if bf else None
     if bf and not torch.cuda.is_bf16_supported():
         return dict(status='no_bf16')
-    total=torch.cuda.get_device_properties(0).total_memory/2**30
-    gpu=hardware(name,backend)
+    total=(psutil.virtual_memory().total if portable else torch.cuda.get_device_properties(0).total_memory)/2**30
+    gpu=backend if portable else hardware(name,backend)
     plan.update(run=RUN,n=n,capacity_mib=int(total*1024),budget_mib=0,peak_mib=0,
-                gpu=gpu,platform='Windows' if os.name=='nt' else 'Linux',backend=backend,
+                gpu=gpu,platform='macOS' if sys.platform=='darwin' else 'Windows' if os.name=='nt' else 'Linux',backend=backend,
                 kernel=kind,serial=False,resident=0,ckpt=0,chunk=0)
     snapshot(out)
     import client as c
@@ -108,24 +134,31 @@ def run(case,cache,out,n):
     if c.CLIENT_VERSION != ('4.49' if legacy else '4.60'):
         raise ValueError('Unexpected trainer version')
     from crowdgpt.client.transfer import delta_codec,delta_encode,spk3,weights
-    kind = 'fla' if version('fla-core')=='0.6.2' and c.crowd_v17._v17_fla_compatible_for_device(d) else 'torch'
+    kind = 'fla' if bf and version('fla-core')=='0.6.2' and c.crowd_v17._v17_fla_compatible_for_device(d) else 'torch'
     if case!='auto-bf16':
         if case.startswith('fla-') and kind!='fla':
             return dict(status='dependency' if n in STEPS else 'unavailable')
         kind=case.split('-')[0]
     c.device_state.train_backend = backend
     c.device_state.train_device = d
-    cap = c.vram_budget.install_hard_vram_cap(d)
+    cap = (psutil.virtual_memory().available/2**30 - 2 if backend=='CPU'
+           else c.vram_budget.install_hard_vram_cap(d))
     if not cap:
         return dict(status='low_budget')
-    c.vram_budget.auto_detect_vram_budget()
-    budget=min(c.device_state.memory_config['ram_gb'],cap)
+    if backend=='CPU':
+        budget=cap
+    else:
+        c.vram_budget.auto_detect_vram_budget()
+        budget=min(c.device_state.memory_config['ram_gb'],cap)
     if 'SENECA_DESKTOP_CAP' in os.environ:
         limit = float(os.environ['SENECA_DESKTOP_CAP'])
         if not math.isfinite(limit) or limit <= 0:
             raise ValueError('Bad VRAM limit')
         budget = min(budget, limit)
-        torch.cuda.set_per_process_memory_fraction(min(cap,limit,total)/total, d)
+        if backend=='MPS':
+            torch.mps.set_per_process_memory_fraction(budget/cap)
+        elif not portable:
+            torch.cuda.set_per_process_memory_fraction(min(cap,limit,total)/total, d)
         c.vram_budget.apply_vram_override(budget)
     c.device_state.memory_config['ram_gb']=budget
     # 4.60 plans the tuned workload. Keep fixed plans for a controlled
@@ -144,7 +177,8 @@ def run(case,cache,out,n):
     if case.endswith('-lean'):
         c.device_state.memory_config['ram_gb']=budget*0.78
     plan.update(kernel=kind,budget_mib=int(budget*1024),serial=policy['serial'])
-    print(f"GPU {gpu}, usable {budget:.2f} GiB, {'BF16' if bf else 'FP32'}, DeltaNet {kind}",flush=True)
+    device_name = backend if portable else f'GPU {gpu}'
+    print(f"{device_name}, usable {budget:.2f} GiB, {'BF16' if bf else 'FP32'}, DeltaNet {kind}",flush=True)
     delta_codec._SERVER_CODEC.update(codec='sparse',frac=0.0625,engram_codec='q4')
     torch.manual_seed(7)
     exchange=(out/'base.bin').exists()
@@ -171,11 +205,11 @@ def run(case,cache,out,n):
             num_oom += 1
             progress.setdefault('first_oom',progress['phase'])
         print(m,flush=True)
-    opt = 'adamw8bit'
-    forced = c.placement._cohort_predegrade(2,c.batch_sizing.recommend_batch_size_v17(4096,force_mode=opt))
+    opt = 'adamw32' if portable else 'adamw8bit'
+    forced = portable or c.placement._cohort_predegrade(2,c.batch_sizing.recommend_batch_size_v17(4096,force_mode=opt))
     forced = forced or policy['serial']
     width = 2 if bf else 4
-    offload = c.offload_plan.decide(backend,d,opt,2,4096,width,emit)
+    offload = not portable and c.offload_plan.decide(backend,d,opt,2,4096,width,emit)
     if forced and offload and not policy['serial'] and not legacy and mode!='live':
         estimate=c.batch_sizing.recommend_batch_size_v17(4096,force_mode=opt,offload=True)
         forced=c.placement._cohort_predegrade(2,estimate)
@@ -186,8 +220,8 @@ def run(case,cache,out,n):
     progress['phase'] = 'model'
     snapshot(out)
     model = c.crowd_v17.CrowdV17(backend,d,deltanet_kernel=kind,bs=2,sl=4096,
-                gpu_layers=0 if optimizing else None,
-                u8_override=True,act_bytes_override=width,force_head_cpu=forced,optim_offload=offload)
+                gpu_layers=0 if optimizing or backend=='CPU' else None,
+                u8_override=not portable,act_bytes_override=width,force_head_cpu=forced,optim_offload=offload)
     if optimizing:
         from placement_test import place
         place(model,spec)
@@ -213,12 +247,12 @@ def run(case,cache,out,n):
         controls=exchange_gpu.load_controls(out,model,spk3)
     model.train()
     serial = bool(getattr(model,'serial_cohort_rows',False))
-    torch.cuda.synchronize()
+    synchronize(torch,d)
     start = time.monotonic()
     progress['phase'] = 'compile'
     snapshot(out)
     compiled = policy['compile'] and bool(c.compiling._apply_block_compile(model,1 if serial else 2,4096,(bf,dtype),emit))
-    torch.cuda.synchronize()
+    synchronize(torch,d)
     compile_s = time.monotonic()-start
     progress['phase'] = 'optimizer'
     snapshot(out)
@@ -233,7 +267,7 @@ def run(case,cache,out,n):
         opt='adamw32'
         print('Async | Retrying with FP32 Adam state in system RAM.',flush=True)
     ob,oe = c.adamw._build_optimizers(model,lr=1e-4,force_mode=opt,force_lr=True)
-    if not precise and not any('8bit' in type(o).__name__ for o in ob.opts):
+    if not portable and not precise and not any('8bit' in type(o).__name__ for o in ob.opts):
         return dict(status='needs_adam8')
     if pilot and not precise:
         full_gpu.protect_controls(ob.opts, n, spk3.MAX_CONTROL_SIZE,
@@ -258,8 +292,9 @@ def run(case,cache,out,n):
         prefix = []
         if monitor and w==1:
             monitor.start()
-        torch.cuda.synchronize()
-        torch.cuda.reset_peak_memory_stats()
+        synchronize(torch,d)
+        if not portable:
+            torch.cuda.reset_peak_memory_stats()
         start = time.monotonic()
         for seq in batches[w*8:w*8+8]:
             progress['phase'] = 'forward_backward'
@@ -282,15 +317,19 @@ def run(case,cache,out,n):
             del loss
             print('Microstep',len(ce),'/',n,'  CE',round(ce[-1],5),flush=True)
             if len(ce)%8:
-                publish('training',len(ce),torch.cuda.memory_reserved()/2**30,
+                publish('training',len(ce),reserved_bytes(torch)/2**30,
                         rate(len(ce),times,time.monotonic()-start),ce[-1])
         progress['phase'] = 'optimizer'
         if not guard.step(model,ob,oe,emit) or guard.skipped or guard.applied != w+1:
             return dict(status='grad_error')
-        torch.cuda.synchronize()
+        synchronize(torch,d)
         times.append(time.monotonic()-start)
-        alloc.append(torch.cuda.max_memory_allocated()/2**20)
-        reserved.append(torch.cuda.max_memory_reserved()/2**20)
+        if portable:
+            reserved.append(reserved_bytes(torch)/2**20)
+            alloc.append(reserved[-1])
+        else:
+            alloc.append(torch.cuda.max_memory_allocated()/2**20)
+            reserved.append(torch.cuda.max_memory_reserved()/2**20)
         plan['peak_mib']=max(plan['peak_mib'],int(reserved[-1]))
         if any(abs(float(p['lr'])-1e-4*min(w+1,warmup)/warmup)>1e-10 for o in ob.opts for p in o.param_groups):
             raise ValueError('LR mismatch')
@@ -301,7 +340,7 @@ def run(case,cache,out,n):
         if num_oom:
             return dict(status='oom')
         print('Window',w+1,round(65536/times[-1]),'tok/s',flush=True)
-        publish('training',len(ce),torch.cuda.memory_reserved()/2**30,rate(len(ce),times),ce[-1])
+        publish('training',len(ce),reserved_bytes(torch)/2**30,rate(len(ce),times),ce[-1])
     if not all(map(math.isfinite,ce+objective)):
         return dict(status='grad_error')
     if n in (TRIAL,COMPARE) or exchange or pilot:
@@ -364,7 +403,7 @@ def run(case,cache,out,n):
         shutil.move(path,out/'local.gz')
     finally:
         Path(path).unlink(missing_ok=True)
-    return dict(status='ok',gpu=gpu,platform='Windows' if os.name=='nt' else 'Linux',backend=backend,torch=version('torch'),bits=version('bitsandbytes'),
+    return dict(status='ok',gpu=gpu,platform='macOS' if sys.platform=='darwin' else 'Windows' if os.name=='nt' else 'Linux',backend=backend,torch=version('torch'),bits=version('bitsandbytes'),
         execution=dict(capacity_mib=plan['capacity_mib'],budget_mib=plan['budget_mib'],chunk=ladder.loss_chunk,protocol=2),
         triton=version('triton-windows' if os.name=='nt' else
                        'triton-rocm' if backend=='ROCM' and version('triton-rocm')!='absent' else 'triton'),fla=version('fla-core'),
@@ -384,7 +423,8 @@ if __name__ == '__main__':
     if experiment.exists():
         from placement_test import validate
         validate(json.loads(experiment.read_text('ascii')),n,case,pilot=pilot)
-    if (case not in (*PROBES,'auto-bf16') or n not in (*STEPS,TRIAL,COMPARE,8,LONG['steps'])
+    if (case not in (*PROBES,*FP32,'auto-bf16') or n not in (*STEPS,TRIAL,COMPARE,8,LONG['steps'])
+            or (case in FP32 and n not in (TRIAL,LONG['steps']))
             or (n==COMPARE and ((not experiment.exists() and case not in ('fla-tuned','torch-tuned')) or not os.environ.get('SENECA_PAIR_KEY')))
             or ((n in STEPS or pilot) and case=='torch-production')
             or (n in (8,LONG['steps']))!=(pilot or controls) or (controls and (pilot or n!=8))):

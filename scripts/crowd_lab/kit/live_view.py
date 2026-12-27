@@ -45,6 +45,7 @@ def publish(phase, steps, reserved, speed=None, loss=None, **attention):
 class LiveView:
     def __init__(self, total, stream=None):
         self.total = total
+        self.memory_label = 'VRAM'
         self.stream = sys.stdout if stream is None else stream
         self.tty = self.stream.isatty()
         self.offset = 0
@@ -80,9 +81,10 @@ class LiveView:
         vram = frame.get('reserved')
         memory = f'{vram:.2f}' if vram is not None else '--'
         if self.phase in PHASES:
-            text = f'{PHASES[self.phase]}   {clock(elapsed)} elapsed'
+            label = 'Preparing CPU' if self.phase=='startup' and self.memory_label=='RAM' else PHASES[self.phase]
+            text = f'{label}   {clock(elapsed)} elapsed'
             if vram is not None and self.phase != 'encode':
-                text += f'   VRAM {memory} GiB'
+                text += f'   {self.memory_label} {memory} GiB'
             return text
         steps = frame['steps']
         speed = frame.get('speed')
@@ -98,7 +100,7 @@ class LiveView:
             eta = '~' + clock(remaining * TOKENS / speed)
         if steps >= self.total and not remaining:
             eta = 'done'
-        text = f'{steps:3}/{self.total}   {tps} tok/s   VRAM {memory} GiB   Loss {ce}   ETA {eta}'
+        text = f'{steps:3}/{self.total}   {tps} tok/s   {self.memory_label} {memory} GiB   Loss {ce}   ETA {eta}'
         if len(text) > width:
             text = f'{steps}/{self.total} {tps} t/s {memory}GiB CE {ce} ETA {eta}'
         kernel = frame.get('attention')

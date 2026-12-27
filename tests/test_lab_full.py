@@ -840,7 +840,11 @@ def test_peer_mixed_profile_preference_and_last_version(peer_lab,numeric,monkeyp
     assert lab.j.available()['version']==1 and lab.checks(a)[0]['state']=='closed'
 
 
-def test_packaged_peer_mode_uses_independent_worker(peer_lab,tmp_path,numeric,monkeypatch):
+@pytest.mark.parametrize('device,case,precision',[
+    ('ROCM','torch-lean','bf16'), ('CUDA','torch-fp32','fp32'),
+    ('MPS','torch-mps','fp32'), ('CPU','torch-cpu','fp32')])
+def test_packaged_peer_mode_uses_independent_worker(peer_lab,tmp_path,numeric,monkeypatch,device,case,precision):
+    monkeypatch.setenv('SENECA_LAB_MIXED_PRECISION','1')
     import importlib
     from pathlib import Path
     import sys
@@ -879,7 +883,8 @@ def test_packaged_peer_mode_uses_independent_worker(peer_lab,tmp_path,numeric,mo
             assert relay.assignment['history']==[]
             relay.prepare(dest)
             (dest/'packet.bin').write_bytes(numeric())
-            return dict(status='ok',backend=backend,kernel=profile.split('-')[0],precision='bf16',steps=n)
+            return dict(status='ok',backend=backend,kernel=profile.split('-')[0],
+                        precision='bf16' if network=='first' else precision,steps=n)
         root=tmp_path/network
         placement=client.AsyncPlan(root,launch,lambda:None,cache=cache,optimize=False,direct=True)
         client.submit_turn(root,ticket,0,launch,lambda:None,
@@ -888,7 +893,52 @@ def test_packaged_peer_mode_uses_independent_worker(peer_lab,tmp_path,numeric,mo
         return ticket
     a=participant('first','CUDA','fla-tuned')
     assert client.read_checks(a,count=1)['phase']=='P'
-    b=participant('second','ROCM','torch-lean')
+    b=participant('second',device,case)
     assert client.read_checks(b,count=1)['phase']=='V'
     assert client.read_checks(a,count=1)['phase']=='A'
     assert lab.j.available()['version']==1
+    with lab.j.write() as db:
+        row=db.execute('SELECT * FROM lab_peer_rates').fetchone()
+        assert (row['producer'],row['reviewer'])==('CUDA',device)
+        assert (row['producer_precision'],row['reviewer_precision'])==('bf16',precision)
+        assert row['pass_percent']==100 and row['matches']==1 and row['disputes']==0
+        assert 'actor' not in row.keys() and 'client' not in row.keys()
+
+
+def test_precision_restriction_and_same_precision_replay(peer_lab,numeric,monkeypatch):
+    lab=peer_lab
+    monkeypatch.delenv('SENECA_LAB_MIXED_PRECISION',raising=False)
+    a=lab.user('a','CPU','torch-cpu')
+    lab.assign(a)
+    lab.send(a,numeric())
+    assert lab.assign(lab.user('b','ROCM')).json()['role']=='producer'
+    b=lab.user('c','MPS','torch-mps')
+    assert lab.assign(b).json()['role']=='reviewer'
+    with lab.j.write() as db:
+        r=db.execute('SELECT * FROM lab_peer_rates').fetchone()
+        assert r['pending']==1 and r['pass_percent'] is None
+    assert lab.send(b,numeric(-1)).json()['state']=='disputed'
+    assert lab.j.available()['version']==0
+    job=api.claim(lab.j)
+    assert job['case']=='torch-cpu'
+    assert api.finish(lab.j,job,numeric())
+    with lab.j.write() as db:
+        r=db.execute('SELECT * FROM lab_peer_rates').fetchone()
+        assert r['disputes']==1 and r['pass_percent']==0 and r['matches']==0
+
+
+@pytest.mark.parametrize('device,case',[
+    ('CPU','fla-tuned'),('MPS','torch-fp32'),('CUDA','torch-mps'),
+    ('CUDA','torch-production'),('ROCM','torch-cpu'),('OTHER','torch-tuned')])
+def test_peer_refuses_invalid_device_profiles(peer_lab,device,case):
+    assert peer_lab.assign(peer_lab.user('bad',device,case)).status_code==400
+
+
+def test_replay_requires_actual_fp32_for_portable_profiles():
+    from seneca.coordinator.lab_replay_worker import check_result
+    job=dict(case='torch-mps',steps=40,block=3)
+    result=dict(status='ok',backend='ROCM',kernel='torch',precision='fp32',steps=40)
+    check_result(result,job,1)
+    for change in (dict(precision='bf16'),dict(kernel='fla'),dict(steps=16)):
+        with pytest.raises(RuntimeError):
+            check_result(dict(result,**change),job,1)

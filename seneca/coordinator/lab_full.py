@@ -16,7 +16,6 @@ from fastapi import APIRouter, HTTPException, Request, Response
 
 from seneca.full_wire import SPEC, LONG, SNAP_BYTES, BASE, LIMIT, decode
 from seneca.coordinator.lab_intake import digest
-from seneca.coordinator.lab_async import PROBES
 from seneca.coordinator.lab_replay import ATTEMPTS, LEASE
 from seneca.coordinator.lab_compare import compare
 from seneca.coordinator import lab_peers as peers
@@ -44,6 +43,8 @@ class Journal:
                 state TEXT DEFAULT 'uploading', profile TEXT, owner TEXT,
                 until REAL DEFAULT 0, attempts INTEGER DEFAULT 0, metrics TEXT,
                 UNIQUE(client,turn))""")
+            if long:
+                peers.reporting(db)
             db.execute("""CREATE TABLE IF NOT EXISTS parts(
                 id INTEGER, pos INTEGER, data BLOB, PRIMARY KEY(id,pos))""")
 
@@ -79,6 +80,9 @@ class Journal:
         with self.write() as db:
             self.check_open(db)
             info = dict(spec=self.spec, version=self.head(db))
+            if self.long:
+                info['fp32'] = list(peers.FP32)
+                info['mixed_precision'] = peers.mixed_enabled()
             if self.long and peers.enabled():
                 info['peers'] = peers.PROTOCOL
             return info
@@ -224,7 +228,8 @@ class Journal:
             return f.read(LONG['part'])
 
     def append(self, key, turn, pos, size, sha, data, profile):
-        if (profile not in PROBES or profile=='torch-production' or pos%self.spec['part'] or
+        if (not peers.valid_profile(profile) or (not self.long and profile in peers.FP32)
+                or pos%self.spec['part'] or
                 not 0 <= turn < self.spec['turns'] or not BASE < size <= LIMIT or (size-BASE)%268 or not 0 <= pos < size or
                 len(data) != min(size-pos,self.spec['part']) or not re.fullmatch('[a-f0-9]{64}',sha)):
             raise HTTPException(400, 'Bad part')

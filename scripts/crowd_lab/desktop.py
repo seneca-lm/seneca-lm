@@ -77,7 +77,7 @@ def show_checks(app, root):
         event('checks_unavailable')
 
 
-def execute(app, mode, install, check, display=None, *, repeat=False, stop=None, peer=False):
+def execute(app, mode, install, check, display=None, *, repeat=False, stop=None, peer=False, target=None):
     notify = display or event
     if mode=='pilot_peer':
         peer=True
@@ -110,15 +110,22 @@ def execute(app, mode, install, check, display=None, *, repeat=False, stop=None,
             return
         if mode == 'pilot':
             from full_client import available,study_folder
-            if peer:
-                available(peer=True)
-            else:
-                available()
+            study = available(peer=True) if peer else available()
             # Keep full updates and their enrollment separate from the reference receipt.
             root = study_folder(root,True,peer=peer)
             root.mkdir(mode=0o700, exist_ok=True)
         notify('setup')
-        exe = app.choose(app.WORK, install=install)
+        # Only the standalone launcher has consent for CPU, Metal and FP32.
+        if mode=='pilot' and target:
+            from setup_env import choose_async
+            exe = choose_async(app.WORK,target,install=install)
+            if exe:
+                from setup_env import async_profile
+                single = async_profile(exe)
+                if single and single not in (study or {}).get('fp32', []):
+                    raise Nope('This Async pilot does not accept the selected FP32 profile.')
+        else:
+            exe = app.choose(app.WORK, install=install)
         if not exe:
             notify('no_runtime')
             return
@@ -196,10 +203,13 @@ def execute(app, mode, install, check, display=None, *, repeat=False, stop=None,
                 if display is getattr(app,'async_status',None) and display is not None:
                     async_run.terminal_stop(stop)
             cache=ProfileCache(app.WORK,exe)
+            if target:
+                from setup_env import async_profile
+                cache.configure(async_profile(exe))
             if peer:
                 from setup_env import selected_backend
                 cache.peer_backend=selected_backend(exe)
-                if cache.peer_backend not in ('CUDA','ROCM') or not cache.memory_tier:
+                if cache.peer_backend not in ('CUDA','ROCM','CPU','MPS') or not cache.memory_tier:
                     raise Nope('No supported peer backend detected.')
             async_run.run(app,root,launch,check,notify,cache,startup,repeat,stop)
             return

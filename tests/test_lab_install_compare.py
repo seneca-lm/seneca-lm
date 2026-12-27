@@ -6,6 +6,7 @@ import sys
 from types import SimpleNamespace
 import sqlite3
 
+import inspect
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import pytest
@@ -141,7 +142,8 @@ def approved(lab,monkeypatch):
 
 
 def client(home,public=True):
-    app=FastAPI()
+    opts={'telemetry':{'logs':False,'metrics':False,'tracing':False}} if 'telemetry' in inspect.signature(FastAPI.__init__).parameters else {}
+    app=FastAPI(**opts)
     app.include_router(routes(Inbox(home,public=public),'test-salt'))
     return TestClient(app)
 
