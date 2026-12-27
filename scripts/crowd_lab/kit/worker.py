@@ -265,7 +265,7 @@ def run(case,cache,out,n):
             return dict(status='retry_memory')
         model.optim_offload=True
         opt='adamw32'
-        print('Async | Retrying with FP32 Adam state in system RAM.',flush=True)
+        print('Async | Using FP32 Adam state in system RAM.',flush=True)
     ob,oe = c.adamw._build_optimizers(model,lr=1e-4,force_mode=opt,force_lr=True)
     if not portable and not precise and not any('8bit' in type(o).__name__ for o in ob.opts):
         return dict(status='needs_adam8')
@@ -440,7 +440,9 @@ if __name__ == '__main__':
         msg = str(exc).lower()
         reason = 'oom' if 'out of memory' in msg or 'outofmemory' in type(exc).__name__.lower() else (
             'dependency' if isinstance(exc,ImportError) else 'failed')
-        if (dispatch.forced and progress['phase'] in ('compile','forward_backward','optimizer')
+        if type(exc).__name__=='CohortKernelAbort':
+            reason = 'kernel_fallback'
+        elif (dispatch.forced and progress['phase'] in ('compile','forward_backward','optimizer')
                 and ('cudnn' in msg or 'no available kernel' in msg or 'no viable backend' in msg)):
             reason = 'attention_retry'
         result = dict(status=reason)

@@ -115,7 +115,7 @@ def execute(app, mode, install, check, display=None, *, repeat=False, stop=None,
             root = study_folder(root,True,peer=peer)
             root.mkdir(mode=0o700, exist_ok=True)
         notify('setup')
-        # Only the standalone launcher has consent for CPU, Metal and FP32.
+        # A non-default device requires an explicit launcher or client choice.
         if mode=='pilot' and target:
             from setup_env import choose_async
             exe = choose_async(app.WORK,target,install=install)
@@ -150,7 +150,7 @@ def execute(app, mode, install, check, display=None, *, repeat=False, stop=None,
             options={}
             if host_adam:
                 options=dict(extra={'SENECA_ASYNC_HOST_ADAM':'1'})
-                detail['phase']='host_adam'
+                detail['phase']='host_saved' if host_adam=='saved' else 'host_adam'
             elif tuning is not None:
                 options=dict(tuning=tuning,extra=extra)
                 detail['phase']=('tuned' if relay is not None else
@@ -246,6 +246,7 @@ def execute(app, mode, install, check, display=None, *, repeat=False, stop=None,
 
 def main(app, args):
     from async_profile import EncodeFailed, ProfileFailed
+    from setup_env import TritonFailed
     if (len(args) != 3 or args[0] not in (*MODES,'receipt','pilot_receipt') or args[1] not in ('existing','install','ask')
             or (args[2] != 'consent-v1' and not (args[2]=='repeat-v1' and
                 args[0] in ('pilot','pilot_direct','pilot_optimize','pilot_peer')))):
@@ -262,6 +263,16 @@ def main(app, args):
         if cancel.is_set():
             raise InterruptedError('Cancelled')
 
+    def failed(phase, **detail):
+        # A failed Quick check loses its temporary log at cleanup. Retain the
+        # fixed diagnostic locally without copying raw logs to the UI or uploads.
+        from online import save
+        try:
+            save(app.WORK/'last-failure.json', dict(mode=args[0],phase=phase,**detail))
+        except OSError:
+            pass
+        event('block_failed',phase=phase,**detail)
+
     try:
         install = args[1]=='install'
         if args[1]=='ask':
@@ -274,8 +285,16 @@ def main(app, args):
     except EncodeFailed:
         event('encode_failed')
         sys.exit(3)
-    except ProfileFailed:
-        event('profile_failed')
+    except TritonFailed:
+        # 4.62 already understands kernel_fallback. Newer clients can also
+        # explain why the test stopped before downloading anything.
+        failed('kernel_fallback',case='triton_driver')
+        sys.exit(3)
+    except ProfileFailed as exc:
+        if exc.reason:
+            failed(exc.reason)
+        else:
+            event('profile_failed')
         sys.exit(3)
     except EnrollmentFull as exc:
         event('enrollment_limit', **exc.details)

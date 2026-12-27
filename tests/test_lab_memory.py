@@ -424,6 +424,84 @@ def test_extended_pilot_protects_controls_only_before_first_step(async_lab,monke
     assert replay.args.min_8bit_size>gpu.MODEL
 
 
+def test_optimizer_choice_is_local_and_recovers_before_training(async_lab,tmp_path,monkeypatch):
+    profile=importlib.import_module('async_profile')
+    monkeypatch.setattr(profile,'selected_device',lambda exe:(exe*64,16384,True))
+    cache=profile.ProfileCache(tmp_path,'a')
+    cache.host_adam('fla-tuned',True)
+    assert profile.ProfileCache(tmp_path,'a').use_host_adam('fla-tuned')
+    assert not profile.ProfileCache(tmp_path,'b').use_host_adam('fla-tuned')
+    assert not cache.use_host_adam('torch-tuned')
+    separate=profile.ProfileCache(tmp_path,'a')
+    separate.configure('torch-fp32')
+    assert not separate.use_host_adam('torch-fp32')
+    for case in ('torch-cpu','torch-mps'):
+        standalone=profile.ProfileCache(tmp_path,'a')
+        standalone.configure(case)
+        standalone.host_adam(case,True)
+        assert not standalone.use_host_adam(case)
+    calls=[]
+    def launch(dest,n,case,relay,*,host_adam=False):
+        assert n==40 and case=='fla-tuned'
+        calls.append(host_adam)
+        return dict(status='retry_memory' if host_adam else 'ok')
+    plan=async_lab.client.AsyncPlan(tmp_path,launch,lambda:None,cache=cache,optimize=False,direct=True)
+    trial=async_lab.client.encode_block(launch,tmp_path,'fla-tuned',object(),lambda:None,plan)
+    assert calls==['saved',False] and trial['status']=='ok'
+    assert not cache.use_host_adam('fla-tuned')
+    cache.host_adam('fla-tuned',True)
+    cache.forget()
+    assert not cache.use_host_adam('fla-tuned')
+
+
+def test_failed_upload_does_not_save_optimizer_choice(async_lab,tmp_path,monkeypatch):
+    client=async_lab.client
+    profile=importlib.import_module('async_profile')
+    monkeypatch.setattr(profile,'selected_device',lambda _:('a'*64,16384,True))
+    cache=profile.ProfileCache(tmp_path,'python')
+    monkeypatch.setattr(client,'BASE',3)
+    monkeypatch.setattr(client,'history',lambda *a:None)
+    monkeypatch.setattr(client,'request',lambda *a,**k:
+        dict(epoch='0'*32,state='uploading',offset=0,history=[],block=0,profile=None,sha=None))
+    def upload(*a):
+        raise client.Nope('interrupted')
+    monkeypatch.setattr(client,'_send_packet',upload)
+    def launch(dest,n,case,relay,host_adam=False):
+        if not host_adam:
+            return dict(status='centroid_outlier')
+        (dest/'packet.bin').write_bytes(b'packet')
+        return probe(steps=40)
+    with pytest.raises(client.Nope,match='interrupted'):
+        client.participate(tmp_path,'x'*43,launch,lambda:None,lambda *a,**kw:None,cache=cache,direct=True)
+    assert not cache.use_host_adam('fla-tuned')
+    assert len(list(tmp_path.rglob('packet.bin')))==1
+
+
+@pytest.mark.parametrize('mode',['pilot','pilot_direct','pilot_peer'])
+def test_driver_failure_before_model_and_enrollment(async_lab,tmp_path,monkeypatch,mode):
+    desktop=importlib.import_module('desktop')
+    setup=importlib.import_module('setup_env')
+    from contextlib import nullcontext
+    events=[]
+    def forbidden(*args,**kw):
+        pytest.fail('must not fetch study inputs, register, install or launch')
+    app=SimpleNamespace(FOLDER=tmp_path,WORK=tmp_path,locked=nullcontext,choose=setup.choose,
+        prepare_windows=forbidden, checkpoint=forbidden, reserve=forbidden, invoke=forbidden,call=forbidden)
+    monkeypatch.setattr(async_lab.client,'available',lambda **kw:{})
+    monkeypatch.setattr(setup,'candidates',lambda work:[Path(sys.executable)])
+    monkeypatch.setattr(setup,'offer_setup',forbidden)
+    monkeypatch.setattr(setup,'probe',lambda *a,**kw:('driver','do-not-forward-my-path'))
+    monkeypatch.setattr(desktop,'event',lambda name,**kw:events.append((name,kw)))
+    monkeypatch.setattr(desktop,'watch_parent',lambda *a:None)
+    monkeypatch.setenv('SENECA_DESKTOP','1')
+    with pytest.raises(SystemExit) as exc:
+        desktop.main(app,[mode,'existing','consent-v1'])
+    assert exc.value.code==3
+    assert events==[('setup',{}),('block_failed',dict(phase='kernel_fallback',case='triton_driver'))]
+    assert json.loads((tmp_path/'last-failure.json').read_text())==dict(
+        phase='kernel_fallback',case='triton_driver',mode=mode)
+
+
 def test_full_precision_moments_are_limited_to_roomy_r9700_async(async_lab,monkeypatch):
     gpu=importlib.import_module('full_gpu')
     monkeypatch.delenv('SENECA_VERIFIER_FP32_MOMENTS',raising=False)
@@ -532,7 +610,8 @@ def test_host_retry_is_bounded_and_can_be_cancelled(async_lab,tmp_path,reason):
     def check():
         if reason=='cancel':
             raise InterruptedError()
-    with pytest.raises(InterruptedError if reason=='cancel' else profile.EncodeFailed):
+    expected={'cancel':InterruptedError,'retry_memory':profile.ProfileFailed}.get(reason,profile.EncodeFailed)
+    with pytest.raises(expected):
         async_lab.client.encode_block(launch,tmp_path,'fla-tuned',assignment,check,None)
     assert attempts==([False] if reason=='cancel' else [False,True])
     assert not (tmp_path/'packet.bin').exists()
@@ -599,8 +678,7 @@ def test_desktop_pilot_runs_private_probes_then_only_uploads_the_three_full_pack
                 return probe()
             return probe(tok_s=1400,window_s=[47]*3,resident=tuning['resident'],peak_mib=4700)
         assert n==40
-        if startup=='outlier' and not uploads:
-            assert relay.assignment['block']==0
+        if startup=='outlier':
             if len(stages)==1:
                 assert extra is None
                 return dict(status='centroid_outlier',phase='encode')
@@ -658,7 +736,8 @@ def test_desktop_pilot_runs_private_probes_then_only_uploads_the_three_full_pack
         assert phases==['baseline','candidate','candidate','tuned','tuned','tuned']
         assert stages.count(16)==4
     elif startup=='outlier':
-        assert phases==['host_adam'] and stages==[40]*4
+        assert phases==['host_adam','host_saved','host_saved'] and stages==[40]*4
+        assert profile.ProfileCache(tmp_path,'python').use_host_adam('fla-tuned')
     else:
         assert not phases and stages==([16] if startup in ('quick','pause','repeat') else [])+[40]*total
     assert 'never-store-this' not in str(events)

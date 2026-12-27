@@ -12,7 +12,7 @@ import sysconfig
 import tempfile
 import urllib.request
 
-from gpu_check import TORCH_ONLY
+from gpu_check import TORCH_ONLY, DRIVER_FAILED
 
 ROOT = Path(__file__).resolve().parent
 _probed = {}
@@ -91,7 +91,33 @@ def first_device():
     return dict(CUDA_VISIBLE_DEVICES=cuda, HIP_VISIBLE_DEVICES=hip)
 
 
-def probe(py, key='', *, require_fla=False, target=None):
+class TritonFailed(RuntimeError):
+    """The selected BF16 accelerator cannot initialize the Triton driver."""
+
+
+def workspace(scratch):
+    # Windows tcc can fail to create cuda_utils.def under SenecaF17.
+    # Use a private system-temp directory, but keep both compiler caches warm.
+    scratch.mkdir(parents=True, exist_ok=True)
+    return tempfile.TemporaryDirectory(prefix='sl-', dir=os.getenv('TEMP') if WIN else scratch,
+                                       ignore_cleanup_errors=True)
+
+
+def worker_env(temp, scratch):
+    env={k:v for k,v in os.environ.items() if not k.upper().startswith(
+        ('HF_','HUGGING','CROWDGPT','CROWD_','PYTHON','AWS_','SENECA','TORCHINDUCTOR_','TRITON_'))
+        and not any(s in k.upper() for s in ('TOKEN','SECRET','PASSWORD','API_KEY'))}
+    env.update(HOME=temp,USERPROFILE=temp,APPDATA=temp,LOCALAPPDATA=temp,XDG_CACHE_HOME=temp,
+        XDG_DATA_HOME=temp,XDG_CONFIG_HOME=temp,TMPDIR=temp,TMP=temp,TEMP=temp,
+        TORCHINDUCTOR_CACHE_DIR=str(scratch/'inductor'),TRITON_CACHE_DIR=str(scratch/'triton'),
+        HF_HUB_OFFLINE='1',HF_HUB_DISABLE_IMPLICIT_TOKEN='1',TRANSFORMERS_OFFLINE='1',
+        HF_DATASETS_OFFLINE='1',CROWDGPT_NO_UPDATE='1',PYTHONNOUSERSITE='1',
+        PYTHONUTF8='1',PYTHONUNBUFFERED='1',OMP_NUM_THREADS='6',MKL_NUM_THREADS='6',
+        TORCHINDUCTOR_COMPILE_THREADS='1',RAYON_NUM_THREADS='8',**first_device())
+    return env
+
+
+def probe(py, key='', *, require_fla=False, target=None, work=None):
     _async_profiles.pop(str(py),None)
     _probed.pop(str(py), None)
     _backends.pop(str(py), None)
@@ -105,12 +131,17 @@ def probe(py, key='', *, require_fla=False, target=None):
     try:
         # Only the desktop watcher reads stdin. Inheriting its open pipe can
         # block Windows Python startup even when the probe never reads stdin.
-        proc = subprocess.run(cmd, timeout=120, capture_output=True, stdin=subprocess.DEVNULL,
-                              creationflags=NO_WINDOW,
-                              env=dict(os.environ, HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1',
-                                       **masks))
+        scratch = work/'cache' if work else Path(tempfile.gettempdir())
+        with workspace(scratch) as temp:
+            env = worker_env(temp, scratch if work else Path(temp))
+            env.update(masks)
+            proc = subprocess.run(cmd, timeout=120, capture_output=True, stdin=subprocess.DEVNULL,
+                                  creationflags=NO_WINDOW, cwd=temp, env=env)
     except (OSError, subprocess.TimeoutExpired):
         return 'failed', 'Python environment failed to start'
+    if proc.returncode == DRIVER_FAILED:
+        return 'driver', ('Triton driver check failed. Check free space and write access '
+                          'in your temp folder or try Async with FP32.')
     state = {0: 'ready', TORCH_ONLY: 'torch'}.get(proc.returncode, 'failed')
     if target and proc.returncode==43:
         state = 'fp32'
@@ -235,12 +266,14 @@ def create_runtime(work, key, *, before=None):
             py = install(target, key)
         else:
             py = install(target, key, baseline=True)
-            state, reason = probe(py)
+            state, reason = probe(py, work=work)
             if state != 'torch':
                 raise RuntimeError('No valid Torch baseline. '+reason)
             before(py)
             install_packages(target, key, extras_only=True)
-        state, reason = probe(py, key)
+        state, reason = probe(py, key, work=work)
+        if state == 'driver':
+            raise TritonFailed(reason)
         if state != 'ready':
             raise RuntimeError('GPU check failed. '+reason)
         print(reason, flush=True)
@@ -260,12 +293,15 @@ def choose_async(work, target, *, install=None):
     if target not in ('auto','cpu','mps','fp32'):
         raise ValueError('Unknown Async device')
     fallback=None
+    driver_error=None
     errors=[]
     runtimes = candidates(work) if target == 'auto' else (Path(sys.executable), *candidates(work))
     for py in dict.fromkeys(runtimes):
         if not py.is_file():
             continue
-        state,message=probe(py,target=target)
+        state,message=probe(py,target=target,work=work)
+        if state=='driver':
+            driver_error=message
         if state=='ready' or (target!='auto' and state=='fp32'):
             print(message,flush=True)
             return py
@@ -279,6 +315,8 @@ def choose_async(work, target, *, install=None):
         if state=='fp32':
             return py
         # Preserve the optional FLA installation offer for a native BF16 GPU.
+    elif driver_error:
+        raise TritonFailed(driver_error)
     elif target!='auto':
         raise RuntimeError('No matching Async runtime. See README.md. '+' / '.join(errors)[:360])
     return choose(work,install=install)
@@ -290,11 +328,14 @@ def choose(work, setup_only=False, *, install=None):
     _backends.clear()
     reasons = []
     fallback = None
+    driver_error = None
     print('Checking GPU, FLA and Triton...', flush=True)
     for py in dict.fromkeys(candidates(work)):
         if not py.is_file():
             continue
-        state, message = probe(py, require_fla=setup_only)
+        state, message = probe(py, require_fla=setup_only, work=work)
+        if state == 'driver':
+            driver_error = message
         if state == 'ready':
             print(message, flush=True)
             return py
@@ -303,6 +344,8 @@ def choose(work, setup_only=False, *, install=None):
             print(message, flush=True)
         if message not in reasons:
             reasons.append(message)
+    if driver_error and fallback is None:
+        raise TritonFailed(driver_error)
     if fallback is None:
         print('No complete GPU environment found.')
         print(' / '.join(reasons)[:400], flush=True)

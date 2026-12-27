@@ -1,5 +1,5 @@
 """Run one Lab task in a fresh process, with isolated client state."""
-import os, sys, json, time, subprocess, shutil, tempfile, signal
+import os, sys, json, time, subprocess, shutil, signal, errno
 from pathlib import Path
 from protocol import ROOT, RUN, STEPS, RELEASE, sha
 from study import check_event
@@ -63,7 +63,7 @@ def block_limit(case, steps, frame, elapsed):
 
 
 def _attempt(python,cache,out,scratch,n,check,extra,case,relay,tuning,attention):
-    from setup_env import first_device
+    from setup_env import workspace, worker_env
     from full_wire import LONG
     trial=n in (TRIAL,COMPARE) or relay is not None
     if tuning is not None:
@@ -79,8 +79,7 @@ def _attempt(python,cache,out,scratch,n,check,extra,case,relay,tuning,attention)
         print(f'{n} steps already saved, skipping.',flush=True)
         return
     out.mkdir(exist_ok=True,parents=True)
-    scratch.mkdir(exist_ok=True,parents=True)
-    with tempfile.TemporaryDirectory(dir=scratch,ignore_cleanup_errors=True) as temp:
+    with workspace(scratch) as temp:
         wd=Path(temp)
         app=wd/'app'
         # Protocol 2's short exchanges and the A/B control use frozen 4.49.
@@ -92,16 +91,7 @@ def _attempt(python,cache,out,scratch,n,check,extra,case,relay,tuning,attention)
         for script in ('protocol.py','sketch.py','study.py','live_view.py','lab_attention.py','profiles.py','exchange_gpu.py','full_gpu.py','full_wire.py','placement_test.py','telemetry.py'):
             shutil.copyfile(ROOT/script,app/script)
         shutil.copyfile(ROOT/'worker.py',app/'offline_test.py')
-        env={k:v for k,v in os.environ.items() if not k.upper().startswith(
-            ('HF_','HUGGING','CROWDGPT','CROWD_','PYTHON','AWS_','SENECA','TORCHINDUCTOR_','TRITON_'))
-            and not any(s in k.upper() for s in ('TOKEN','SECRET','PASSWORD','API_KEY'))}
-        env.update(HOME=temp,USERPROFILE=temp,APPDATA=temp,LOCALAPPDATA=temp,XDG_CACHE_HOME=temp,
-            XDG_DATA_HOME=temp,XDG_CONFIG_HOME=temp,TMPDIR=temp,TMP=temp,TEMP=temp,
-            TORCHINDUCTOR_CACHE_DIR=str(scratch/'inductor'),TRITON_CACHE_DIR=str(scratch/'triton'),
-            HF_HUB_OFFLINE='1',HF_HUB_DISABLE_IMPLICIT_TOKEN='1',TRANSFORMERS_OFFLINE='1',
-            HF_DATASETS_OFFLINE='1',CROWDGPT_NO_UPDATE='1',PYTHONNOUSERSITE='1',
-            PYTHONUTF8='1',PYTHONUNBUFFERED='1',OMP_NUM_THREADS='6',MKL_NUM_THREADS='6',
-            TORCHINDUCTOR_COMPILE_THREADS='1',RAYON_NUM_THREADS='8',**first_device())
+        env=worker_env(temp,scratch)
         if os.environ.get('SENECA_DESKTOP')=='1' and 'SENECA_DESKTOP_CAP' in os.environ:
             env['SENECA_DESKTOP_CAP']=os.environ['SENECA_DESKTOP_CAP']
         if extra:
@@ -188,7 +178,7 @@ def _attempt(python,cache,out,scratch,n,check,extra,case,relay,tuning,attention)
             if relay:
                 relay.pump(wd)
             if (wd/'journal.bin').is_file() and result['status']=='ok':
-                (wd/'journal.bin').replace(out/'packet.bin')
+                publish_packet(wd/'journal.bin',out/'packet.bin')
             return result
         if result['status']!='ok':
             return stopped(out,wd,result['status'],time.monotonic()-t0)
@@ -204,3 +194,20 @@ def _attempt(python,cache,out,scratch,n,check,extra,case,relay,tuning,attention)
         (out/'result.tmp').write_text(json.dumps(result,allow_nan=False),'utf-8')
         (out/'result.tmp').replace(out/'result.json')
         print(f'Saved {n} steps. {round(65536*(n//8-1)/sum(result["seconds"][1:])):,} tok/s after warm-up.',flush=True)
+
+
+def publish_packet(source, target):
+    """A system temp directory on another drive must never expose a partial packet."""
+    try:
+        source.replace(target)
+    except OSError as exc:
+        if exc.errno != errno.EXDEV and getattr(exc,'winerror',None) != 17:
+            raise
+        part = target.with_suffix('.part')
+        try:
+            shutil.copyfile(source,part)
+            if sha(part) != sha(source):
+                raise OSError('Async packet copy failed verification')
+            part.replace(target)
+        finally:
+            part.unlink(missing_ok=True)

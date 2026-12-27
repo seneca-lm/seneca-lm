@@ -280,6 +280,18 @@ class AsyncPlan:
 
 def encode_block(launch, dest, best, relay, check, placement):
     """Retry a finite centroid outlier once, before the first upload byte."""
+    cache = placement.cache if placement else None
+    if cache and cache.use_host_adam(best):
+        check()
+        trial = launch(dest,SPEC['steps'],best,relay,host_adam='saved')
+        if trial['status']=='ok':
+            return trial
+        cache.host_adam(best,False)
+        # The RAM guard runs before the first microstep. Only that specific
+        # failure can restart on the normal plan without repeating training.
+        if trial['status']!='retry_memory' or (dest/'packet.bin').exists():
+            return trial
+        check()
     trial=(placement.run(launch,dest,best,relay,check) if placement else
            launch(dest,SPEC['steps'],best,relay))
     if trial['status']!='centroid_outlier':
@@ -294,10 +306,13 @@ def encode_block(launch, dest, best, relay, check, placement):
     if (dest/'run.log').exists():
         (dest/'run.log').replace(dest/'first-attempt.log')
     trial=launch(dest,SPEC['steps'],best,relay,host_adam=True)
+    if trial['status']=='retry_memory':
+        from async_profile import ProfileFailed
+        raise ProfileFailed('FP32 Adam needs about 12 GiB free in system RAM. No upload.', 'retry_memory')
     if trial['status']!='ok':
         from async_profile import EncodeFailed
         raise EncodeFailed('Async update retry failed. No upload for this block. Check run.log and free system RAM.')
-    return trial
+    return dict(trial,learn_host_adam=True)
 
 
 def pace_headers(steps=None, speed=None):
@@ -459,6 +474,7 @@ def _submit_turn(root,ticket,turn,launch,check,event,epoch,placement,monitor):
     dest=folder/str(turn)
     packet=dest/'packet.bin'
     if assignment['state']=='uploading':
+        learn_host_adam = False
         if not packet.exists():
             if assignment['offset']:
                 raise Nope('Cannot replace partially sent packet')
@@ -480,11 +496,13 @@ def _submit_turn(root,ticket,turn,launch,check,event,epoch,placement,monitor):
                 if trial['status']=='failed' and trial.get('phase')=='encode':
                     from async_profile import EncodeFailed
                     raise EncodeFailed('Async update encoding failed. Nothing was uploaded for this block. Check run.log.')
-                if placement and placement.cache and trial['status']!='time_limit':
+                if placement and placement.cache:
                     from async_profile import ProfileFailed
-                    placement.cache.forget()
-                    raise ProfileFailed('Training block failed. Check free memory and the local run.log.')
+                    if trial['status']!='time_limit':
+                        placement.cache.forget()
+                    raise ProfileFailed('Training block failed. Check free memory and the local run.log.',trial['status'])
                 raise Nope('Incomplete local update')
+            learn_host_adam = trial.get('learn_host_adam') is True
             if backend or best in FP32:
                 if ((backend and trial.get('backend')!=backend) or trial.get('kernel')!=best.split('-')[0]
                         or trial.get('precision')!=precision(best) or trial.get('steps')!=SPEC['steps']):
@@ -516,6 +534,8 @@ def _submit_turn(root,ticket,turn,launch,check,event,epoch,placement,monitor):
             raise Nope('Saved assignment changed')
         event('upload')
         _send_packet(packet,ticket,turn,assignment,best,size,digest,peer_headers,check,cancel,event)
+        if learn_host_adam and placement and placement.cache:
+            placement.cache.host_adam(best,True)
     elif assignment['state'] not in _SUBMITTED:
         raise Nope('Pilot closed')
     packet.unlink(missing_ok=True)

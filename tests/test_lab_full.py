@@ -696,7 +696,7 @@ def test_async_resume_after_missing_chunk_and_lost_receipts(
             assert relay.assignment['role']==mode
         (dest/'packet.bin').write_bytes(data)
         return dict(status='ok',steps=n,backend='CUDA',kernel='fla',precision='bf16')
-    cache=SimpleNamespace(peer_backend=None if mode=='regular' else 'CUDA',memory_tier='medium',
+    cache=SimpleNamespace(peer_backend=None if mode=='regular' else 'CUDA',memory_tier='medium',use_host_adam=lambda case:False,
                           quick=lambda *a,**kwargs:'fla-tuned')
     placement=client.AsyncPlan(tmp_path,launch,lambda:None,cache=cache,optimize=False)
     folder=client.submit_turn(tmp_path,ticket,0,launch,lambda:None,
@@ -1142,7 +1142,7 @@ def test_paced_client_yields_reassigned_turn(paced,numeric,monkeypatch,tmp_path)
     monkeypatch.setattr(client.urllib.request,'build_opener',lambda *args:Opener())
     # Only the client clock advances here. TestClient's event loop uses a real clock.
     monkeypatch.setattr(client,'time',SimpleNamespace(monotonic=lambda:clock[0]))
-    cache=SimpleNamespace(peer_backend='CUDA',memory_tier='medium',share_pace=True,
+    cache=SimpleNamespace(peer_backend='CUDA',memory_tier='medium',share_pace=True,use_host_adam=lambda case:False,
                           peer_rates={'fla-tuned':8040},quick=lambda *a,**kw:'fla-tuned')
     events=[]
     def launch(dest,n,profile,relay,**kwargs):
@@ -1332,7 +1332,7 @@ def test_packaged_peer_mode_uses_independent_worker(peer_lab,tmp_path,numeric,mo
         client.available()
     def participant(network,backend,case):
         ticket=lab.user(network,backend,case)['Authorization'].split()[1]
-        cache=SimpleNamespace(peer_backend=backend,memory_tier='medium',
+        cache=SimpleNamespace(peer_backend=backend,memory_tier='medium',use_host_adam=lambda case:False,
                               quick=lambda *a,**kw:case,remember=lambda *a:None)
         events=[]
         def launch(dest,n,profile,relay,**kwargs):

@@ -51,7 +51,7 @@ def simulate(lab,monkeypatch,answers=('y','y',''),bad=None):
     steps=[]
     s=comp.setup_env
     monkeypatch.setattr(s,'profile',lambda:'rocm7.2/linux/cp312')
-    monkeypatch.setattr(s,'probe',lambda py,key='':('ready' if key else 'torch','probe'))
+    monkeypatch.setattr(s,'probe',lambda py,key='',**kw:('ready' if key else 'torch','probe'))
     def install(target,key,baseline=False,extras_only=False):
         if steps==['bootstrap','before']:
             assert extras_only

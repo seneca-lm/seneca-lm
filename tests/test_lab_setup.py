@@ -97,7 +97,7 @@ def test_setup_only_does_not_join(env, monkeypatch):
 def test_reuse_existing_without_setup_or_install(env, monkeypatch):
     s, main = env
     monkeypatch.setattr(s, 'candidates', lambda w: [Path(sys.executable)])
-    monkeypatch.setattr(s, 'probe', lambda py, require_fla: ('ready', 'GPU ready'))
+    monkeypatch.setattr(s, 'probe', lambda py, require_fla, work: ('ready', 'GPU ready'))
     monkeypatch.setattr(s, 'profile', lambda: pytest.fail('unnecessary setup'))
     assert s.choose(main.WORK) == Path(sys.executable)
 
@@ -142,7 +142,7 @@ def test_failed_gpu_check_preserves_prior_runtime(env, monkeypatch):
     pointer = main.WORK / 'runtime-4.1.txt'
     pointer.write_text('runtime-prior')
     monkeypatch.setattr(s, 'install', lambda target, key: target / s.EXE)
-    monkeypatch.setattr(s, 'probe', lambda *a: ('torch', 'driver'))
+    monkeypatch.setattr(s, 'probe', lambda *a, **k: ('torch', 'driver'))
     with pytest.raises(RuntimeError, match='driver'):
         s.create_runtime(main.WORK, 'cu130/linux/cp312')
     assert list(main.WORK.iterdir()) == [pointer]
@@ -242,16 +242,27 @@ def test_acceleration_versions(env, monkeypatch, arch, version, fla, ok, detail)
         return fla
     monkeypatch.setattr(g.importlib.metadata,'version',metadata)
     monkeypatch.setitem(sys.modules,'triton',SimpleNamespace(__version__=version) if version else None)
+    calls = []
+    driver = SimpleNamespace(active=SimpleNamespace(
+        get_current_target=lambda: SimpleNamespace(backend='hip' if arch=='hip' else 'cuda'),
+        utils=SimpleNamespace(get_device_properties=calls.append)))
+    monkeypatch.setitem(sys.modules,'triton.runtime',SimpleNamespace(driver=driver))
     monkeypatch.setitem(sys.modules,'fla.ops.gated_delta_rule',SimpleNamespace(chunk_gated_delta_rule=lambda: None))
     torch = SimpleNamespace(version=SimpleNamespace(hip=arch=='hip'),
                             cuda=SimpleNamespace(get_device_capability=lambda i:(arch,0)))
     result, reason = g.check_acceleration(torch)
+    assert calls == ([0] if ok and arch!='hip' else [])
     assert result is ok and detail in reason
     assert (fla or 'fla-core missing') in reason
     assert (version or 'triton missing') in reason
     if ok:
         monkeypatch.setitem(sys.modules,'fla.ops.gated_delta_rule',None)
         assert 'fla import failed' in g.check_acceleration(torch)[1]
+        def broken():
+            raise OSError('tcc could not create cuda_utils.def')
+        driver.active.get_current_target = broken
+        with pytest.raises(g.DriverError):
+            g.check_acceleration(torch)
 
 
 def test_prefer_fla_in_later_environment(env, monkeypatch):
@@ -381,6 +392,63 @@ def test_first_device_respects_existing_masks(env, monkeypatch):
     monkeypatch.setenv('CUDA_VISIBLE_DEVICES', '2,0')
     monkeypatch.setenv('HIP_VISIBLE_DEVICES', '')
     assert s.first_device() == dict(CUDA_VISIBLE_DEVICES='2', HIP_VISIBLE_DEVICES='')
+
+
+def test_windows_worker_and_probe_share_cache_not_temp(env,monkeypatch,tmp_path):
+    setup,app=env
+    work=tmp_path/'SenecaF17'
+    scratch=work/'cache'
+    temp=tmp_path/'system temp'
+    temp.mkdir()
+    monkeypatch.setenv('TEMP',str(temp))
+    monkeypatch.setattr(setup,'WIN',True)
+    monkeypatch.setenv('CUDA_VISIBLE_DEVICES','1')
+    monkeypatch.setenv('HF_TOKEN','private')
+    monkeypatch.setattr(setup,'ROOT',tmp_path)
+    (tmp_path/'gpu_check.py').write_text("""
+import os
+from pathlib import Path
+wd = Path.cwd()
+assert wd.parent.name == 'system temp'
+assert all(Path(os.environ[k]) == wd for k in ('TEMP','TMP','TMPDIR','HOME'))
+assert os.environ['CUDA_VISIBLE_DEVICES']=='1' and 'HF_TOKEN' not in os.environ
+cache=Path(os.environ['TRITON_CACHE_DIR'])
+assert cache.parent.parent.name=='SenecaF17'
+cache.mkdir(exist_ok=True)
+(cache/'driver').touch()
+raise SystemExit(44)
+""",encoding='ascii')
+    assert setup.probe(Path(sys.executable),work=work)[0]=='driver'
+    assert not list(temp.iterdir())
+    with setup.workspace(scratch) as wd:
+        e=setup.worker_env(wd,scratch)
+        assert Path(wd).parent==temp and Path(wd).name.startswith('sl-')
+        assert (Path(e['TRITON_CACHE_DIR'])/'driver').is_file()
+        assert Path(e['TORCHINDUCTOR_CACHE_DIR'])==scratch/'inductor'
+        assert all(e[k]==wd for k in ('TMP','TMPDIR','TEMP','HOME'))
+    assert not list(temp.iterdir())
+
+
+@pytest.mark.parametrize('corrupt',[False,True])
+def test_cross_volume_packets_are_published_atomically(env,monkeypatch,tmp_path,corrupt):
+    session=importlib.import_module('session')
+    source,target=tmp_path/'journal.bin',tmp_path/'packet.bin'
+    source.write_bytes(b'complete update')
+    original=Path.replace
+    def move(self,to):
+        if self==source:
+            raise OSError(session.errno.EXDEV,'different drive')
+        return original(self,to)
+    monkeypatch.setattr(Path,'replace',move)
+    if corrupt:
+        monkeypatch.setattr(session.shutil,'copyfile',lambda src,part:part.write_bytes(b'partial'))
+        with pytest.raises(OSError,match='verification'):
+            session.publish_packet(source,target)
+        assert not target.exists()
+    else:
+        session.publish_packet(source,target)
+        assert target.read_bytes()==source.read_bytes()
+    assert not target.with_suffix('.part').exists()
 
 
 @pytest.mark.parametrize('mode', ['speed', 'reference', 'controls', 'all'])

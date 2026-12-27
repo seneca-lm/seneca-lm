@@ -21,6 +21,12 @@ class EncodeFailed(Nope):
 class ProfileFailed(Nope):
     """Local setup failed before a valid update could be uploaded."""
 
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        # Never pass exception text, paths or stdout to a desktop/Web UI.
+        self.reason = status if status in ('oom','low_budget','grad_error','kernel_fallback',
+            'runtime_exit','identity_unavailable','dependency','time_limit','retry_memory') else None
+
 
 class ProfileCache:
     def __init__(self, work, exe):
@@ -78,8 +84,32 @@ class ProfileCache:
             try:
                 self.file.unlink(missing_ok=True)
                 self.file.with_suffix('.timing.json').unlink(missing_ok=True)
+                self.file.with_suffix('.adam.json').unlink(missing_ok=True)
             except OSError:
                 print('Unable to clear the local Async profile.', flush=True)
+
+    def use_host_adam(self, case):
+        """Only for the same device, runtime, precision and successful 40-step plan."""
+        if self.key and self.valid(case) and case not in ('torch-cpu','torch-mps'):
+            try:
+                path = self.file.with_suffix('.adam.json')
+                return (path.stat().st_size <= 256 and
+                        json.loads(path.read_text('ascii')) == dict(key=self.key, profile=case))
+            except (OSError,ValueError,RecursionError):
+                pass
+        return False
+
+    def host_adam(self, case, enabled):
+        if self.key and self.valid(case) and case not in ('torch-cpu','torch-mps'):
+            path = self.file.with_suffix('.adam.json')
+            try:
+                if enabled:
+                    path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+                    save(path,dict(key=self.key, profile=case))
+                else:
+                    path.unlink(missing_ok=True)
+            except OSError:
+                print('Unable to update the local Async optimizer setting.',flush=True)
 
     def seconds(self, case):
         """A separate local estimate for a full block on this exact configuration."""
@@ -125,14 +155,16 @@ class ProfileCache:
         if self.compare:
             candidates = [case,case.replace('fla-', 'torch-')]
             speeds = {}
+            failure = None
             for candidate in candidates:
                 check()
                 try:
                     speeds[candidate] = self.measure_candidate(path,launch,check,candidate)
-                except ProfileFailed:
+                except ProfileFailed as exc:
+                    failure = exc
                     continue
             if not speeds:
-                raise ProfileFailed('No working BF16 profile')
+                raise failure
             case = max(speeds, key=speeds.get)
             print('Async | Fastest measured profile',case,round(speeds[case]),'tok/s',flush=True)
         else:
@@ -153,5 +185,5 @@ class ProfileCache:
                 or not math.isfinite(trial.get('tok_s', math.nan)) or trial['tok_s'] <= 0
                 or trial.get('peak_mib',0)>trial.get('budget_mib',math.inf)):
             print('Compatibility check failed. Reopen Async and select performance optimization.', flush=True)
-            raise ProfileFailed('No working BF16 profile')
+            raise ProfileFailed('No working BF16 profile',trial.get('status'))
         return trial['tok_s']

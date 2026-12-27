@@ -60,7 +60,7 @@ def available(work):
     for py in options:
         if not py.is_file():
             continue
-        state, detail = setup_env.probe(py)
+        state, detail = setup_env.probe(py, work=work)
         if state not in ('torch','ready'):
             continue
         if not baseline:

@@ -9,6 +9,11 @@ import re
 import sys
 
 TORCH_ONLY = 42
+DRIVER_FAILED = 44
+
+
+class DriverError(RuntimeError):
+    pass
 
 
 def device_key(torch, ready, detail):
@@ -70,6 +75,17 @@ def check_acceleration(torch):
     report = ', '.join(details)
     if not compatible:
         return False, report
+    # Importing FLA can silently select a CPU fallback. Force the actual driver
+    # (including cuda_utils on a cold Windows cache) before importing the op.
+    try:
+        from triton.runtime import driver
+        target = driver.active.get_current_target()
+        if target.backend != ('hip' if torch.version.hip else 'cuda'):
+            raise RuntimeError('Unexpected Triton device')
+        if not torch.version.hip:
+            driver.active.utils.get_device_properties(0)
+    except Exception as exc:
+        raise DriverError('Triton driver initialization failed') from exc
     try:
         from fla.ops.gated_delta_rule import chunk_gated_delta_rule
         if not callable(chunk_gated_delta_rule):
@@ -155,4 +171,7 @@ def main(mode, key):
 
 
 if __name__ == '__main__':
-    sys.exit(main(*sys.argv[1:]))
+    try:
+        sys.exit(main(*sys.argv[1:]))
+    except DriverError:
+        sys.exit(DRIVER_FAILED)
