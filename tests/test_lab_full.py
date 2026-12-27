@@ -378,6 +378,8 @@ def test_replay_diagnostic_keeps_only_safe_stage_and_status(capsys):
     for data, expected in [
         (dict(status='failed', phase='encode'), 'phase=encode status=failed'),
         (dict(status='ok', backend='CUDA'), 'phase=unknown status=unexpected_backend'),
+        (dict(status='centroid_outlier',phase='encode'), 'phase=encode status=centroid_outlier'),
+        (dict(status='retry_memory',phase='optimizer'), 'phase=optimizer status=retry_memory'),
         (dict(status='private-message', phase='private-trace'), 'phase=unknown status=unknown'),
     ]:
         with pytest.raises(RuntimeError, match='GPU recomputation failed'):
@@ -932,6 +934,16 @@ def test_precision_restriction_and_same_precision_replay(peer_lab,numeric,monkey
     ('CUDA','torch-production'),('ROCM','torch-cpu'),('OTHER','torch-tuned')])
 def test_peer_refuses_invalid_device_profiles(peer_lab,device,case):
     assert peer_lab.assign(peer_lab.user('bad',device,case)).status_code==400
+
+
+@pytest.mark.parametrize('case',['torch-fp32','torch-mps','torch-cpu'])
+def test_fp32_replay_preserves_precision_on_local_failure(case):
+    from seneca.coordinator.lab_replay_worker import replay_env
+    for attempt in (1,2,3):
+        env=replay_env(dict(steps=40,case=case,attempt=attempt),1)
+        assert env['SENECA_DESKTOP_CAP']=='24'
+        assert env['HIP_VISIBLE_DEVICES']==env['CUDA_VISIBLE_DEVICES']=='1'
+        assert env.get('SENECA_VERIFIER_FP32_MOMENTS')==('1' if attempt>1 else None)
 
 
 def test_replay_requires_actual_fp32_for_portable_profiles():

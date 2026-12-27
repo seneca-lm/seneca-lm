@@ -103,7 +103,8 @@ def check_result(result, job, index):
         status = 'unexpected_backend'
     elif status not in ('oom', 'failed', 'dependency', 'grad_error', 'kernel_fallback',
                         'runtime_exit', 'time_limit', 'unavailable', 'needs_adam8',
-                        'low_budget', 'no_bf16', 'no_gpu', 'unexpected_gpu'):
+                        'low_budget', 'no_bf16', 'no_gpu', 'unexpected_gpu',
+                        'centroid_outlier', 'retry_memory'):
         status = 'unknown'
     # Never echo the assignment, user identifiers, exception text or child logs.
     print(f"GPU replay failed gpu={index} block={job['block']} phase={phase} status={status}",
@@ -116,6 +117,9 @@ def replay_env(job, index):
     env = dict(HIP_VISIBLE_DEVICES=str(index), CUDA_VISIBLE_DEVICES=str(index))
     if job.get('steps') == LONG['steps'] and job['case'] in ('torch-fp32','torch-mps','torch-cpu'):
         env['SENECA_DESKTOP_CAP'] = '24'
+        if job['attempt'] > 1:
+            # Recover from local encoding failures without changing the comparison.
+            env['SENECA_VERIFIER_FP32_MOMENTS'] = '1'
     if job.get('steps') == LONG['steps'] and job['case'] == 'fla-tuned':
         # On the R9700 the large eager plan can exceed the centroid bound
         # after 40 steps. Start with the 256-token loss tiles. Only a
