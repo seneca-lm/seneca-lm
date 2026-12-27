@@ -12,7 +12,7 @@ import tempfile
 import time
 import threading
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, Response
 
 from seneca.full_wire import SPEC, LONG, SNAP_BYTES, BASE, LIMIT, decode
 from seneca.coordinator.lab_intake import digest
@@ -85,6 +85,8 @@ class Journal:
                 info['mixed_precision'] = peers.mixed_enabled()
             if self.long and peers.enabled():
                 info['peers'] = peers.PROTOCOL
+                if peers.pace.enabled():
+                    info['speed_matching'] = peers.pace.PROTOCOL
             return info
 
     def snapshot(self,db,base):
@@ -114,7 +116,7 @@ class Journal:
                                    lag=lag,metrics=json.loads(row['metrics']) if row['metrics'] else None))
             return dict(epoch=self.epoch,checks=checks)
 
-    def assign(self, key, turn, *, peer=None):
+    def assign(self, key, turn, *, peer=None, hint=None):
         if not 0 <= turn < self.spec['turns']:
             raise HTTPException(400, 'Unknown turn')
         with self.write() as db:
@@ -139,13 +141,17 @@ class Journal:
                     # Remain available while the worker is preparing a checkpoint.
                     saved = db.execute("SELECT COALESCE(MAX(version),0) FROM snapshots").fetchone()[0]
                     version = min(version, saved + LONG['interval'] - 1)
-                if not (peer and peers.assign(db,key,turn,peer,now)):
+                paced = peer and peers.pace.enabled()
+                speed = peers.pace.estimate(db,key,peer,hint) if paced else None
+                if not (peer and peers.assign(db,key,turn,peer,now,speed,hint)):
                     if db.execute('SELECT count(*) FROM turns WHERE id>0').fetchone()[0] >= self.spec.get('assignments',24):
                         raise HTTPException(429, 'No more pilot assignments')
                     number = db.execute('INSERT INTO turns(client,turn,base) VALUES(?,?,?)',
                                         (key,turn,version)).lastrowid
                     if peer:
                         peers.register(db,number,peer)
+                        if paced:
+                            peers.pace.start(db,number,now,speed,hint)
                 r = db.execute('SELECT * FROM turns WHERE client=? AND turn=?',(key,turn)).fetchone()
             if r['state']=='uploading' and version >= self.spec['versions']:
                 raise HTTPException(410, 'Pilot complete')
@@ -156,21 +162,33 @@ class Journal:
             role = 'reviewer' if r['id']<0 else 'producer'
             source = entry['source'] if role=='reviewer' else r['id']
             history = self.history(db,r['base'])
+            share = (entry and hint is not None and peers.pace.enabled() and
+                     db.execute('SELECT 1 FROM peer_timing WHERE id=? AND shared=1',(r['id'],)).fetchone())
             return dict(epoch=self.epoch, base=r['base'], block=source-1, history=history,
+                        **({'pace':peers.pace.PROTOCOL} if share else {}),
                         **({'role':role} if peer or entry else {}),
                         **({'mirror': True} if self.long and (self.path.parent/'async-cdn').is_dir() else {}),
                         snapshot=self.snapshot(db,r['base']), offset=r['pos'],
                         accepted=r['version'], sha=r['sha'],state=r['state'],profile=r['profile'])
 
-    def heartbeat(self,key,turn):
+    def heartbeat(self,key,turn,hint=None):
         if not 0 <= turn < self.spec['turns']:
             raise HTTPException(400,'Unknown turn')
         with self.write() as db:
             self.check_open(db)
+            now=time.time()
+            if hint is not None:
+                expire(db,now,True)
             row = db.execute('SELECT * FROM turns WHERE client=? AND turn=?',(key,turn)).fetchone()
             if not row:
                 raise HTTPException(409,'Missing review')
-            peers.renew(db,row,time.time())
+            if row['id']<0:
+                if hint is not None and row['state']=='failed':
+                    return dict(active=False,state='failed')
+                peers.renew(db,row,now)
+            shared = peers.pace.progress(db,row['id'],now,hint)
+            if row['state']!='uploading' or (not shared and row['id']>0):
+                raise HTTPException(409,'Inactive peer')
             return dict(active=True)
 
     def mirror(self, key, kind, version):
@@ -227,7 +245,7 @@ class Journal:
             f.seek(pos)
             return f.read(LONG['part'])
 
-    def append(self, key, turn, pos, size, sha, data, profile):
+    def append(self, key, turn, pos, size, sha, data, profile, defer=None):
         if (not peers.valid_profile(profile) or (not self.long and profile in peers.FP32)
                 or pos%self.spec['part'] or
                 not 0 <= turn < self.spec['turns'] or not BASE < size <= LIMIT or (size-BASE)%268 or not 0 <= pos < size or
@@ -236,6 +254,9 @@ class Journal:
         with self.write() as db:
             self.check_open(db)
             r = db.execute('SELECT * FROM turns WHERE client=? AND turn=?',(key,turn)).fetchone()
+            if r and r['id']>0 and r['owner'] and r['state']=='uploading' and self.long:
+                expire(db,time.time(),True)
+                r = db.execute('SELECT * FROM turns WHERE id=?',(r['id'],)).fetchone()
             if not r or (r['sha'] and (sha,size,profile) != (r['sha'],r['size'],r['profile'])):
                 raise HTTPException(409, 'Missing assignment or changed packet')
             if r['state']!='uploading':
@@ -254,6 +275,9 @@ class Journal:
             db.execute('INSERT INTO parts VALUES(?,?,?)',(r['id'],pos,data))
             end = pos+len(data)
             state = 'uploading'
+            comparison = None
+            if entry:
+                peers.pace.part(db,r['id'],time.time(),end==size)
             if end == size:
                 h = hashlib.sha256()
                 with tempfile.TemporaryFile(dir=self.path.parent) as f:
@@ -270,13 +294,26 @@ class Journal:
                         decode(f)
                     except ValueError:
                         raise HTTPException(422, 'Invalid numeric packet') from None
-                state = 'comparing' if review else 'queued'
-                if entry and not review and peers.enabled():
-                    db.execute('UPDATE peer_blocks SET deadline=? WHERE id=?',(time.time()+peers.WAIT,r['id']))
+                state = 'queued'
+                if entry:
+                    state, comparison = peers.sealed(db,r,entry,time.time())
             db.execute('UPDATE turns SET state=?,sha=?,size=?,pos=?,profile=? WHERE id=?',
                        (state,sha,size,end,profile,r['id']))
-        if state=='comparing':
-            state = finish_review(self,r['owner'],r['id'],sha,size)
+        if comparison is not None:
+            args = (self,comparison['owner'],comparison['id'],
+                    sha if review else comparison['sha'],size if review else comparison['size'])
+            if defer and peers.pace.enabled():
+                # Both packets are durable. Neither client waits for the CPU
+                # comparison. Lease expiry recovers even after process loss.
+                defer(*args)
+                return dict(offset=end,accepted=None,state=state)
+            result = finish_review(*args)
+            if review:
+                state = result
+            else:
+                with self.write() as db:
+                    current = db.execute('SELECT state,version FROM turns WHERE id=?',(r['id'],)).fetchone()
+                return dict(offset=end,accepted=current['version'],state=current['state'])
         return dict(offset=end,accepted=None,state=state)
 
     def copy_packet(self, dest, column, value, sha, size):
@@ -416,6 +453,8 @@ def commit_result(journal,db,r,metrics):
                 version=head+1
     db.execute("""UPDATE turns SET state=?,owner=NULL,version=?,metrics=?
                   WHERE id=?""",(state,version,json.dumps(metrics,allow_nan=False) if metrics else None,r['id']))
+    if journal.long and state not in ('queued','closed'):
+        db.execute('UPDATE peer_timing SET checked=? WHERE id=?',(time.time(),r['id']))
     if version==journal.spec['versions']:
         db.execute("UPDATE turns SET state='closed',owner=NULL WHERE state IN ('queued','running','uploading','comparing')")
         db.execute("DELETE FROM parts WHERE id<0")
@@ -478,6 +517,11 @@ def routes(inbox, *, long=False, rolling=False):
         return legacy.lookup(key) if legacy else journal
     api = APIRouter(prefix='/v1/lab/full-long' if long else '/v1/lab/full', include_in_schema=False)
     buffers = asyncio.Semaphore(3)
+    comparisons = asyncio.Semaphore(2)
+
+    async def compare_later(*args):
+        async with comparisons:
+            await asyncio.to_thread(finish_review,*args)
 
     @api.get('/study')
     def study():
@@ -496,7 +540,7 @@ def routes(inbox, *, long=False, rolling=False):
         key = journal.authorize(req)
         peer = peers.identify(journal,req,key)
         target = legacy or journal
-        opts = {'peer':peer} if peer else {}
+        opts = {'peer':peer,'hint':peers.pace.headers(req)} if peer else {}
         if turn==0:
             with inbox.db() as db:
                 db.execute("BEGIN IMMEDIATE")
@@ -524,7 +568,7 @@ def routes(inbox, *, long=False, rolling=False):
         def heartbeat(turn: int, req: Request):
             if req.headers.get('x-pilot-epoch')!=journal.epoch:
                 raise HTTPException(409,'Pilot changed')
-            return journal.heartbeat(journal.authorize(req),turn)
+            return journal.heartbeat(journal.authorize(req),turn,peers.pace.headers(req))
 
         @api.get('/mirror/{kind}/{version}')
         def mirror(kind: str, version: int, req: Request):
@@ -539,7 +583,7 @@ def routes(inbox, *, long=False, rolling=False):
                             headers={'Cache-Control':'private, no-store'})
 
     @api.put('/turn/{turn}/{pos}')
-    async def put(turn: int, pos: int, req: Request):
+    async def put(turn: int, pos: int, req: Request, background: BackgroundTasks):
         key = await asyncio.to_thread(journal.authorize,req)
         target = lookup(key)
         if req.headers.get('x-pilot-epoch') != target.epoch:
@@ -561,5 +605,6 @@ def routes(inbox, *, long=False, rolling=False):
                 raise HTTPException(400, 'Short body')
             return await asyncio.to_thread(append,target,key,turn,pos,size,
                                            req.headers.get('x-packet-sha256',''),bytes(data),
-                                           req.headers.get('x-seneca-profile',''))
+                                           req.headers.get('x-seneca-profile',''),
+                                           lambda *args: background.add_task(compare_later,*args))
     return api

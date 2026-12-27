@@ -168,6 +168,8 @@ def async_status(name, **d):
     elif name=='peer_role':
         print('Peer check | Recomputing a block independently.' if d['phase']=='reviewer' else
               'New update | Another participant or the Lab will check this block.',flush=True)
+    elif name=='review_ended':
+        print('This review expired or was reassigned. Moving on without uploading it.',flush=True)
     elif name=='submitted':
         print(f"Sent {d['steps']}/{d['total']} blocks. Verification runs separately.")
     elif name=='result':
@@ -201,7 +203,7 @@ def async_test(receipt, *, peer=False, target='auto'):
         if peer:
             available(peer=True)
             print('Peer checks | Share backend, memory tier and BF16 or FP32 profile with SENECA.')
-            print('Each block can train or independently check a previous block. Only one update counts.')
+            print('Share rounded tokens/s and step progress to match reviewers. Only one update counts.')
             print('Checks use the same starting weights and sample. Your upload stays private until accepted.')
         else:
             available()
@@ -338,7 +340,7 @@ def main():
     repeat=sys.argv[1:]==['--repeat']
     if sys.argv[1:] and not repeat:
         raise RuntimeError('Use --spk3-check, --tune, --live-compare, --async, --async-results, --compare, --send-comparison, --repeat, --setup, --check, --results or no arguments.')
-    print('SENECA  |  Crowd-v1.7  |  GPU study   |   Beta 4.15\n')
+    print('SENECA  |  Crowd-v1.7  |  GPU study   |   Beta 4.16\n')
     print('For a local memory test use TUNE.cmd or bash start.sh --tune.')
     print('Compare clients 4.49 and 4.60 locally with LIVE-COMPARE.cmd or bash start.sh --live-compare.')
     print('For the longer asynchronous run, use ASYNC.cmd or bash start.sh --async.')

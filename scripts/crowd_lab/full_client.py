@@ -115,6 +115,7 @@ class Pilot:
     def __init__(self, folder, assignment):
         self.folder = folder
         self.assignment = assignment
+        self.progress = None
 
     def prepare(self, wd):
         for item in self.assignment['history']:
@@ -277,18 +278,48 @@ def encode_block(launch, dest, best, relay, check, placement):
     return trial
 
 
+def pace_headers(steps=None, speed=None):
+    """Report only coarse speed and block progress after standalone consent."""
+    headers={'X-Seneca-Pace':'v1'}
+    if type(steps) is int and 0<=steps<=SPEC['steps']:
+        headers['X-Seneca-Steps']=str(steps)
+    if type(speed) in (float,int) and 0<speed<=200000:
+        unit=100 if speed>=1000 else 10
+        headers['X-Seneca-Tps']=str(max(1,unit*round(speed/unit)))
+    return headers
+
+
+class _ReviewEnded(Exception):
+    """This turn is terminal. Do not retry its upload or abort the session."""
+
+
 def submit_turn(root,ticket,turn,launch,check,event,epoch=None,placement=None,monitor=None):
+    try:
+        return _submit_turn(root,ticket,turn,launch,check,event,epoch,placement,monitor)
+    except _ReviewEnded as ended:
+        folder=session_dir(root,ticket)/ended.args[0]
+        (folder/str(turn)/'packet.bin').unlink(missing_ok=True)
+        event('review_ended')
+        return folder
+
+
+def _submit_turn(root,ticket,turn,launch,check,event,epoch,placement,monitor):
     from benchmark import calibrate
     check()
     backend=getattr(getattr(placement,'cache',None),'peer_backend',None)
+    share=backend and getattr(placement.cache,'share_pace',False)
     if backend:
         profile=placement.prepare(launch,check)
+        extra={}
+        if share:
+            rates=getattr(placement.cache,'peer_rates',{})
+            extra=pace_headers(speed=rates.get(profile))
         if (backend not in ('CUDA','ROCM','CPU','MPS') or profile not in ASYNC_PROFILES
                 or (backend=='CPU')!=(profile=='torch-cpu') or (backend=='MPS')!=(profile=='torch-mps')):
             raise Nope('Missing peer profile')
         assignment=request(f'turn/{turn}',ticket,body=b'',headers={
             'X-Seneca-Peer':'blind-v1','X-Seneca-Backend':backend,'X-Seneca-Profile':profile,
-            'X-Seneca-Memory':placement.cache.memory_tier,'X-Seneca-Trainer':RELEASE})
+            'X-Seneca-Memory':placement.cache.memory_tier,'X-Seneca-Trainer':RELEASE,**extra})
         if assignment.get('role') not in ('producer','reviewer'):
             raise Nope('Server did not confirm peer mode')
         event('peer_role',phase=assignment['role'])
@@ -300,19 +331,28 @@ def submit_turn(root,ticket,turn,launch,check,event,epoch=None,placement=None,mo
             or (epoch and epoch!=assignment['epoch'])):
         raise Nope('Pilot changed')
     epoch=assignment['epoch']
-    if assignment.get('role')=='reviewer' and assignment['state']=='uploading':
+    paced=share and assignment.get('pace')=='v1'
+    if (paced or assignment.get('role')=='reviewer') and assignment['state']=='uploading':
         # Downloads and compilation may each outlast a lease. Only the
         # foreground client may extend it, up to the coordinator's hard cap.
         original_check=check
         next_beat=0
+        relay=None
         def check():
             nonlocal next_beat
             original_check()
             if time.monotonic()>=next_beat:
-                reply=request(f'peer/{turn}/heartbeat',ticket,body=b'',headers={'X-Pilot-Epoch':epoch})
+                headers={'X-Pilot-Epoch':epoch}
+                if paced:
+                    frame=getattr(relay,'progress',None) or {}
+                    headers.update(pace_headers(frame.get('steps'),frame.get('speed')))
+                reply=request(f'peer/{turn}/heartbeat',ticket,body=b'',headers=headers)
+                if (paced and assignment['role']=='reviewer' and reply.get('active') is False
+                        and reply.get('state')=='failed'):
+                    raise _ReviewEnded(epoch)
                 if reply.get('active') is not True:
                     raise Nope('Review no longer active')
-                next_beat=time.monotonic()+45
+                next_beat=time.monotonic()+(15 if paced else 45)
         check()
         original_launch=launch
         def launch(*args,**kwargs):
@@ -353,6 +393,12 @@ def submit_turn(root,ticket,turn,launch,check,event,epoch=None,placement=None,mo
                         or trial.get('precision')!=precision(best) or trial.get('steps')!=SPEC['steps']):
                     packet.unlink()
                     raise Nope('Peer profile changed during computation')
+                if paced:
+                    rates[best]=trial.get('tok_s')
+                    placement.cache.peer_rates=rates
+                    relay.progress=dict(steps=SPEC['steps'],speed=trial.get('tok_s'))
+                    next_beat=0
+                    check()
                 if backend:
                     save(dest/'plan.json',dict(plan,backend=backend,role=assignment['role'],trainer=RELEASE))
             if placement and placement.cache and placement.direct:

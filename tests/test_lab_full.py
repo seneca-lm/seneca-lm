@@ -780,12 +780,323 @@ def test_old_prefix_and_late_peer(peer_lab,numeric):
     assert lab.checks(a)[0]['lag']==1 and lab.j.available()['version']==3
 
 
-def test_peer_102_updates_use_102_blocks_across_restarts(peer_lab,numeric,monkeypatch):
+@pytest.fixture
+def paced(peer_lab,monkeypatch):
+    monkeypatch.setenv('SENECA_LAB_SPEED_MATCHING','1')
+    clock=[time.time()]
+    monkeypatch.setattr(time,'time',lambda:clock[0])
+    def user(name,rate=None,device='CUDA',case='fla-tuned'):
+        headers=peer_lab.user(name,device,case)
+        headers['X-Seneca-Pace']='v1'
+        if rate:
+            headers['X-Seneca-Tps']=str(rate)
+        return headers
+    return peer_lab,clock,user
+
+
+@pytest.mark.parametrize('first',['producer','reviewer','concurrent'])
+def test_parallel_checks_either_order(paced,numeric,first):
+    lab,clock,user=paced
+    a,b=user('p',4000,'ROCM'),user('r',6000)
+    source=lab.assign(a).json()
+    clock[0]+=2
+    review=lab.assign(b).json()
+    assert source['role']=='producer' and review['role']=='reviewer'
+    assert source['pace']==review['pace']=='v1'
+    assert all(source[x]==review[x] for x in ('block','base','snapshot','history'))
+    assert lab.assign(a,1).status_code==409
+    assert lab.assign(b).json()==review
+    assert 'rate' not in review and 'prior' not in review and review['sha'] is None
+    clock[0]+=55
+    data=numeric()
+    if first=='concurrent':
+        with ThreadPoolExecutor(2) as pool:
+            replies=list(pool.map(lambda h:lab.send(h,data),[a,b]))
+        assert all(r.status_code==200 for r in replies)
+    else:
+        early,late=(a,b) if first=='producer' else (b,a)
+        assert lab.send(early,data).json()['state']==('running' if early==a else 'comparing')
+        assert lab.j.available()['version']==0 and api.claim(lab.j) is None
+        assert lab.http.get(lab.base+'/packet/1/0',headers=late).status_code==403
+        assert lab.assign(early,1).json()['base']==0
+        clock[0]+=20
+        # Response acknowledges the sealed packet before the background comparison.
+        assert lab.send(late,data).json()['state']==('comparing' if late==b else 'running')
+    assert lab.send(b,data).json()['state']=='matched'
+    assert lab.send(a,data).json()['accepted']==1
+    assert lab.j.available()['version']==1 and lab.checks(b)[0]['accepted'] is None
+    with lab.j.write() as db:
+        row=db.execute('SELECT * FROM lab_peer_latency').fetchone()
+        assert row['parallel']==row['within_one_block']==1
+        assert db.execute('SELECT COUNT(*) FROM parts WHERE id<0').fetchone()[0]==0
+
+
+@pytest.mark.parametrize('speed,delay,eligible',[(8000,0,True),(8100,1,True),(7900,44,False),
+                                                 (6400,45,True),(6399,90,False),(2500,120,False)])
+def test_match_speed_boundaries(paced,speed,delay,eligible):
+    lab,clock,user=paced
+    lab.assign(user('source',8000,'ROCM'))
+    clock[0]+=delay
+    assert (lab.assign(user('other',speed)).json()['role']=='reviewer')==eligible
+
+
+def test_prioritize_uploaded_work_and_skip_slow(paced,numeric):
+    lab,clock,user=paced
+    a,b,c=[user(x,s,'ROCM') for x,s in [('a',4000),('b',9000),('c',5000)]]
+    for h in (a,b,c):
+        assert lab.assign(h).json()['role']=='producer'
+    clock[0]+=25
+    lab.send(b,numeric())
+    lab.send(c,numeric(2))
+    assert lab.assign(user('r',6000)).json()['block']==2
+    assert lab.assign(user('r2',6000)).json()['block']==0
+    assert lab.assign(user('r3',10000)).json()['block']==1
+
+
+def test_peer_legacy_rates_and_cold_start(paced,numeric):
+    lab,clock,user=paced
+    a,b=lab.user('a'),lab.user('b','CUDA')
+    assert 'pace' not in lab.assign(a).json()
+    assert lab.assign(b).json()['role']=='reviewer'
+    clock[0]+=40
+    lab.send(a,numeric())
+    clock[0]+=80
+    lab.send(b,numeric())
+    assert lab.assign(a,1).json()['role']=='producer'
+    clock[0]+=60
+    assert lab.assign(b,1).json()['role']=='producer'  # 2731 vs 8192 effective tok/s
+    with lab.j.write() as db:
+        assert db.execute('SELECT prior FROM peer_timing WHERE id=2').fetchone()[0]==8192
+
+
+def test_no_speculative_cpu_or_mixed_precision(paced,monkeypatch):
+    lab,clock,user=paced
+    monkeypatch.setenv('SENECA_LAB_MIXED_PRECISION','1')
+    lab.assign(user('p',None,'ROCM'))
+    assert lab.assign(user('cpu',None,'CPU','torch-cpu')).json()['role']=='producer'
+    assert lab.assign(user('fp',None,'CUDA','torch-fp32')).json()['role']=='producer'
+    assert lab.assign(user('other')).json()['block']==0
+
+
+def test_speed_advisory_only_and_independence(paced,numeric):
+    lab,clock,user=paced
+    a=user('a',5000,'ROCM')
+    lab.assign(a)
+    assert lab.assign(user('a',10000)).json()['role']=='producer'
+    b=user('b',10000)
+    assert lab.assign(b).json()['role']=='reviewer'
+    assert lab.send(b,numeric(-1)).json()['state']=='comparing'
+    assert lab.send(a,numeric()).json()['state']=='running'
+    assert lab.checks(a)[0]['state']=='queued' and lab.checks(b)[0]['state']=='disputed'
+    assert lab.j.available()['version']==0 and api.claim(lab.j)['block']==0
+
+
+def test_replace_slow_only_if_gain_is_large(paced,numeric):
+    lab,clock,user=paced
+    a,b=user('a',8000,'ROCM'),user('b',9000)
+    lab.assign(a)
+    lab.assign(b)
+    clock[0]+=42
+    lab.send(a,numeric())
+    assert lab.beat({**b,'X-Seneca-Steps':'8','X-Seneca-Tps':'1500'}).status_code==200
+    assert lab.assign(user('slow',1000)).json()['role']=='producer'
+    c=user('fast',10000)
+    assert lab.assign(c).json()['block']==0
+    assert lab.beat(b).json()==dict(active=False,state='failed')
+    assert lab.send(b,numeric()).json()['state']=='failed'
+    assert lab.send(c,numeric()).json()['state']=='comparing'
+    assert lab.j.available()['version']==1
+
+
+def test_no_preemption_near_completion(paced):
+    lab,clock,user=paced
+    a,b=user('a',8000,'ROCM'),user('b',8000)
+    lab.assign(a)
+    lab.assign(b)
+    assert lab.beat({**b,'X-Seneca-Steps':'39','X-Seneca-Tps':'1000'}).status_code==200
+    assert lab.assign(user('better',10000)).json()['role']=='producer'
+    assert lab.beat(b).status_code==200
+
+
+@pytest.mark.parametrize('stuck',[True,False])
+def test_inflight_dropout_and_replacement(paced,numeric,stuck):
+    lab,clock,user=paced
+    a,b=user('a',4000,'ROCM'),user('b',6000)
+    lab.assign(a)
+    lab.assign(b)
+    frame={**b,'X-Seneca-Steps':'8','X-Seneca-Tps':'5900'}
+    lab.beat(frame)
+    clock[0]+=150
+    if stuck:
+        assert lab.beat(frame).status_code==200
+    assert lab.beat(a).status_code==200
+    clock[0]+=92
+    assert lab.assign(user('b',6000)).json()['role']=='producer'
+    c=user('c',7000)
+    assert lab.assign(c).json()['block']==0
+    assert lab.checks(b)[0]['state']=='failed'
+    assert lab.send(a,numeric()).json()['state']=='running'
+    clock[0]+=245
+    assert api.claim(lab.j)['block']==0  # two leases exhausted
+
+
+def test_orphan_and_late_source(paced,numeric):
+    lab,clock,user=paced
+    a,b=user('a',4000,'ROCM'),user('b',6000)
+    lab.assign(a)
+    lab.assign(b)
+    assert lab.send(b,numeric()).json()['state']=='comparing'
+    clock[0]+=241
+    assert lab.checks(b)[0]['state']=='comparing'
+    clock[0]+=3600
+    assert lab.checks(b)[0]['state']=='failed' and api.claim(lab.j) is None
+    assert lab.send(a,numeric()).json()['state']=='queued'
+    clock[0]+=181
+    assert api.claim(lab.j)['block']==0
+
+
+def test_pace_opt_in_and_bounds(paced):
+    lab,clock,user=paced
+    a=user('a',10000,'ROCM')
+    assert lab.assign({**a,'X-Seneca-Tps':'nan'}).status_code==400
+    assert lab.assign({**a,'X-Seneca-Tps':'0'}).status_code==400
+    lab.assign(a)
+    assert lab.beat({**a,'X-Seneca-Steps':'41'}).status_code==400
+    assert lab.beat({**a,'X-Seneca-Steps':'9'}).status_code==200
+    assert lab.beat({**a,'X-Seneca-Steps':'6','X-Seneca-Tps':'42'}).status_code==200
+    b=lab.user('b')
+    assert 'pace' not in lab.assign(b).json()
+    assert lab.beat({**b,'X-Seneca-Pace':'v1'}).status_code==409
+    with lab.j.write() as db:
+        row=db.execute('SELECT steps,rate FROM peer_timing WHERE id=1').fetchone()
+        assert tuple(row)==(9,10000)
+
+
+def test_paced_client_yields_reassigned_turn(paced,numeric,monkeypatch,tmp_path):
+    import importlib
+    from pathlib import Path
+    import sys
+    from types import SimpleNamespace
+    harness=Path(__file__).parents[1]/'scripts/crowd_lab'
+    monkeypatch.syspath_prepend(str(harness))
+    monkeypatch.syspath_prepend(str(harness/'kit'))
+    monkeypatch.setitem(sys.modules,'full_wire',wire)
+    monkeypatch.delitem(sys.modules,'full_client',raising=False)
+    client=importlib.import_module('full_client')
+    lab,clock,user=paced
+    a=user('source',8000,'ROCM')
+    lab.assign(a)
+    ticket=user('b')['Authorization'].split()[1]
+    beats=[]
+    class Opener:
+        def open(self,req,timeout):
+            path=req.full_url.split('/full-long')[1]
+            headers=dict(req.header_items())
+            if path.endswith('/heartbeat'):
+                beats.append(headers)
+            res=lab.http.request(req.method,lab.base+path,headers=headers,content=req.data)
+            assert res.status_code==200,res.status_code
+            return io.BytesIO(res.content)
+    monkeypatch.setattr(client.urllib.request,'build_opener',lambda *args:Opener())
+    # Only the client clock advances here. TestClient's event loop uses a real clock.
+    monkeypatch.setattr(client,'time',SimpleNamespace(monotonic=lambda:clock[0]))
+    cache=SimpleNamespace(peer_backend='CUDA',memory_tier='medium',share_pace=True,
+                          peer_rates={'fla-tuned':8040},quick=lambda *a,**kw:'fla-tuned')
+    events=[]
+    def launch(dest,n,profile,relay,**kwargs):
+        assert relay.assignment['role']=='reviewer'
+        relay.progress=dict(steps=8,speed=1511.111)
+        clock[0]+=40
+        kwargs['progress_check']()
+        assert lab.assign(user('fast',10000)).json()['block']==0
+        clock[0]+=16
+        kwargs['progress_check']()
+        pytest.fail('A replaced worker should be stopped')
+    plan=client.AsyncPlan(tmp_path,launch,lambda:None,cache=cache,optimize=False,direct=True)
+    folder=client.submit_turn(tmp_path,ticket,0,launch,lambda:None,lambda name,**d:events.append(name),
+                              placement=plan)
+    assert folder.name==lab.j.epoch and events[-1]=='review_ended'
+    assert beats[1]['X-seneca-tps']=='1500' and beats[1]['X-seneca-steps']=='8'
+    assert not (folder/'0'/'packet.bin').exists()
+    assert lab.assign({'Authorization':'Bearer '+ticket},1).status_code==200
+    assert lab.j.available()['version']==0
+
+
+def test_feature_toggle_during_parallel_check(paced,numeric,monkeypatch):
+    lab,clock,user=paced
+    assert lab.http.get(lab.base+'/study').json()['speed_matching']=='v1'
+    a,b=user('a',4000,'ROCM'),user('b',6000)
+    lab.assign(a)
+    lab.assign(b)
+    monkeypatch.delenv('SENECA_LAB_SPEED_MATCHING')
+    assert 'speed_matching' not in lab.http.get(lab.base+'/study').json()
+    assert lab.send(b,numeric()).json()['state']=='comparing'
+    assert lab.send(a,numeric()).json()['state']=='accepted'
+    assert lab.assign(a,1).json()['role']=='producer'
+    assert lab.assign(b,1).json()['role']=='producer'
+
+
+def test_stale_source_never_speculatively_assigned(paced,numeric):
+    lab,clock,user=paced
+    a=user('a',4000,'ROCM')
+    lab.assign(a)
+    clock[0]+=241
+    assert lab.assign(user('b',6000)).json()['role']=='producer'
+    assert lab.send(a,numeric()).json()['state']=='queued'
+    # The producer's upload is fresh evidence even if it sent no heartbeat.
+    assert lab.assign(user('c',6000)).json()['block']==0
+
+
+def test_background_comparison_crash_releases_original(paced,numeric,monkeypatch):
+    lab,clock,user=paced
+    a,b=user('a',4000,'ROCM'),user('b',6000)
+    lab.assign(a)
+    lab.assign(b)
+    delayed=[]
+    monkeypatch.setattr(api,'finish_review',lambda *args:delayed.append(args))
+    lab.send(b,numeric())
+    lab.send(a,numeric())
+    assert len(delayed)==1 and lab.j.available()['version']==0
+    assert lab.assign(a,1).json()['base']==0
+    assert lab.assign(b,1).json()['base']==0
+    clock[0]+=241
+    assert lab.checks(a)[0]['state']=='queued'
+    assert lab.checks(b)[0]['state']=='failed'
+    clock[0]+=181
+    job=api.claim(lab.j)
+    assert job['block']==0 and api.finish(lab.j,job,numeric())
+    assert lab.j.available()['version']==1
+
+
+def test_paced_solo_and_trusted_fallback(paced,numeric):
+    lab,clock,user=paced
+    a=user('a',8000,'ROCM')
+    lab.assign(a)
+    clock[0]+=41
+    assert lab.send(a,numeric()).json()['state']=='queued'
+    assert lab.assign(a,1).json()['block']==1
+    clock[0]+=179
+    assert api.claim(lab.j) is None
+    clock[0]+=2
+    job=api.claim(lab.j)
+    assert job['block']==0 and api.finish(lab.j,job,numeric())
+    with lab.j.write() as db:
+        row=db.execute('SELECT * FROM lab_peer_latency').fetchone()
+        assert row['parallel']==0 and row['within_one_block']==0 and row['wait_seconds']==181
+
+
+@pytest.mark.parametrize('parallel',[False,True])
+def test_peer_102_updates_use_102_blocks_across_restarts(peer_lab,numeric,monkeypatch,parallel):
+    if parallel:
+        monkeypatch.setenv('SENECA_LAB_SPEED_MATCHING','1')
     lab=peer_lab
     monkeypatch.setattr(api,'SNAP_BYTES',12)
     for n in range(102):
         if n%3==0:
             a,b=lab.user('source'+str(n)),lab.user('reviewer'+str(n),'CUDA','torch-lean')
+            if parallel:
+                a.update({'X-Seneca-Pace':'v1','X-Seneca-Tps':'4000'})
+                b.update({'X-Seneca-Pace':'v1','X-Seneca-Tps':'9000'})
         if n and n%16==0:
             with lab.j.write() as db:
                 raw=bytes([n])*12
@@ -796,11 +1107,16 @@ def test_peer_102_updates_use_102_blocks_across_restarts(peer_lab,numeric,monkey
         first=lab.assign(a,turn).json()
         assert first['block']==first['base']==n
         data=numeric(1+n/2)
-        assert lab.send(a,data,turn).json()['state']=='queued'
+        if not parallel:
+            assert lab.send(a,data,turn).json()['state']=='queued'
         second=lab.assign(b,turn).json()
         assert second['role']=='reviewer'
         assert all(first[k]==second[k] for k in ('block','base','snapshot','history'))
-        assert lab.send(b,data,turn).json()['state']=='matched'
+        if parallel:
+            assert lab.send(b,data,turn).json()['state']=='comparing'
+            assert lab.send(a,data,turn).json()['state']=='running'
+        else:
+            assert lab.send(b,data,turn).json()['state']=='matched'
         assert lab.j.available()['version']==n+1
     assert lab.assign(lab.user('late')).status_code==410
     with lab.j.write() as db:

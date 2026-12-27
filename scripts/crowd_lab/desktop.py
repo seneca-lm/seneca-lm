@@ -208,6 +208,8 @@ def execute(app, mode, install, check, display=None, *, repeat=False, stop=None,
                 cache.configure(async_profile(exe))
             if peer:
                 from setup_env import selected_backend
+                # Only the standalone peer prompt includes progress sharing.
+                cache.share_pace=bool(target)
                 cache.peer_backend=selected_backend(exe)
                 if cache.peer_backend not in ('CUDA','ROCM','CPU','MPS') or not cache.memory_tier:
                     raise Nope('No supported peer backend detected.')

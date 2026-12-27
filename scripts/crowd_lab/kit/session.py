@@ -159,6 +159,8 @@ def _attempt(python,cache,out,scratch,n,check,extra,case,relay,tuning,attention)
                     if relay:
                         relay.pump(wd)
                     view.refresh(out/'run.log',elapsed)
+                    if relay is not None and hasattr(relay,'progress'):
+                        relay.progress=view.frame
                     if adaptive and view.frame and view.frame.get('steps',0)>last_count:
                         last_count=view.frame['steps']
                         limit=block_limit(case,n,view.frame,elapsed)

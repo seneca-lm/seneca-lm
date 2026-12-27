@@ -4,6 +4,7 @@ import secrets
 
 from fastapi import HTTPException
 
+from seneca.coordinator import lab_pace as pace
 from seneca.coordinator.lab_async import PROBES
 from seneca.coordinator.lab_intake import TRAINER_460, digest
 
@@ -46,6 +47,7 @@ def setup(db):
 
 def reporting(db):
     """Private, live aggregates. Count only completed comparisons in the pass rate."""
+    pace.setup(db)
     db.execute("""CREATE VIEW IF NOT EXISTS lab_peer_rates AS
         WITH outcomes AS (
             SELECT a.backend AS producer, a.profile AS producer_profile,
@@ -96,24 +98,37 @@ def register(db, number, identity, source=None, deadline=0):
                (number, *identity, source, deadline))
 
 
-def assign(db, key, turn, identity, now):
+def assign(db, key, turn, identity, now, speed=None, hint=None):
     actor, backend, profile, memory = identity
     # Prefer different accelerators, then different DeltaNet implementations.
     # Do not expose a producer's profile, ticket, digest or unverified delta.
-    row = db.execute("""SELECT t.id,t.base FROM turns t JOIN peer_blocks p USING(id)
-        WHERE t.state='queued' AND t.id>0 AND t.attempts=0 AND p.deadline>?
+    advanced = pace.enabled()
+    rows = db.execute("""SELECT t.id,t.base,t.state,t.owner,p.backend,p.profile,
+            a.seen,a.started,a.rate,a.prior,a.first_part,a.sealed
+        FROM turns t JOIN peer_blocks p USING(id) LEFT JOIN peer_timing a USING(id)
+        WHERE t.id>0 AND t.attempts=0 AND (
+            (t.state='queued' AND p.deadline>?) OR
+            (? AND (t.state='uploading' OR (t.state='running' AND t.owner LIKE 'peer:%'))))
+        AND (SELECT count(*) FROM peer_blocks WHERE source=t.id) < ?
         AND t.client!=? AND p.actor!=? AND (p.backend!=? OR p.profile!=? OR p.memory!=?)
         AND NOT EXISTS (SELECT 1 FROM peer_blocks WHERE source=t.id AND actor=?)
         AND (? OR (p.profile IN (?,?,?))=?)
         ORDER BY p.backend=?,
-                 substr(p.profile,1,instr(p.profile,'-')-1)=?, t.id LIMIT 1""",
-        (now,key,actor,backend,profile,memory,actor,mixed_enabled(),*FP32,profile in FP32,
-         backend,profile.split('-')[0])).fetchone()
+                 substr(p.profile,1,instr(p.profile,'-')-1)=?, t.id""",
+        (now,advanced,MAX_REVIEWS,key,actor,backend,profile,memory,actor,mixed_enabled(),*FP32,
+         profile in FP32,backend,profile.split('-')[0]))
+    row = pace.choose(db,rows,identity,speed,now,FP32) if advanced else rows.fetchone()
     if not row:
         return False
+    if row['owner']:
+        # Only replace an exceptionally slow computation with another ready
+        # volunteer, in the same transaction. Never discard a sealed check.
+        old = db.execute("SELECT id FROM turns WHERE id<0 AND owner=?",(row['owner'],)).fetchone()
+        close(db,old['id'],'failed')
     number = min(0,db.execute('SELECT min(id) FROM turns').fetchone()[0])-1
     owner = 'peer:'+secrets.token_hex(16)
-    db.execute("""UPDATE turns SET state='running',owner=?,until=? WHERE id=?""",
+    db.execute("""UPDATE turns SET state=CASE WHEN state='uploading' THEN state ELSE 'running' END,
+                  owner=?,until=? WHERE id=?""",
                (owner,now+LEASE,row['id']))
     db.execute("""INSERT INTO turns(id,client,turn,base,owner,profile)
                   VALUES(?,?,?,?,?,?)""", (number,key,turn,row['base'],owner,profile))
@@ -121,20 +136,58 @@ def assign(db, key, turn, identity, now):
     # Allow slower clients time for setup and a full block, bounded by admission.
     maximum = 3*3600+1200 if profile in FP32 else MAX_TIME
     register(db,number,identity,row['id'],now+maximum)
+    if advanced:
+        pace.start(db,number,now,speed,hint)
     return True
 
 
 def expire(db, now):
-    expired = db.execute("""SELECT t.id,p.source FROM turns t
+    if pace.enabled():
+        for stalled in pace.stalled(db,now):
+            db.execute("""UPDATE turns SET until=0 WHERE id>0 AND owner=(
+                       SELECT owner FROM turns WHERE id=?)""",(stalled[0],))
+    expired = db.execute("""SELECT t.id,p.source,t.owner FROM turns t
         JOIN peer_blocks p USING(id) JOIN turns s ON s.id=p.source
         WHERE t.id<0 AND t.state IN ('uploading','comparing')
-        AND (s.until<=? OR s.state!='running' OR s.owner IS NOT t.owner)""",(now,)).fetchall()
+        AND (s.until<=? OR s.state NOT IN ('running','uploading') OR s.owner IS NOT t.owner)""",(now,)).fetchall()
     for r in expired:
-        db.execute("UPDATE turns SET state='failed',owner=NULL WHERE id=?",(r['id'],))
-        db.execute('DELETE FROM parts WHERE id=?',(r['id'],))
+        close(db,r['id'],'failed')
+        if not db.execute("""UPDATE turns SET owner=NULL,until=0,
+                state=CASE WHEN state='running' THEN 'queued' ELSE state END
+                WHERE id=? AND owner=? AND state IN ('running','uploading')""",
+                (r['source'],r['owner'])).rowcount:
+            continue
         count = db.execute('SELECT count(*) FROM peer_blocks WHERE source=?',(r['source'],)).fetchone()[0]
         db.execute('UPDATE peer_blocks SET deadline=? WHERE id=?',
                    (now+WAIT if count<MAX_REVIEWS else 0,r['source']))
+
+
+def sealed(db, r, entry, now):
+    """Reserve a sealed replay until its producer arrives. Only the last
+    finisher schedules comparison, under the same writer lock as the seal."""
+    if r['id'] < 0:
+        source = db.execute('SELECT * FROM turns WHERE id=? AND owner=?',
+                            (entry['source'],r['owner'])).fetchone()
+        if source['state']=='uploading':
+            # The reviewer can leave. Bound orphaned evidence independently
+            # of its lease, allowing time for a slower FP32 source.
+            profile = db.execute('SELECT profile FROM peer_blocks WHERE id=?',(source['id'],)).fetchone()[0]
+            cap = 12000 if profile in FP32 else MAX_TIME
+            db.execute('UPDATE turns SET until=? WHERE id=?',(now+cap,source['id']))
+            return 'comparing',None
+        reviewer = r
+    else:
+        if not r['owner']:
+            if enabled():
+                db.execute('UPDATE peer_blocks SET deadline=? WHERE id=?',(now+WAIT,r['id']))
+            return 'queued',None
+        source = r
+        reviewer = db.execute("""SELECT * FROM turns WHERE id<0 AND owner=?
+                               AND state='comparing'""",(r['owner'],)).fetchone()
+        if not reviewer:
+            return 'running',None
+    db.execute('UPDATE turns SET until=? WHERE id=?',(now+LEASE,source['id']))
+    return ('comparing' if r['id']<0 else 'running'),reviewer
 
 
 def renew(db, r, now):
@@ -142,7 +195,7 @@ def renew(db, r, now):
     if not peer or r['id']>=0 or r['state']!='uploading' or peer['deadline']<=now:
         raise HTTPException(409, 'Review expired')
     if not db.execute("""UPDATE turns SET until=? WHERE id=? AND owner=?
-        AND state='running' AND until>?""",
+        AND state IN ('running','uploading') AND until>?""",
         (min(now+LEASE,peer['deadline']),peer['source'],r['owner'],now)).rowcount:
         raise HTTPException(409, 'Review expired')
 
