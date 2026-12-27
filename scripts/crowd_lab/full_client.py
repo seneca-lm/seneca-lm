@@ -1,6 +1,7 @@
 """Fixed SENECA API. The offline GPU process receives only checked numeric packets."""
 import http.client
 import json
+import os
 import re
 import shutil
 from pathlib import Path
@@ -13,9 +14,9 @@ import urllib.request
 
 from full_wire import LONG as SPEC, BASE, LIMIT, SNAP_BYTES, weight
 from online import save
-from protocol import RUN, sha
+from protocol import RELEASE, RUN, sha
 from profiles import PROBES
-from transfer import SITE, EnrollmentFull, NoRedirect, Nope
+from transfer import SITE, EnrollmentFull, NoRedirect, Nope, PeerUnavailable
 
 
 def request(path, ticket=None, *, body=None, headers=None, length=None):
@@ -54,12 +55,14 @@ _part_request = request
 PARALLEL_HISTORY = True
 
 
-def available():
+def available(*,peer=False):
     info = request('study')
     if info.get('spec') != SPEC:
         raise Nope('Extended Async run closed or package incompatible.')
     if info['version'] >= SPEC['versions']:
         raise EnrollmentFull('Extended Async run closed.',phase='closed')
+    if peer and info.get('peers')!='blind-v1':
+        raise PeerUnavailable('Peer checks are currently unavailable. Use regular Async instead.')
 
 
 def history(folder, ticket, assignment, check):
@@ -142,8 +145,11 @@ def read_checks(ticket, *, legacy=False, count=None):
         if row['turn']!=i:
             raise ValueError
         state=row['state']
-        if state in ('accepted','rejected'):
-            counts[state]+=1
+        if state in ('accepted','rejected','matched','disputed'):
+            if state in ('matched','disputed'):
+                counts[state]=counts.get(state,0)+1
+            else:
+                counts[state]+=1
             if state=='accepted' and row['lag']>0:
                 counts['delayed']+=1
             for name in ('controls','sparse','spk3','engram','all'):
@@ -153,7 +159,7 @@ def read_checks(ticket, *, legacy=False, count=None):
                     raise ValueError
                 cosines.append(cosine)
                 ratios.append(ratio)
-        elif state in ('queued','running'):
+        elif state in ('queued','running','comparing'):
             counts['pending']+=1
         elif state in ('closed','failed','uploading'):
             counts['failed']+=1
@@ -161,7 +167,8 @@ def read_checks(ticket, *, legacy=False, count=None):
             raise ValueError
     if count is not None:
         # One letter per submitted block. Never forward receipt IDs or server text.
-        labels={'accepted':'A','rejected':'R','queued':'P','running':'P'}
+        labels={'accepted':'A','rejected':'R','queued':'P','running':'P','comparing':'P',
+                'matched':'V','disputed':'D'}
         counts['phase']=''.join(labels.get(row['state'],'F') for row in rows)
     return dict(total=len(rows),cosine=min(cosines,default=None),
                 ratio=max(ratios,default=None),**counts)
@@ -268,11 +275,42 @@ def encode_block(launch, dest, best, relay, check, placement):
 def submit_turn(root,ticket,turn,launch,check,event,epoch=None,placement=None,monitor=None):
     from benchmark import calibrate
     check()
-    assignment=request(f'turn/{turn}',ticket,body=b'')
+    backend=getattr(getattr(placement,'cache',None),'peer_backend',None)
+    if backend:
+        profile=placement.prepare(launch,check)
+        if backend not in ('CUDA','ROCM') or profile not in PROBES or profile=='torch-production':
+            raise Nope('Missing peer profile')
+        assignment=request(f'turn/{turn}',ticket,body=b'',headers={
+            'X-Seneca-Peer':'blind-v1','X-Seneca-Backend':backend,'X-Seneca-Profile':profile,
+            'X-Seneca-Memory':placement.cache.memory_tier,'X-Seneca-Trainer':RELEASE})
+        if assignment.get('role') not in ('producer','reviewer'):
+            raise Nope('Server did not confirm peer mode')
+        event('peer_role',phase=assignment['role'])
+    else:
+        assignment=request(f'turn/{turn}',ticket,body=b'')
+        if assignment.get('role')=='reviewer':
+            raise Nope('Resume this session with ASYNC-PEER.')
     if (not re.fullmatch('[a-f0-9]{32}',assignment['epoch'])
             or (epoch and epoch!=assignment['epoch'])):
         raise Nope('Pilot changed')
     epoch=assignment['epoch']
+    if assignment.get('role')=='reviewer' and assignment['state']=='uploading':
+        # Downloads and compilation may each outlast a lease. Only the
+        # foreground client may extend it, up to the coordinator's hard cap.
+        original_check=check
+        next_beat=0
+        def check():
+            nonlocal next_beat
+            original_check()
+            if time.monotonic()>=next_beat:
+                reply=request(f'peer/{turn}/heartbeat',ticket,body=b'',headers={'X-Pilot-Epoch':epoch})
+                if reply.get('active') is not True:
+                    raise Nope('Review no longer active')
+                next_beat=time.monotonic()+45
+        check()
+        original_launch=launch
+        def launch(*args,**kwargs):
+            return original_launch(*args,**kwargs,progress_check=check)
     folder=session_dir(root,ticket)/epoch
     folder.mkdir(parents=True,exist_ok=True)
     dest=folder/str(turn)
@@ -290,7 +328,8 @@ def submit_turn(root,ticket,turn,launch,check,event,epoch=None,placement=None,mo
             history(folder, ticket, dict(assignment, _cache=root.parent/'async-cache-v3',
                                          _event=event), check)
             dest.mkdir(exist_ok=True)
-            save(dest/'plan.json',dict(profile=best,block=assignment['block'],history=assignment['history'],snapshot=assignment.get('snapshot')))
+            plan=dict(profile=best,block=assignment['block'],history=assignment['history'],snapshot=assignment.get('snapshot'))
+            save(dest/'plan.json',plan)
             relay=Pilot(folder,assignment)
             started=time.monotonic()
             trial=encode_block(launch,dest,best,relay,check,placement)
@@ -303,6 +342,12 @@ def submit_turn(root,ticket,turn,launch,check,event,epoch=None,placement=None,mo
                     placement.cache.forget()
                     raise ProfileFailed('GPU block failed. Try Optimize or check your VRAM limit.')
                 raise Nope('Incomplete local update')
+            if backend:
+                if (trial.get('backend')!=backend or trial.get('kernel')!=best.split('-')[0]
+                        or trial.get('precision')!='bf16' or trial.get('steps')!=SPEC['steps']):
+                    packet.unlink()
+                    raise Nope('Peer profile changed during computation')
+                save(dest/'plan.json',dict(plan,backend=backend,role=assignment['role'],trainer=RELEASE))
             if placement and placement.cache and placement.direct:
                 # Direct has no local probe. Only remember a completed GPU block.
                 placement.cache.remember(best)
@@ -313,6 +358,8 @@ def submit_turn(root,ticket,turn,launch,check,event,epoch=None,placement=None,mo
         size=packet.stat().st_size
         digest=sha(packet)
         if (best not in PROBES or best=='torch-production' or
+                (backend and (plan.get('backend'),plan.get('role'),best,plan.get('trainer'))!=
+                 (backend,assignment['role'],profile,RELEASE)) or
                 plan['block']!=assignment['block'] or plan.get('snapshot')!=assignment.get('snapshot') or plan['history']!=assignment['history']
                 or assignment['profile'] not in (None,best)
                 or assignment['sha'] not in (None,digest) or not BASE<size<=LIMIT
@@ -328,9 +375,9 @@ def submit_turn(root,ticket,turn,launch,check,event,epoch=None,placement=None,mo
                              'X-Seneca-Profile':best,'Content-Type':'application/octet-stream'})
                 if reply['offset']!=f.tell():
                     raise Nope('Upload position changed')
-        if reply['state'] not in ('queued','running','accepted','rejected','failed'):
+        if reply['state'] not in ('queued','running','accepted','rejected','failed','matched','disputed','comparing'):
             raise Nope('Missing verification receipt')
-    elif assignment['state'] not in ('queued','running','accepted','rejected','failed'):
+    elif assignment['state'] not in ('queued','running','accepted','rejected','failed','matched','disputed','comparing'):
         raise Nope('Pilot closed')
     packet.unlink(missing_ok=True)
     event('submitted',steps=turn+1,total=SPEC['turns'])
@@ -360,22 +407,28 @@ def participate(root,ticket,launch,check,event,*,tune_memory=False,cache=None,di
     return True
 
 
-def study_folder(root, start):
-    """Preserve old receipts. A new consent can resume or start a fresh ticket."""
-    folder = root/'full-long'
-    if not start and not (folder/'session.token').exists():
-        return root/'full-study'
-    return folder
+def study_folder(root, start, *, peer=False):
+    """Keep consent scopes independent, including partially uploaded turns."""
+    if start:
+        return root/('full-peer' if peer else 'full-long')
+    folders = [root/'full-long', root/'full-peer']
+    return max((p for p in folders if (p/'session.token').is_file()),
+               key=lambda p: (p/'session.token').stat().st_mtime_ns,
+               default=root/'full-study')
 
 
 def reserve(app,root):
     if not (root/'finished').is_file():
-        return app.reserve(root,mode='async')
+        result=app.reserve(root,mode='async')
+        # Receipts follow the last successful reservation, including resumes.
+        if (root/'session.token').is_file():
+            os.utime(root/'session.token',None)
+        return result
     # Reserve first, so a daily enrollment limit never loses a receipt.
     with tempfile.TemporaryDirectory(dir=root.parent) as temp:
         path=Path(temp)
         result=app.reserve(path,mode='async')
-        root.rename(root.with_name('full-long-'+secrets.token_hex(8)))
+        root.rename(root.with_name(root.name+'-'+secrets.token_hex(8)))
         root.mkdir(mode=0o700)
         (path/'session.token').replace(root/'session.token')
         return result

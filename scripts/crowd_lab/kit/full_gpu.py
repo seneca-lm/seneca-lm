@@ -21,7 +21,7 @@ def constant_centroids(spk2, steps):
 
     def quantise(values):
         codes, cents = original(values)
-        # The pinned 4.55 trainer substitutes sigma=1 for zero spread.
+        # The pinned 4.60 trainer substitutes sigma=1 for zero spread.
         # Its empty bins then exceed the wire limit even for all-zero data.
         # Retain every referenced value and let the usual decoder check it.
         if codes.size and np.all(values == values[0]) and np.isfinite(cents).all():

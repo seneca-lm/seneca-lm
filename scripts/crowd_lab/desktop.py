@@ -13,9 +13,9 @@ from pathlib import Path
 from benchmark import run
 from profiles import LAB
 from study import PLAN
-from transfer import EnrollmentFull, Nope
+from transfer import EnrollmentFull, Nope, PeerUnavailable
 
-MODES = ('speed', 'controls', 'reference', 'all', 'pilot', 'pilot_direct', 'pilot_optimize')
+MODES = ('speed', 'controls', 'reference', 'all', 'pilot', 'pilot_direct', 'pilot_optimize', 'pilot_peer')
 
 
 def event(name, **fields):
@@ -77,8 +77,11 @@ def show_checks(app, root):
         event('checks_unavailable')
 
 
-def execute(app, mode, install, check, display=None, *, repeat=False, stop=None):
+def execute(app, mode, install, check, display=None, *, repeat=False, stop=None, peer=False):
     notify = display or event
+    if mode=='pilot_peer':
+        peer=True
+        mode='pilot_direct'
     startup = mode
     if mode in ('pilot_optimize','pilot_direct'):
         mode = 'pilot'
@@ -107,9 +110,12 @@ def execute(app, mode, install, check, display=None, *, repeat=False, stop=None)
             return
         if mode == 'pilot':
             from full_client import available,study_folder
-            available()
+            if peer:
+                available(peer=True)
+            else:
+                available()
             # Keep full updates and their enrollment separate from the reference receipt.
-            root = study_folder(root,True)
+            root = study_folder(root,True,peer=peer)
             root.mkdir(mode=0o700, exist_ok=True)
         notify('setup')
         exe = app.choose(app.WORK, install=install)
@@ -189,7 +195,13 @@ def execute(app, mode, install, check, display=None, *, repeat=False, stop=None)
                 stop = threading.Event()
                 if display is getattr(app,'async_status',None) and display is not None:
                     async_run.terminal_stop(stop)
-            async_run.run(app,root,launch,check,notify,ProfileCache(app.WORK,exe),startup,repeat,stop)
+            cache=ProfileCache(app.WORK,exe)
+            if peer:
+                from setup_env import selected_backend
+                cache.peer_backend=selected_backend(exe)
+                if cache.peer_backend not in ('CUDA','ROCM') or not cache.memory_tier:
+                    raise Nope('No supported peer backend detected.')
+            async_run.run(app,root,launch,check,notify,cache,startup,repeat,stop)
             return
         else:
             ticket, reply = app.reserve(root)
@@ -224,7 +236,7 @@ def main(app, args):
     from async_profile import EncodeFailed, ProfileFailed
     if (len(args) != 3 or args[0] not in (*MODES,'receipt','pilot_receipt') or args[1] not in ('existing','install','ask')
             or (args[2] != 'consent-v1' and not (args[2]=='repeat-v1' and
-                args[0] in ('pilot','pilot_direct','pilot_optimize')))):
+                args[0] in ('pilot','pilot_direct','pilot_optimize','pilot_peer')))):
         raise SystemExit(2)
     if os.name != 'nt':
         os.umask(0o077)
@@ -255,6 +267,9 @@ def main(app, args):
         sys.exit(3)
     except EnrollmentFull as exc:
         event('enrollment_limit', **exc.details)
+        sys.exit(3)
+    except PeerUnavailable:
+        event('peer_unavailable')
         sys.exit(3)
     except Nope:
         event('unavailable')

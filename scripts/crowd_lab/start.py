@@ -30,7 +30,7 @@ def shared_folder():
 
 
 from lab_attention import requested
-FOLDER=shared_folder()/('trainer-4.55-cudnn' if requested() else 'trainer-4.55')
+FOLDER=shared_folder()/('trainer-4.60-cudnn' if requested() else 'trainer-4.60')
 SLICE='9d52d2134c9a1df87d7a65c2ed305a4c3ff0480b4b992b56b2ab39ac73e733de'
 DATA_URL=f'https://huggingface.co/datasets/CrowdGPT/CrowdGPT-v2-600B/resolve/{DATA}/chunks/chunk_0072.bin'
 
@@ -148,6 +148,8 @@ def async_status(name, **d):
             if d.get('eta'):
                 print(f"Estimated GPU time left this session: ~{(d['eta']+59)//60} min (excludes transfers).",flush=True)
     elif name=='verification':
+        if 'matched' in d or 'disputed' in d:
+            print(f"Peer reviews | {d.get('matched',0)} matched, {d.get('disputed',0)} referred to the Lab.")
         print(f"Checked so far | {d['accepted']} passed, {d['pending']} pending, "
               f"{d['rejected']} mismatched, {d['failed']} incomplete.",flush=True)
     elif name=='finishing':
@@ -163,11 +165,16 @@ def async_status(name, **d):
         print('Async | Update outside the numeric limit. Retrying this block once with FP32 Adam in system RAM.',flush=True)
     elif name=='stage' and d.get('phase') in ('tuned','fallback'):
         print('Async | '+('Tuned memory plan' if d['phase']=='tuned' else 'Retry on original plan'),flush=True)
+    elif name=='peer_role':
+        print('Peer check | Recomputing a block independently.' if d['phase']=='reviewer' else
+              'New update | Another participant or the Lab will check this block.',flush=True)
     elif name=='submitted':
-        print(f"Sent {d['steps']}/{d['total']} updates. Verification runs separately.")
+        print(f"Sent {d['steps']}/{d['total']} blocks. Verification runs separately.")
     elif name=='result':
         print(f"{d['case']}  {d['speed']:,.0f} tok/s  {d['reserved']:.2f} GiB  CE {d['loss']:.4f}")
     elif name=='full_checks':
+        if 'matched' in d or 'disputed' in d:
+            print(f"Peer reviews | {d.get('matched',0)} matched, {d.get('disputed',0)} referred to the Lab.")
         print(f"Verified {d['accepted']}, pending {d['pending']}, rejected {d['rejected']}, failed {d['failed']}.")
         if d['pending']:
             print('You can close this window. Run ASYNC-RESULTS.cmd or bash start.sh --async-results later.')
@@ -182,7 +189,7 @@ def async_status(name, **d):
         print('Checking model files and downloading verified updates as needed...',flush=True)
 
 
-def async_test(receipt):
+def async_test(receipt, *, peer=False):
     import desktop
     import async_run
     repeat=False
@@ -191,7 +198,13 @@ def async_test(receipt):
         os.umask(0o077)
     if not receipt:
         from full_client import available
-        available()
+        if peer:
+            available(peer=True)
+            print('Peer checks | Share CUDA or ROCm, VRAM tier and BF16 profile with SENECA.')
+            print('Each block can train or independently check a previous block. Only one update counts.')
+            print('Checks use the same starting weights and sample. Your upload stays private until accepted.')
+        else:
+            available()
         print('SENECA Async | 3 x 40 microsteps. Close CrowdGPT first.')
         print('Send your BF16 profile and three compressed updates to SENECA for GPU verification.')
         print('Participants can download accepted updates and derived checkpoints. No public GPU listing.')
@@ -217,14 +230,15 @@ def async_test(receipt):
             if answer in modes:
                 mode=modes[answer]
                 break
-    desktop.execute(sys.modules[__name__],mode,None,lambda:None,async_status,repeat=repeat)
+    desktop.execute(sys.modules[__name__],mode,None,lambda:None,async_status,repeat=repeat,
+                    **({'peer':True} if peer else {}))
     if not receipt:
         print('Check the latest receipt with ASYNC-RESULTS.cmd or bash start.sh --async-results.')
 
 
 def spk3_check():
     """Make one real update for an offline comparison with another GPU."""
-    print('Local 4.55 SPK3 check. 24 BF16/FLA microsteps, no enrollment or uploads.')
+    print('Local 4.60 SPK3 check. 24 BF16/FLA microsteps, no enrollment or uploads.')
     print('Close games and CrowdGPT. Missing model or sample files will be downloaded.')
     print('The ZIP contains measurements and the compressed model update. Share it privately.')
     if input('Run this check? [y/N] ').strip().lower() not in ('y','yes'):
@@ -259,6 +273,9 @@ def main():
     if sys.argv[1:2]==['--desktop']:
         import desktop
         desktop.main(sys.modules[__name__], sys.argv[2:])
+        return
+    if sys.argv[1:]==['--async-peer']:
+        async_test(False,peer=True)
         return
     if sys.argv[1:] in (['--async'],['--async-results']):
         async_test(sys.argv[1]=='--async-results')
@@ -313,10 +330,11 @@ def main():
     repeat=sys.argv[1:]==['--repeat']
     if sys.argv[1:] and not repeat:
         raise RuntimeError('Use --spk3-check, --tune, --live-compare, --async, --async-results, --compare, --send-comparison, --repeat, --setup, --check, --results or no arguments.')
-    print('SENECA  |  Crowd-v1.7  |  GPU study   |   Beta 4.13\n')
+    print('SENECA  |  Crowd-v1.7  |  GPU study   |   Beta 4.14\n')
     print('For a local memory test use TUNE.cmd or bash start.sh --tune.')
-    print('Compare clients 4.49 and 4.55 locally with LIVE-COMPARE.cmd or bash start.sh --live-compare.')
+    print('Compare clients 4.49 and 4.60 locally with LIVE-COMPARE.cmd or bash start.sh --live-compare.')
     print('For the longer asynchronous run, use ASYNC.cmd or bash start.sh --async.')
+    print('To volunteer for independent cross-checks, use ASYNC-PEER.cmd or bash start.sh --async-peer.')
     print('For a separate local before/after FLA test, use COMPARE.cmd or bash start.sh --compare.')
     if (FOLDER/'received.txt').is_file() and not repeat:
         print('This study was already submitted. Use --repeat for a new full study.')
@@ -338,7 +356,7 @@ def main():
     print('Two full benchmarks per public IP in 24 hours. An empty benchmark slot can')
     print('expire after 4 hours. Raw reference packets expire after 7 days. Private by default.')
     print('This test is separate from community training.')
-    print('The 4.55 trainer reuses model files and keeps its benchmarks separate from 4.49.')
+    print('The 4.60 trainer reuses model files and keeps its benchmarks separate from 4.49.')
     print('Package downloads require separate approval. Use --setup to check without joining.')
     if input('Participate and send those test results automatically? [y/N] ').strip().lower() not in ('y','yes'):
         print('Cancelled.')
@@ -400,9 +418,9 @@ if __name__=='__main__':
     try:
         main()
     except KeyboardInterrupt:
-        print('Stopped. Reopen ASYNC to retry the unfinished block.' if '--async' in sys.argv else 'Stopped. Reopen START to retry the incomplete stage.')
+        print('Stopped. Reopen the same Async mode to resume.' if any(a.startswith('--async') for a in sys.argv) else 'Stopped. Reopen START to retry the incomplete stage.')
         sys.exit(130)
     except Exception as exc:
         print('Stopped:',str(exc)[:360])
-        print('Reopen ASYNC to retry the unfinished block.' if '--async' in sys.argv else 'Completed stages are saved. Reopen START to resume.')
+        print('Reopen the same Async mode to resume.' if any(a.startswith('--async') for a in sys.argv) else 'Completed stages are saved. Reopen START to resume.')
         sys.exit(1)

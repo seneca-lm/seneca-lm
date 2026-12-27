@@ -56,13 +56,14 @@ def send(c,ticket,pos,data,full):
 
 
 def test_study_serves_only_supported_trainers(lab):
-    from seneca.coordinator.lab_intake import ASSIGNMENT,TRAINER_455
+    from seneca.coordinator.lab_intake import ASSIGNMENT,TRAINER_455,TRAINER_460
     c,_=lab
     url='/v1/lab/study'
     old=c.get(url).json()
     assert old['assignment']==ASSIGNMENT
-    response=c.get(url,headers={'X-Seneca-Trainer':TRAINER_455})
-    assert response.json()==dict(old,assignment=dict(ASSIGNMENT,client=TRAINER_455))
+    for trainer in (TRAINER_455,TRAINER_460):
+        response=c.get(url,headers={'X-Seneca-Trainer':trainer})
+        assert response.json()==dict(old,assignment=dict(ASSIGNMENT,client=trainer))
     assert c.get(url,headers={'X-Seneca-Trainer':'unknown'}).status_code==400
     assert c.get(url).json()==old
 

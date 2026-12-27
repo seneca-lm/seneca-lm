@@ -109,6 +109,7 @@ def main(mode, key):
         if not torch.version.cuda and key.startswith('cu'):
             sys.exit('Expected CUDA PyTorch')
     ready, detail = check_acceleration(torch)
+    print('SENECA_BACKEND', 'ROCM' if torch.version.hip else 'CUDA')
     try:
         print('SENECA_DEVICE', *device_key(torch, ready, detail))
     except Exception:

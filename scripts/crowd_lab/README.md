@@ -1,6 +1,16 @@
-# SENECA Lab beta 4.13
+# SENECA Lab beta 4.14
 
-Compare Crowd-v1.7 GPU settings, contribute three short asynchronous updates and run a fixed cross-check against a Radeon AI PRO R9700. The whole session runs separately from community training.
+Compare Crowd-v1.7 GPU settings, train a test model or check another participant's work. The Lab is separate from community training.
+
+## Volunteer for peer checks
+
+Use **ASYNC-PEER.cmd** on Windows or `bash start.sh --async-peer` on Linux and WSL. In a client with the companion update, choose **SENECA Lab → Async → Peer cross-checks**. The desktop skips benchmarks in this mode. This choice applies to one launch.
+
+Each session has three blocks of 40 microsteps. Your GPU either trains a new block or recomputes an earlier block from the same weights and sample. The server sees your BF16 profile, CUDA or ROCm, a VRAM tier and the compressed result. Device identifiers stay local. The reviewer never receives the original pending update. Only the producer's verified update can enter the test model.
+
+**Peer matched** means the two results passed all five checks. **Sent to Lab for review** means the independent verifier will decide. If a volunteer drops out, the server can reassign the check. A solo run also works. Regular Async keeps the dedicated verifier.
+
+To resume a paused block, select the same mode and GPU profile again. Peer checks and regular Async keep separate sessions. **ASYNC-RESULTS.cmd** or `bash start.sh --async-results` shows the last session you started or resumed. When peer checks are unavailable, you can still start regular Async.
 
 ## Attention on NVIDIA GPUs
 
@@ -12,19 +22,19 @@ cuDNN can change speed and rounding. The reference checks and upload rules stay 
 
 ## Faster Async downloads
 
-Extract 4.13 into a new folder. Run `ASYNC.cmd` on Windows or `bash start.sh --async` on Linux or WSL. Verified snapshots and model updates can come from a private Hugging Face mirror. The launcher uses a temporary link for each file. You do not need a Hugging Face account. Your participation code stays with SENECA. If a link is missing, expired or returns bad data, the launcher retries through SENECA.
+Extract 4.14 into a new folder. Run `ASYNC.cmd` on Windows or `bash start.sh --async` on Linux or WSL. Verified snapshots and model updates can come from a private Hugging Face mirror. The launcher uses a temporary link for each file. You do not need a Hugging Face account. Your participation code stays with SENECA. If a link is missing, expired or returns bad data, the launcher retries through SENECA.
 
 Up to four 4 MiB ranges download at once. The launcher checks the whole file against the coordinator's SHA-256 before training. It rechecks cached files before reuse across sessions. The cache keeps up to 4 GiB under `async-cache-v3` beside the Async session directory. You can delete this cache with the Lab closed. Existing receipts and benchmark results are separate.
 
 ## Async update fix in 4.11
 
-Extract Beta 4.13 into a fresh folder and start Async again. Verified downloads and saved receipts are reused. For constant data the 40-step encoder now clears unused quantisation entries that could make a valid update fail the local packet check. Every value used by the decoder and all validation limits stay the same. If an actual finite centroid exceeds the limit, the Lab discards the packet. It retries the same 40 steps once with FP32 Adam state in system RAM when about 12 GiB of RAM is free. This can add a few minutes. The retry must pass the same checks before upload. If encoding still fails, keep the block’s run.log for diagnosis. Your saved GPU profile is preserved.
+Extract Beta 4.14 into a fresh folder and start Async again. Verified downloads and saved receipts are reused. For constant data the 40-step encoder now clears unused quantisation entries that could make a valid update fail the local packet check. Every value used by the decoder and all validation limits stay the same. If an actual finite centroid exceeds the limit, the Lab discards the packet. It retries the same 40 steps once with FP32 Adam state in system RAM when about 12 GiB of RAM is free. This can add a few minutes. The retry must pass the same checks before upload. If encoding still fails, keep the block’s run.log for diagnosis. Your saved GPU profile is preserved.
 
 ## Trainer and private update check
 
-Beta 4.13 uses the CrowdGPT 4.55 trainer. Tuned BF16 profiles let the trainer choose where layers run, which activations to checkpoint and how many tokens to process at once for loss. The matched comparison and low-memory fallback keep their own settings. The original eight-step control exchange still runs on 4.49. The 40-step Async pilot uses 4.55.
+Beta 4.14 uses the CrowdGPT 4.60 trainer. Tuned BF16 profiles let the trainer choose where layers run, which activations to checkpoint and how many tokens to process at once for loss. The matched comparison and low-memory fallback keep their own settings. The original eight-step control exchange still runs on 4.49. The 40-step Async pilot uses 4.60.
 
-The launcher reuses verified weights and data. A fresh benchmark has its own results folder, so a saved 4.49 measurement cannot stand in for a 4.55 measurement. Existing Async receipts remain available.
+The launcher reuses verified weights and data. A fresh benchmark has its own results folder, so a saved 4.49 measurement cannot stand in for a 4.60 measurement. Existing Async receipts remain available.
 
 For a private cross-GPU check, extract to a writable folder and run `SPK3-CHECK.cmd` or `bash start.sh --spk3-check`. This runs 24 microsteps with BF16 and FLA 0.6.2 only. It saves `SENECA-455-SPK3.zip` beside the launcher in a new subfolder. The ZIP contains GPU measurements and the compressed update. The test can download missing inputs. It does not enroll or send results. A second GPU's update from the same workload is needed to evaluate agreement.
 
@@ -39,11 +49,11 @@ Extract the ZIP to a new folder. Close other GPU applications. These two local t
 
 Each test runs up to three 32-microstep passes. The first 8 warm up the GPU. The final 24 measure training including optimizer steps. Allow up to 30 minutes per pass plus setup. All passes use the same verified checkpoint, fixed data, BF16, batch of two, 4096 tokens per sequence and eight-way accumulation. The kernel stays fixed across a comparison. The launcher checks the device locally using a per-run random key. Speed differences are estimates from short samples.
 
-**Memory.** Start with the 4.55 plan. For partly resident models the planner gives preference to the eight shared blocks used twice per forward pass. It accounts for serial execution, the actual loss tile, head placement, weights, gradients and optimizer state. It combines those estimates with the previous peak reservation and leaves at least 512 MiB inside the training budget. It tests at most two alternatives, each in a fresh process. Fully resident cards can compare loss tile sizes. When no safe alternative fits, only the baseline runs.
+**Memory.** Start with the 4.60 plan. For partly resident models the planner gives preference to the eight shared blocks used twice per forward pass. It accounts for serial execution, the actual loss tile, head placement, weights, gradients and optimizer state. It combines those estimates with the previous peak reservation and leaves at least 512 MiB inside the training budget. It tests at most two alternatives, each in a fresh process. Fully resident cards can compare loss tile sizes. When no safe alternative fits, only the baseline runs.
 
 Selection requires at least 3% faster throughput, a faster median window, comparable execution settings and next-token loss within 0.02 in each timed window. These checks filter candidates before the reference test. Only the server verifies submitted updates. Fresh standalone studies run the comparison automatically after the controls. A placement failure retries the affected stage from the original weights on the original profile. Existing completed stages stay intact. A resumed 600-step stage uses the original profile if the temporary GPU match has expired. The separate Triton comparison and the integrated reference test use their own profiles.
 
-**Versions.** Test the reference client (4.49), 4.55 with the previous lab settings, then 4.55 using its own placement and loss tile defaults. This is a local reproduction of training code. It does not model matchmaking, live task settings, uploads or other users. A changed execution plan is not a controlled comparison of the loss implementation alone.
+**Versions.** Test the reference client (4.49), 4.60 with the previous lab settings, then 4.60 using its own placement and loss tile defaults. This is a local reproduction of training code. It does not model matchmaking, live task settings, uploads or other users. A changed execution plan is not a controlled comparison of the loss implementation alone.
 
 **Diagnostics.** Run `START.cmd --results` or `bash start.sh --results` to see local reports again. Transfer measurements use pinned host memory after the timed windows. Sampled GPU activity, clocks, power, limits, temperature and PCIe counters depend on driver support. Missing counters are omitted. The diagnostic report stays local even when a standard study is shared. Only its normal measurements and compressed updates go to SENECA under the existing consent choices.
 
@@ -95,13 +105,13 @@ The report stays local by default. After reading it, type **SEND** to contribute
 
 To repeat a completed study on the same PC, open the extracted folder in a terminal and use `.\START.cmd --repeat` on Windows or `bash start.sh --repeat` on Linux or WSL2. This keeps the original receipt and model cache, recalibrates the GPU, and asks for fresh participation and publication consent. An interrupted repeat resumes with the same command. If the original is unfinished, it resumes first. Enrollment limits still apply.
 
-1. Close CrowdGPT and games. Download **SENECA-Lab.zip** from the [release](https://github.com/seneca-lm/seneca-lm/releases/tag/lab-v1.0.0-beta.4.13) and extract it to a new folder. [Terminal instructions](https://seneca-lm.net/#install) are also available.
+1. Close CrowdGPT and games. Download **SENECA-Lab.zip** from the [release](https://github.com/seneca-lm/seneca-lm/releases/tag/lab-v1.0.0-beta.4.14) and extract it to a new folder. [Terminal instructions](https://seneca-lm.net/#install) are also available.
 2. On Windows, double-click **START.cmd**. On Linux or WSL2, run `bash start.sh` from the extracted folder.
 3. Read the notice and press **Y** to participate. In the separate publication prompt, press Enter to keep results private or type **PUBLIC** to list your summary after both reference checks pass. The launcher checks FLA and Triton automatically before GPU work. If it offers a separate install, press **Y** to install or **Enter** to keep using Torch. Without a usable Torch environment, Enter exits before registration. Leave the console open until the receipt appears.
 
 You need a native BF16 GPU and a compatible driver. Allow 6 GiB free for the test with an existing GPU PyTorch environment such as CrowdGPT Full. SENECA checks for bitsandbytes AdamW8bit, fla-core 0.6.2 and Triton 3.3.0 or later (3.7.1 on Blackwell). It checks the Gated DeltaNet import and prefers a compatible installation even when it finds Torch alone first. If setup is unavailable or fails, a working Torch environment can still run the study. The short benchmarks measure which kernel works best.
 
-Beta 4.13 can resume unfinished 4.10 and 4.11 benchmarks. It reuses verified model files and keeps earlier results separate. Finish an older benchmark with its original launcher. Existing Async receipts remain available. Press Ctrl+C to stop. Use `START.cmd --results` or `bash start.sh --results` to see saved results offline. The `--check` option verifies packaged files without network or GPU work.
+Beta 4.14 reuses verified model files. Finish older benchmarks with their original launcher to keep both stages on the same trainer. Existing Async receipts remain available. Press Ctrl+C to stop. Use `START.cmd --results` or `bash start.sh --results` to see saved results offline. The `--check` option verifies packaged files without network or GPU work.
 
 ## Optional CrowdGPT desktop entry
 
@@ -125,7 +135,7 @@ The package check verifies the launcher files. The setup check verifies the GPU 
 
 ## What happens
 
-**1. GPU comparison and tuning.** Short runs start from the same original model, with the same first 16 microsteps. Speed and mean next-token loss cover steps 9 through 16. The first eight include warm-up. FLA and Torch use BF16, full activation checkpointing, identical loss tile limits and eager execution for the matched comparison. The launcher flags different effective plans. A successful BF16 run skips the FP32 comparison. If all BF16 profiles fail, the diagnostic FP32 simulation uses the pinned CrowdGPT 4.55 Torch path with autocast and TF32 off, the client placement planner and its compiler policy. It tests a fixed production-style task, independent of live server assignments.
+**1. GPU comparison and tuning.** Short runs start from the same original model, with the same first 16 microsteps. Speed and mean next-token loss cover steps 9 through 16. The first eight include warm-up. FLA and Torch use BF16, full activation checkpointing, identical loss tile limits and eager execution for the matched comparison. The launcher flags different effective plans. A successful BF16 run skips the FP32 comparison. If all BF16 profiles fail, the diagnostic FP32 simulation uses the pinned CrowdGPT 4.60 Torch path with autocast and TF32 off, the client placement planner and its compiler policy. It tests a fixed production-style task, independent of live server assignments.
 
 The tuner measures a second BF16 configuration per available kernel. The planner can process both rows in sequence on smaller cards. Under memory pressure it tries a more conservative plan with additional CPU placement and small loss tiles. It prefers the fastest successful BF16 run with at least 128 MiB of estimated headroom. Otherwise it chooses the largest remaining margin. These short probes can miss later memory peaks. A memory error in the fixed comparison triggers one fresh attempt on the conservative plan unless that plan is already in use.
 

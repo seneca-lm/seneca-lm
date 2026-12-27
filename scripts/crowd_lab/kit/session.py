@@ -96,7 +96,7 @@ def _attempt(python,cache,out,scratch,n,check,extra,case,relay,tuning,attention)
             check()
         label=case if trial else f'Reference {STEPS.index(n)+1}/{len(STEPS)}  |  {case}'
         if case=='torch-production':
-            label='Torch FP32  |  CrowdGPT 4.55 profile'
+            label='Torch FP32  |  CrowdGPT 4.60 profile'
         print(f'\n{label}  |  {n} microsteps. First-time compilation may take several minutes.',flush=True)
         if relay:
             relay.prepare(wd)

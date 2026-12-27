@@ -1,4 +1,4 @@
-"""Attention selection and local-only telemetry for the frozen 4.55 trainer."""
+"""Attention selection and local-only telemetry for the frozen 4.60 trainer."""
 from contextlib import contextmanager, ExitStack
 import os
 

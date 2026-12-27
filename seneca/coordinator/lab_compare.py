@@ -8,7 +8,7 @@ from seneca.full_wire import SPEC, slices
 def compare(original, replay):
     """L2 norms include every nonzero, dot products only intersecting coordinates.
 
-    Compare raw deltas on identical eight-microstep assignments. There is no
+    Compare raw deltas on identical 8- or 40-microstep assignments. There is no
     step-count correction or staleness weighting before the decision.
     """
     import numpy as np

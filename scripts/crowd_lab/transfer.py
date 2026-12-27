@@ -32,6 +32,10 @@ class Nope(RuntimeError):
     pass
 
 
+class PeerUnavailable(Nope):
+    """The coordinator currently offers regular Async only."""
+
+
 class EnrollmentFull(Nope):
     """Public enrollment or the network's daily allowance has been reached."""
 

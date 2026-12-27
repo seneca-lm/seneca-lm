@@ -105,7 +105,7 @@ def run(case,cache,out,n):
     snapshot(out)
     import client as c
     legacy = n==8 or mode=='legacy'
-    if c.CLIENT_VERSION != ('4.49' if legacy else '4.55'):
+    if c.CLIENT_VERSION != ('4.49' if legacy else '4.60'):
         raise ValueError('Unexpected trainer version')
     from crowdgpt.client.transfer import delta_codec,delta_encode,spk3,weights
     kind = 'fla' if version('fla-core')=='0.6.2' and c.crowd_v17._v17_fla_compatible_for_device(d) else 'torch'
@@ -128,7 +128,7 @@ def run(case,cache,out,n):
         torch.cuda.set_per_process_memory_fraction(min(cap,limit,total)/total, d)
         c.vram_budget.apply_vram_override(budget)
     c.device_state.memory_config['ram_gb']=budget
-    # 4.55 plans the tuned workload. Keep fixed plans for a controlled
+    # 4.60 plans the tuned workload. Keep fixed plans for a controlled
     # comparison, the old 8-step protocol and explicit low-memory retries.
     if case=='auto-bf16':
         case=kind+'-tuned'

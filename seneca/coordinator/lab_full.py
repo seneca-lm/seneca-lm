@@ -19,6 +19,7 @@ from seneca.coordinator.lab_intake import digest
 from seneca.coordinator.lab_async import PROBES
 from seneca.coordinator.lab_replay import ATTEMPTS, LEASE
 from seneca.coordinator.lab_compare import compare
+from seneca.coordinator import lab_peers as peers
 
 
 class Journal:
@@ -31,6 +32,7 @@ class Journal:
         self.path = inbox.home / ('full-v3.sqlite3' if long else legacy_name(cohort))
         with self.write() as db:
             if long:
+                peers.setup(db)
                 db.execute("CREATE TABLE IF NOT EXISTS snapshots(version INTEGER PRIMARY KEY, sha TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS pilot(started INTEGER)")
             db.execute("CREATE TABLE IF NOT EXISTS epoch(id INTEGER PRIMARY KEY, token TEXT)")
@@ -76,7 +78,10 @@ class Journal:
     def available(self):
         with self.write() as db:
             self.check_open(db)
-            return dict(spec=self.spec, version=self.head(db))
+            info = dict(spec=self.spec, version=self.head(db))
+            if self.long and peers.enabled():
+                info['peers'] = peers.PROTOCOL
+            return info
 
     def snapshot(self,db,base):
         if not self.long:
@@ -97,7 +102,7 @@ class Journal:
 
     def receipt(self,key):
         with self.write() as db:
-            expire(db,time.time())
+            expire(db,time.time(),self.long)
             checks=[]
             for row in db.execute('SELECT * FROM turns WHERE client=? ORDER BY turn',(key,)):
                 lag=row['version']-1-row['base'] if row['version'] else None
@@ -105,11 +110,13 @@ class Journal:
                                    lag=lag,metrics=json.loads(row['metrics']) if row['metrics'] else None))
             return dict(epoch=self.epoch,checks=checks)
 
-    def assign(self, key, turn):
+    def assign(self, key, turn, *, peer=None):
         if not 0 <= turn < self.spec['turns']:
             raise HTTPException(400, 'Unknown turn')
         with self.write() as db:
             self.check_open(db)
+            now = time.time()
+            expire(db,now,self.long)
             r = db.execute('SELECT * FROM turns WHERE client=? AND turn=?',(key,turn)).fetchone()
             version = self.head(db)
             if not r:
@@ -120,8 +127,6 @@ class Journal:
                 if turn and not db.execute("SELECT 1 FROM turns WHERE client=? AND turn=? AND state!='uploading'",
                                           (key,turn-1)).fetchone():
                     raise HTTPException(409, 'Finish previous turn first')
-                if db.execute('SELECT count(*) FROM turns').fetchone()[0] >= self.spec.get('assignments',24):
-                    raise HTTPException(429, 'No more pilot assignments')
                 if shutil.disk_usage(self.path.parent).free < 4*1024**3:
                     raise HTTPException(503, 'Pilot storage low')
                 if not db.execute('SELECT 1 FROM pilot').fetchone():
@@ -130,15 +135,39 @@ class Journal:
                     # Remain available while the worker is preparing a checkpoint.
                     saved = db.execute("SELECT COALESCE(MAX(version),0) FROM snapshots").fetchone()[0]
                     version = min(version, saved + LONG['interval'] - 1)
-                db.execute('INSERT INTO turns(client,turn,base) VALUES(?,?,?)',(key,turn,version))
+                if not (peer and peers.assign(db,key,turn,peer,now)):
+                    if db.execute('SELECT count(*) FROM turns WHERE id>0').fetchone()[0] >= self.spec.get('assignments',24):
+                        raise HTTPException(429, 'No more pilot assignments')
+                    number = db.execute('INSERT INTO turns(client,turn,base) VALUES(?,?,?)',
+                                        (key,turn,version)).lastrowid
+                    if peer:
+                        peers.register(db,number,peer)
                 r = db.execute('SELECT * FROM turns WHERE client=? AND turn=?',(key,turn)).fetchone()
             if r['state']=='uploading' and version >= self.spec['versions']:
                 raise HTTPException(410, 'Pilot complete')
+            entry = db.execute('SELECT * FROM peer_blocks WHERE id=?',(r['id'],)).fetchone() if self.long else None
+            if entry and r['state']=='uploading' and (not peer or
+                    peer!=(entry['actor'],entry['backend'],entry['profile'],entry['memory'])):
+                raise HTTPException(409, 'Resume with the original peer profile')
+            role = 'reviewer' if r['id']<0 else 'producer'
+            source = entry['source'] if role=='reviewer' else r['id']
             history = self.history(db,r['base'])
-            return dict(epoch=self.epoch, base=r['base'], block=r['id']-1, history=history,
+            return dict(epoch=self.epoch, base=r['base'], block=source-1, history=history,
+                        **({'role':role} if peer or entry else {}),
                         **({'mirror': True} if self.long and (self.path.parent/'async-cdn').is_dir() else {}),
                         snapshot=self.snapshot(db,r['base']), offset=r['pos'],
                         accepted=r['version'], sha=r['sha'],state=r['state'],profile=r['profile'])
+
+    def heartbeat(self,key,turn):
+        if not 0 <= turn < self.spec['turns']:
+            raise HTTPException(400,'Unknown turn')
+        with self.write() as db:
+            self.check_open(db)
+            row = db.execute('SELECT * FROM turns WHERE client=? AND turn=?',(key,turn)).fetchone()
+            if not row:
+                raise HTTPException(409,'Missing review')
+            peers.renew(db,row,time.time())
+            return dict(active=True)
 
     def mirror(self, key, kind, version):
         """Only issue a link for a verified object in this participant's assigned prefix."""
@@ -206,6 +235,12 @@ class Journal:
                 raise HTTPException(409, 'Missing assignment or changed packet')
             if r['state']!='uploading':
                 return dict(accepted=r['version'], offset=size,state=r['state'])
+            entry = db.execute('SELECT * FROM peer_blocks WHERE id=?',(r['id'],)).fetchone() if self.long else None
+            if entry and entry['profile']!=profile:
+                raise HTTPException(409, 'Assigned profile changed')
+            review = r['id']<0
+            if review:
+                peers.renew(db,r,time.time())
             head = self.head(db)
             if head >= self.spec['versions']:
                 raise HTTPException(410, 'Pilot complete')
@@ -222,20 +257,27 @@ class Journal:
                         h.update(part)
                     if h.hexdigest() != sha or f.tell() != size:
                         raise HTTPException(422, 'Invalid packet digest')
-                    if db.execute("SELECT 1 FROM turns WHERE sha=? AND state!='uploading'",(sha,)).fetchone():
+                    # A blind deterministic replay can be byte-identical to its own source.
+                    if db.execute("""SELECT 1 FROM turns WHERE sha=? AND state!='uploading'
+                                  AND id>0 AND id!=?""",(sha,entry['source'] if review else 0)).fetchone():
                         raise HTTPException(409, 'Already submitted')
                     try:
                         decode(f)
                     except ValueError:
                         raise HTTPException(422, 'Invalid numeric packet') from None
-                state = 'queued'
+                state = 'comparing' if review else 'queued'
+                if entry and not review and peers.enabled():
+                    db.execute('UPDATE peer_blocks SET deadline=? WHERE id=?',(time.time()+peers.WAIT,r['id']))
             db.execute('UPDATE turns SET state=?,sha=?,size=?,pos=?,profile=? WHERE id=?',
                        (state,sha,size,end,profile,r['id']))
-            return dict(offset=end,accepted=None,state=state)
+        if state=='comparing':
+            state = finish_review(self,r['owner'],r['id'],sha,size)
+        return dict(offset=end,accepted=None,state=state)
 
     def copy_packet(self, dest, column, value, sha, size):
         """Only for the trusted worker. Never expose unverified parts over HTTP."""
         query = {'version':'SELECT id FROM turns WHERE version=?',
+                 'review':"SELECT id FROM turns WHERE owner=? AND state='comparing'",
                  'owner':"SELECT id FROM turns WHERE owner=? AND state='running'"}[column]
         h=hashlib.sha256()
         with closing(sqlite3.connect(self.path,timeout=15)) as db:
@@ -249,7 +291,9 @@ class Journal:
             raise ValueError('Corrupt stored packet')
 
 
-def expire(db,now):
+def expire(db,now,long=False):
+    if long:
+        peers.expire(db,now)
     db.execute("""UPDATE turns SET state=CASE WHEN attempts>=? THEN 'failed' ELSE 'queued' END,
                   owner=NULL WHERE state='running' AND until<=?""",(ATTEMPTS,now))
 
@@ -257,8 +301,12 @@ def expire(db,now):
 def claim(journal):
     with journal.write() as db:
         journal.check_open(db)
-        expire(db,time.time())
+        now=time.time()
+        expire(db,now,journal.long)
         for r in db.execute("SELECT * FROM turns WHERE state='queued' ORDER BY attempts,id").fetchall():
+            if journal.long and db.execute("SELECT 1 FROM peer_blocks WHERE id=? AND deadline>?",
+                                           (r['id'],now)).fetchone():
+                continue
             try:
                 journal.inbox.status(r['client'])
             except HTTPException:
@@ -281,6 +329,48 @@ def renew(journal,job):
                           AND until>?""",(now+LEASE,job['owner'],now)).rowcount==1
 
 
+def finish_review(journal,owner,reviewer,sha,size):
+    """Compare two sealed numerical packets without holding the SQLite writer."""
+    with journal.write() as db:
+        row=db.execute("""SELECT sha,size FROM turns WHERE owner=?
+                          AND state='running' AND until>?""",(owner,time.time())).fetchone()
+        if not row:
+            return 'failed'
+    try:
+        with tempfile.TemporaryFile(dir=journal.path.parent) as original, \
+                tempfile.TemporaryFile(dir=journal.path.parent) as replay:
+            journal.copy_packet(original,'owner',owner,row['sha'],row['size'])
+            journal.copy_packet(replay,'review',owner,sha,size)
+            metrics=compare(original,replay)
+    except InterruptedError:
+        return 'failed'
+    except ValueError:
+        # A bad review can never reject someone else's work.
+        metrics=None
+    with journal.write() as db:
+        journal.check_open(db)
+        candidate=db.execute("""SELECT * FROM turns WHERE owner=? AND state='running'
+                                AND until>?""",(owner,time.time())).fetchone()
+        review=db.execute("""SELECT * FROM turns WHERE id=? AND owner=?
+                             AND state='comparing'""",(reviewer,owner)).fetchone()
+        if not candidate or not review:
+            return 'failed'
+        try:
+            journal.inbox.status(review['client'])
+        except HTTPException:
+            metrics=None
+        if not metrics or not all(item['passed'] for item in metrics.values()):
+            db.execute("UPDATE peer_blocks SET deadline=0 WHERE id=?",(candidate['id'],))
+            db.execute("UPDATE turns SET state='queued',owner=NULL,until=0 WHERE id=?",(candidate['id'],))
+            state='disputed' if metrics else 'failed'
+        else:
+            state='matched'
+        peers.close(db,reviewer,state,json.dumps(metrics,allow_nan=False) if metrics else None)
+        if state=='matched':
+            commit_result(journal,db,candidate,metrics)
+        return state
+
+
 def finish(journal,job,replay=None):
     """Compare outside the writer transaction. Only the current lease can commit."""
     metrics=None
@@ -296,28 +386,34 @@ def finish(journal,job,replay=None):
                      (job['owner'],time.time())).fetchone()
         if r is None:
             return False
-        version=None
-        if metrics is None:
-            state='queued' if r['attempts']<ATTEMPTS else 'failed'
-        elif not all(part['passed'] for part in metrics.values()):
-            state='rejected'
-        else:
-            try:
-                journal.inbox.status(r['client'])
-            except HTTPException:
-                state='failed'
-            else:
-                head=journal.head(db)
-                if head>=journal.spec['versions']:
-                    state='closed'
-                else:
-                    state='accepted'
-                    version=head+1
-        db.execute("""UPDATE turns SET state=?,owner=NULL,version=?,metrics=?
-                      WHERE id=?""",(state,version,json.dumps(metrics,allow_nan=False) if metrics else None,r['id']))
-        if version==journal.spec['versions']:
-            db.execute("UPDATE turns SET state='closed',owner=NULL WHERE state IN ('queued','running','uploading')")
+        commit_result(journal,db,r,metrics)
         return True
+
+
+def commit_result(journal,db,r,metrics):
+    """Publish the producer at the current head in the same writer transaction."""
+    version=None
+    if metrics is None:
+        state='queued' if r['attempts']<ATTEMPTS else 'failed'
+    elif not all(part['passed'] for part in metrics.values()):
+        state='rejected'
+    else:
+        try:
+            journal.inbox.status(r['client'])
+        except HTTPException:
+            state='failed'
+        else:
+            head=journal.head(db)
+            if head>=journal.spec['versions']:
+                state='closed'
+            else:
+                state='accepted'
+                version=head+1
+    db.execute("""UPDATE turns SET state=?,owner=NULL,version=?,metrics=?
+                  WHERE id=?""",(state,version,json.dumps(metrics,allow_nan=False) if metrics else None,r['id']))
+    if version==journal.spec['versions']:
+        db.execute("UPDATE turns SET state='closed',owner=NULL WHERE state IN ('queued','running','uploading','comparing')")
+        db.execute("DELETE FROM parts WHERE id<0")
 
 
 def legacy_name(cohort):
@@ -393,12 +489,15 @@ def routes(inbox, *, long=False, rolling=False):
     @api.post('/turn/{turn}')
     def assign(turn: int, req: Request):
         key = journal.authorize(req)
+        peer = peers.identify(journal,req,key)
+        target = legacy or journal
+        opts = {'peer':peer} if peer else {}
         if turn==0:
             with inbox.db() as db:
                 db.execute("BEGIN IMMEDIATE")
                 inbox.bind(db,key,'async',uploaded=False)
-                return (legacy or journal).assign(key, turn)
-        return (legacy or journal).assign(key, turn)
+                return target.assign(key, turn, **opts)
+        return target.assign(key, turn, **opts)
 
     def append(target,key,turn,pos,*args):
         if turn==pos==0:
@@ -416,6 +515,12 @@ def routes(inbox, *, long=False, rolling=False):
                         headers={'Cache-Control':'private, no-store'})
 
     if long:
+        @api.post('/peer/{turn}/heartbeat')
+        def heartbeat(turn: int, req: Request):
+            if req.headers.get('x-pilot-epoch')!=journal.epoch:
+                raise HTTPException(409,'Pilot changed')
+            return journal.heartbeat(journal.authorize(req),turn)
+
         @api.get('/mirror/{kind}/{version}')
         def mirror(kind: str, version: int, req: Request):
             from fastapi.responses import JSONResponse

@@ -145,8 +145,8 @@ def test_expired_ticket_renews_only_unfinished_uploads(tmp_path,transport,monkey
 def test_same_task_on_every_device(transport):
     from study import PLAN,hardware
     from profiles import settings
-    from seneca.coordinator.lab_intake import ASSIGNMENT_455,STUDY
-    assert transport.RUN==STUDY and PLAN==ASSIGNMENT_455
+    from seneca.coordinator.lab_intake import ASSIGNMENT_460,STUDY
+    assert transport.RUN==STUDY and PLAN==ASSIGNMENT_460
     assert PLAN['steps']==[24,600] and PLAN['context']==4096 and PLAN['batch']==2
     assert PLAN['accumulation']==8 and PLAN['seed']==30
     for gib in (4,6,8,10,12):

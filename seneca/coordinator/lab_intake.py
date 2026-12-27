@@ -27,6 +27,9 @@ ASSIGNMENT = dict(model='1513f2fcbd5cfaee6c06dc316d16e739dfc2e1e9',
                   precision='bf16', optimizer='adamw8bit', lr=0.0001, warmup=10, density=0.0625, protocol=2)
 TRAINER_455 = 'eed9b81f6b3ca66ec1d5864fc4dea9c314aa2677'
 ASSIGNMENT_455 = dict(ASSIGNMENT,client=TRAINER_455)
+TRAINER_460 = '766af407fb2bf58d8ceaea8960bd919c252386a7'
+ASSIGNMENT_460 = dict(ASSIGNMENT,client=TRAINER_460)
+TRAINERS = {item['client']:item for item in (ASSIGNMENT,ASSIGNMENT_455,ASSIGNMENT_460)}
 PART = 4 * 1024**2
 LIMIT = 245_000_000
 LIFETIME = 7 * 86400
@@ -252,9 +255,9 @@ def routes(inbox: Inbox, salt: str):
     def study(req: Request):
         # Older signed clients compare the complete assignment for equality.
         revision=req.headers.get('x-seneca-trainer',ASSIGNMENT['client'])
-        if revision not in (ASSIGNMENT['client'],TRAINER_455):
+        if revision not in TRAINERS:
             raise HTTPException(400,'Unknown trainer.')
-        assignment=ASSIGNMENT_455 if revision==TRAINER_455 else ASSIGNMENT
+        assignment=TRAINERS[revision]
         return answer(dict(study=STUDY, access='open' if inbox.public else 'invite',
                            steps=assignment['steps'], assignment=assignment, beta4=lab_async.SPEC, returnLimit=LIMIT, chunk=PART))
 

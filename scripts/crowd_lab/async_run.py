@@ -96,7 +96,9 @@ class Monitor:
             self.last = phases
             self.event('verification', phase=phases[-30:], total=len(phases),
                        accepted=phases.count('A'), rejected=phases.count('R'),
-                       pending=phases.count('P'), failed=phases.count('F'))
+                       pending=phases.count('P'), failed=phases.count('F'),
+                       **(dict(matched=phases.count('V'),disputed=phases.count('D'))
+                          if 'V' in phases or 'D' in phases else {}))
 
     def collect(self):
         ticket, count, future = self.future
@@ -139,9 +141,12 @@ def run(app, root, launch, check, event, cache, mode, repeat, stop):
             watch.tick()
 
         def watched_launch(*args, **kwargs):
-            return launch(*args, **kwargs, progress_check=poll)
+            kwargs.setdefault('progress_check',poll)
+            return launch(*args, **kwargs)
 
-        remember(app.WORK,mode)
+        # A peer opt-in never changes the next activation's preference.
+        if not getattr(cache,'peer_backend',None):
+            remember(app.WORK,mode)
         details = {}
         while True:
             poll()
@@ -150,7 +155,10 @@ def run(app, root, launch, check, event, cache, mode, repeat, stop):
                 break
             try:
                 if watch.tickets:
-                    client.available()
+                    if getattr(cache,'peer_backend',None):
+                        client.available(peer=True)
+                    else:
+                        client.available()
                     if shutil.disk_usage(app.WORK).free < 14*2**30:
                         raise Nope('Insufficient space for another Async session')
                     poll()

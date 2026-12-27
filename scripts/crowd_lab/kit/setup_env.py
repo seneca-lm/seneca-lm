@@ -16,6 +16,7 @@ from gpu_check import TORCH_ONLY
 
 ROOT = Path(__file__).resolve().parent
 _probed = {}
+_backends = {}
 WIN = os.name == 'nt'
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 EXE = Path('Scripts/python.exe' if WIN else 'bin/python')
@@ -91,6 +92,7 @@ def first_device():
 
 def probe(py, key='', *, require_fla=False):
     _probed.pop(str(py), None)
+    _backends.pop(str(py), None)
     mode = 'managed' if key else 'extras' if require_fla else 'existing'
     cmd = [str(py), '-I', '-B', '-X', 'utf8', str(ROOT/'gpu_check.py'), mode, key]
     try:
@@ -106,10 +108,16 @@ def probe(py, key='', *, require_fla=False):
     output = proc.stderr if state == 'failed' else proc.stdout
     lines = output.decode('utf-8', 'replace').strip().splitlines()
     if state != 'failed':
+        if len(lines)>2 and lines[-3] in ('SENECA_BACKEND ROCM','SENECA_BACKEND CUDA'):
+            _backends[str(py)] = lines[-3].split()[1]
         match = re.fullmatch(r'SENECA_DEVICE ([0-9a-f]{64}) ([0-9]{1,9})', lines[-2]) if len(lines)>1 else None
         digest, mib = match.groups() if match else (None, 0)
         _probed[str(py)] = (digest, int(mib), state=='ready')
     return state, lines[-1][:260] if lines else 'GPU probe failed'
+
+
+def selected_backend(py):
+    return _backends.get(str(py))
 
 
 def selected_device(py):
@@ -229,6 +237,7 @@ def create_runtime(work, key, *, before=None):
 def choose(work, setup_only=False, *, install=None):
     """Prefer a complete installation, even if an earlier interpreter has Torch only."""
     _probed.clear()
+    _backends.clear()
     reasons = []
     fallback = None
     print('Checking GPU, FLA and Triton...', flush=True)

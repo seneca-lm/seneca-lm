@@ -4,7 +4,7 @@ import hashlib
 
 ROOT = Path(__file__).resolve().parent
 LEGACY_RELEASE = '9cea61090176e93e5b2a607641066f00fa8f1bdc'
-RELEASE = 'eed9b81f6b3ca66ec1d5864fc4dea9c314aa2677'
+RELEASE = '766af407fb2bf58d8ceaea8960bd919c252386a7'
 OVERLAY = '1f7dcef28d1072bb43b8c5af6157f8c81cbd7761'
 REV = '1513f2fcbd5cfaee6c06dc316d16e739dfc2e1e9'
 DATA = '5703d58ed8a8209c459d041402de00a10e3e66d4'

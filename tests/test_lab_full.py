@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 
 from seneca import full_wire as wire
 from seneca.coordinator import lab_full as api
-from seneca.coordinator.lab_intake import Inbox, digest
+from seneca.coordinator.lab_intake import Inbox, TRAINER_460, digest
 from seneca.coordinator.lab_compare import compare
 
 ROOT = '/v1/lab/full'
@@ -594,3 +594,301 @@ def test_packaged_extended_client_uses_same_three_blocks(tmp_path,numeric,monkey
         assert events[-1][0]=='full_checks' and events[-1][1]['accepted']==3
         assert (root/'finished').is_file() and launched==[40]*3
         assert j.available()['version']==3
+
+
+@pytest.fixture
+def peer_lab(tmp_path,monkeypatch):
+    from seneca.coordinator import lab_peers
+    monkeypatch.setenv('SENECA_LAB_PEER_CHECKS','1')
+    # Production capacity, miniature packets. CI disks do not need space for 96 real returns.
+    from types import SimpleNamespace
+    monkeypatch.setattr(api.shutil,'disk_usage',lambda path:SimpleNamespace(free=64*2**30))
+    inbox=Inbox(tmp_path/'pilot',public=True,slots=96)
+    opts={'telemetry':{'logs':False,'metrics':False,'tracing':False}} if 'telemetry' in inspect.signature(FastAPI.__init__).parameters else {}
+    app=FastAPI(**opts)
+    app.include_router(api.routes(inbox,long=True))
+    journal=api.Journal(inbox,long=True)
+    with TestClient(app) as c:
+        class Pilot:
+            j=journal
+            http=c
+            base=ROOT+'-long'
+            def user(self,network,backend='ROCM',case='fla-tuned'):
+                ticket=inbox.issue(network,kind='async')
+                return {'Authorization':'Bearer '+ticket,'X-Seneca-Peer':lab_peers.PROTOCOL,
+                        'X-Seneca-Backend':backend,'X-Seneca-Profile':case,'X-Seneca-Memory':'large',
+                        'X-Seneca-Trainer':TRAINER_460}
+            def assign(self,h,n=0):
+                return c.post(f'{self.base}/turn/{n}',headers=h)
+            def send(self,h,data,n=0,pos=0):
+                return c.put(f'{self.base}/turn/{n}/{pos}',headers={**h,'X-Pilot-Epoch':journal.epoch,
+                    'X-Packet-SHA256':hashlib.sha256(data).hexdigest(),'X-Packet-Size':str(len(data))},
+                    content=data[pos:pos+wire.LONG['part']])
+            def checks(self,h):
+                return c.get(self.base+'/receipt',headers=h).json()['checks']
+            def beat(self,h):
+                return c.post(self.base+'/peer/0/heartbeat',headers={**h,'X-Pilot-Epoch':journal.epoch})
+        yield Pilot()
+
+
+@pytest.mark.parametrize('device,profile',[('CUDA','fla-tuned'),('ROCM','torch-tuned'),('CUDA','torch-lean')])
+def test_peer_blind_replay_exactly_once(peer_lab,numeric,device,profile):
+    lab=peer_lab
+    a,b=lab.user('a'),lab.user('b',device,profile)
+    first=lab.assign(a).json()
+    assert first['role']=='producer'
+    assert lab.send(a,numeric()).json()['state']=='queued'
+    # The producer immediately continues. Even a different ticket on the same origin cannot review.
+    assert lab.assign(a,1).json()['block']==1
+    assert lab.assign(lab.user('a','CUDA')).json()['role']=='producer'
+    assert lab.assign(lab.user('c')).json()['role']=='producer'
+    assert api.claim(lab.j) is None
+    review=lab.assign(b).json()
+    assert review['role']=='reviewer' and review['sha'] is None and review['offset']==0
+    assert all(first[k]==review[k] for k in ('block','base','epoch','history','snapshot'))
+    assert lab.http.get(lab.base+'/packet/1/0',headers=b).status_code==403
+    assert not lab.j.available()['version'] and api.claim(lab.j) is None
+    assert lab.beat(b).json()=={'active':True} and lab.beat(a).status_code==409
+    assert lab.send(dict(b,**{'X-Seneca-Profile':'torch-production'}),numeric()).status_code==400
+    assert lab.send(b,numeric()).json()['state']=='matched'
+    assert lab.send(b,numeric()).json()['state']=='matched'
+    assert lab.checks(a)[0]['accepted']==1 and lab.checks(b)[0]['accepted'] is None
+    assert lab.checks(b)[0]['state']=='matched' and lab.j.available()['version']==1
+    assert set(lab.checks(a)[0]['metrics'])=={'spk3','engram','controls','sparse','all'}
+    with lab.j.write() as db:
+        assert db.execute('SELECT count(*) FROM parts WHERE id<0').fetchone()[0]==0
+        assert db.execute('SELECT count(*) FROM turns WHERE version IS NOT NULL').fetchone()[0]==1
+    assert lab.assign(b,1).json()['block']==4
+    assert lab.http.get(lab.base+'/packet/1/0',headers=b).content==numeric()
+
+
+def test_peer_reassign_after_dropout_then_local(peer_lab,numeric,monkeypatch):
+    from seneca.coordinator import lab_peers
+    lab=peer_lab
+    a,b,c=lab.user('a'),lab.user('b','CUDA'),lab.user('c','CUDA')
+    clock=[time.time()]
+    monkeypatch.setattr(time,'time',lambda:clock[0])
+    lab.assign(a)
+    lab.send(a,numeric())
+    assert lab.assign(b).json()['role']=='reviewer'
+    clock[0]+=lab_peers.LEASE-1
+    assert lab.beat(b).status_code==200
+    clock[0]+=2
+    assert lab.checks(a)[0]['state']=='running'
+    clock[0]+=lab_peers.LEASE
+    assert lab.beat(b).status_code==409
+    assert lab.send(b,numeric()).status_code==409
+    assert api.claim(lab.j) is None
+    assert lab.checks(b)[0]['state']=='failed'
+    assert lab.assign(lab.user('b','CUDA')).json()['role']=='producer'
+    assert lab.assign(c).json()['role']=='reviewer'
+    clock[0]+=lab_peers.LEASE+1
+    job=api.claim(lab.j)
+    assert job['block']==0 and job['attempt']==1
+    assert lab.send(c,numeric()).json()['state']=='failed'
+    assert api.finish(lab.j,job,numeric()) and lab.j.available()['version']==1
+
+
+def test_disagreement_requires_trusted_replay(peer_lab,numeric):
+    lab=peer_lab
+    a,b=lab.user('a'),lab.user('b','CUDA')
+    lab.assign(a)
+    lab.send(a,numeric())
+    lab.assign(b)
+    assert lab.send(b,numeric(-1)).json()['state']=='disputed'
+    assert lab.j.available()['version']==0 and lab.checks(a)[0]['state']=='queued'
+    assert lab.assign(lab.user('c','CUDA')).json()['role']=='producer'
+    job=api.claim(lab.j)
+    assert job['attempt']==1 and job['case']=='fla-tuned'
+    assert api.finish(lab.j,job,numeric())
+    assert lab.j.available()['version']==1 and lab.checks(a)[0]['state']=='accepted'
+
+
+def test_peer_lease_expiring_during_comparison(peer_lab,numeric,monkeypatch):
+    lab=peer_lab
+    a,b=lab.user('a'),lab.user('b','CUDA')
+    lab.assign(a)
+    lab.send(a,numeric())
+    lab.assign(b)
+    def delayed(x,y):
+        with lab.j.write() as db:
+            db.execute("UPDATE turns SET until=0 WHERE state='running'")
+        return compare(x,y)
+    monkeypatch.setattr(api,'compare',delayed)
+    assert lab.send(b,numeric()).json()['state']=='failed'
+    assert lab.checks(a)[0]['state']=='queued'
+    assert lab.j.available()['version']==0
+
+
+def test_peer_grace_and_consent(peer_lab,numeric,monkeypatch):
+    from seneca.coordinator import lab_peers
+    lab=peer_lab
+    a=lab.user('a')
+    assert lab.http.get(lab.base+'/study').json()['peers']==lab_peers.PROTOCOL
+    assert lab.assign({**a,'X-Seneca-Backend':'bogus'}).status_code==400
+    assert lab.assign({**a,'X-Seneca-Profile':'torch-production'}).status_code==400
+    lab.assign(a)
+    lab.send(a,numeric())
+    now=time.time()+lab_peers.WAIT+1
+    monkeypatch.setattr(time,'time',lambda:now)
+    assert lab.assign(lab.user('b','CUDA')).json()['role']=='producer'
+    assert api.claim(lab.j)['block']==0
+    monkeypatch.delenv('SENECA_LAB_PEER_CHECKS')
+    assert 'peers' not in lab.http.get(lab.base+'/study').json()
+    c=lab.user('c')
+    assert lab.assign(c).status_code==409
+    del c['X-Seneca-Peer']
+    assert 'role' not in lab.assign(c).json()
+    assert lab.send(c,numeric(2)).status_code==200
+    assert api.claim(lab.j)['block']==2
+
+
+def test_peer_assignment_and_comparison_races(peer_lab,numeric):
+    lab=peer_lab
+    a=lab.user('a')
+    lab.assign(a)
+    lab.send(a,numeric())
+    peers=[lab.user('b','CUDA'),lab.user('c','CUDA')]
+    with ThreadPoolExecutor(2) as pool:
+        roles=[r.json()['role'] for r in pool.map(lab.assign,peers)]
+        assert sorted(roles)==['producer','reviewer']
+        b=peers[roles.index('reviewer')]
+        results=list(pool.map(lambda h:lab.send(h,numeric()).json()['state'],[b,b]))
+    assert 'matched' in results and set(results)<={'comparing','matched'}
+    assert lab.j.available()['version']==1
+
+
+def test_old_prefix_and_late_peer(peer_lab,numeric):
+    lab=peer_lab
+    a,b=lab.user('a'),lab.user('b','CUDA')
+    legacy=lab.user('other')
+    del legacy['X-Seneca-Peer']
+    lab.assign(legacy)
+    lab.send(legacy,numeric(1))
+    api.finish(lab.j,api.claim(lab.j),numeric(1))
+    origin=lab.assign(a).json()
+    lab.send(a,numeric(2))
+    lab.assign(legacy,1)
+    lab.send(legacy,numeric(3),1)
+    api.finish(lab.j,api.claim(lab.j),numeric(3))
+    review=lab.assign(b).json()
+    assert review['history']==origin['history'] and review['base']==1
+    assert lab.http.get(lab.base+'/packet/2/0',headers=b).status_code==403
+    assert lab.send(b,numeric(2)).json()['state']=='matched'
+    assert lab.checks(a)[0]['lag']==1 and lab.j.available()['version']==3
+
+
+def test_peer_102_updates_use_102_blocks_across_restarts(peer_lab,numeric,monkeypatch):
+    lab=peer_lab
+    monkeypatch.setattr(api,'SNAP_BYTES',12)
+    for n in range(102):
+        if n%3==0:
+            a,b=lab.user('source'+str(n)),lab.user('reviewer'+str(n),'CUDA','torch-lean')
+        if n and n%16==0:
+            with lab.j.write() as db:
+                raw=bytes([n])*12
+                lab.j.snap_path(n).write_bytes(raw)
+                db.execute('INSERT INTO snapshots VALUES(?,?)',(n,hashlib.sha256(raw).hexdigest()))
+            lab.j=api.Journal(lab.j.inbox,long=True)
+        turn=n%3
+        first=lab.assign(a,turn).json()
+        assert first['block']==first['base']==n
+        data=numeric(1+n/2)
+        assert lab.send(a,data,turn).json()['state']=='queued'
+        second=lab.assign(b,turn).json()
+        assert second['role']=='reviewer'
+        assert all(first[k]==second[k] for k in ('block','base','snapshot','history'))
+        assert lab.send(b,data,turn).json()['state']=='matched'
+        assert lab.j.available()['version']==n+1
+    assert lab.assign(lab.user('late')).status_code==410
+    with lab.j.write() as db:
+        assert db.execute('SELECT count(*) FROM turns WHERE id>0').fetchone()[0]==102
+        assert db.execute('SELECT count(*) FROM turns WHERE id<0 AND version IS NULL').fetchone()[0]==102
+        assert db.execute('SELECT count(*) FROM parts WHERE id<0').fetchone()[0]==0
+
+
+def test_peer_resume_partial_upload_and_changed_identity(peer_lab,numeric,monkeypatch):
+    lab=peer_lab
+    a,b=lab.user('a'),lab.user('b')
+    b['X-Seneca-Memory']='small'
+    lab.assign(a)
+    lab.send(a,numeric())
+    monkeypatch.setitem(wire.LONG,'part',2048)
+    assert lab.assign(b).json()['role']=='reviewer'
+    assert lab.send(b,numeric()).json()['offset']==2048
+    assert lab.assign(dict(b,**{'X-Seneca-Memory':'large'})).status_code==409
+    assert lab.assign(dict(b,**{'X-Seneca-Trainer':'0'*40})).status_code==409
+    assert lab.assign(b).json()['offset']==2048
+    assert lab.send(b,numeric(2),pos=2048).status_code==409
+    assert lab.send(b,numeric(),pos=2048).json()['state']=='matched'
+    assert lab.j.available()['version']==1
+
+
+def test_peer_mixed_profile_preference_and_last_version(peer_lab,numeric,monkeypatch):
+    lab=peer_lab
+    monkeypatch.setitem(wire.LONG,'versions',1)
+    # Both producers start before either packet is available.
+    a,b,c,d=lab.user('a'),lab.user('b','CUDA'),lab.user('c','ROCM','torch-tuned'),lab.user('d','CUDA','torch-tuned')
+    lab.assign(a)
+    lab.assign(b)
+    lab.send(a,numeric())
+    lab.send(b,numeric(2))
+    assert lab.assign(c).json()['block']==1
+    assert lab.assign(d).json()['block']==0
+    assert lab.send(c,numeric(2)).json()['state']=='matched'
+    assert lab.send(d,numeric()).json()['state']=='closed'
+    assert lab.j.available()['version']==1 and lab.checks(a)[0]['state']=='closed'
+
+
+def test_packaged_peer_mode_uses_independent_worker(peer_lab,tmp_path,numeric,monkeypatch):
+    import importlib
+    from pathlib import Path
+    import sys
+    from types import SimpleNamespace
+    harness=Path(__file__).parents[1]/'scripts/crowd_lab'
+    monkeypatch.syspath_prepend(str(harness))
+    monkeypatch.syspath_prepend(str(harness/'kit'))
+    monkeypatch.setitem(sys.modules,'full_wire',wire)
+    monkeypatch.delitem(sys.modules,'full_client',raising=False)
+    client=importlib.import_module('full_client')
+    lab=peer_lab
+    class Opener:
+        def open(self,req,timeout):
+            assert req.full_url.startswith(client.SITE+'/full-long/')
+            res=lab.http.request(req.method,lab.base+req.full_url.split('/full-long')[1],
+                                 headers=dict(req.header_items()),content=req.data)
+            assert res.status_code==200,res.status_code
+            return io.BytesIO(res.content)
+    monkeypatch.setattr(client.urllib.request,'build_opener',lambda *args:Opener())
+    client.available(peer=True)
+    with monkeypatch.context() as disabled:
+        disabled.delenv('SENECA_LAB_PEER_CHECKS')
+        with pytest.raises(client.PeerUnavailable):
+            client.available(peer=True)
+        client.available()
+    def participant(network,backend,case):
+        ticket=lab.user(network,backend,case)['Authorization'].split()[1]
+        cache=SimpleNamespace(peer_backend=backend,memory_tier='medium',
+                              quick=lambda *a,**kw:case,remember=lambda *a:None)
+        events=[]
+        def launch(dest,n,profile,relay,**kwargs):
+            if network=='second':
+                kwargs['progress_check']()
+            assert n==40 and profile==case
+            assert relay.assignment['sha'] is None and relay.assignment['block']==0
+            assert relay.assignment['history']==[]
+            relay.prepare(dest)
+            (dest/'packet.bin').write_bytes(numeric())
+            return dict(status='ok',backend=backend,kernel=profile.split('-')[0],precision='bf16',steps=n)
+        root=tmp_path/network
+        placement=client.AsyncPlan(root,launch,lambda:None,cache=cache,optimize=False,direct=True)
+        client.submit_turn(root,ticket,0,launch,lambda:None,
+                           lambda name,**d:events.append((name,d)),placement=placement)
+        assert events[0]==('peer_role',dict(phase='producer' if network=='first' else 'reviewer'))
+        return ticket
+    a=participant('first','CUDA','fla-tuned')
+    assert client.read_checks(a,count=1)['phase']=='P'
+    b=participant('second','ROCM','torch-lean')
+    assert client.read_checks(b,count=1)['phase']=='V'
+    assert client.read_checks(a,count=1)['phase']=='A'
+    assert lab.j.available()['version']==1

@@ -83,8 +83,8 @@ def compare(root, launch, case='auto-bf16', *, live=False):
         result=launch(root/label,COMPARE,profile,tuning=spec,extra={'SENECA_PAIR_KEY':key})
         # The ephemeral board match and random key never enter the saved report.
         row=rows[label]={k:v for k,v in result.items() if k!='pair'}
-        check=assess(baseline if label!='baseline' else result,result,label=='client-4.55-planner')
-        if (label=='client-4.55-fixed' and check=='matched' and
+        check=assess(baseline if label!='baseline' else result,result,label=='client-4.60-planner')
+        if (label=='client-4.60-fixed' and check=='matched' and
                 any(baseline.get(k)!=result.get(k) for k in ('block_ids','resident','chunk'))):
             check='client chose a different placement'
         row['check']=check
@@ -99,8 +99,8 @@ def compare(root, launch, case='auto-bf16', *, live=False):
         return finish('Baseline unavailable. Keeping the original profile.')
     profile=baseline['placement_case']
     if live:
-        _, fixed=run('client-4.55-fixed',dict(mode='live',compiled=baseline['compiled']),profile)
-        _, native=run('client-4.55-planner',dict(mode='native'),profile)
+        _, fixed=run('client-4.60-fixed',dict(mode='live',compiled=baseline['compiled']),profile)
+        _, native=run('client-4.60-planner',dict(mode='native'),profile)
         count=(fixed=='matched')+(native=='matched')
         return finish(f'{count}/2 local comparisons matched the baseline workload. No live task was requested.')
     best=baseline

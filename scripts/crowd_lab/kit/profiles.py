@@ -51,7 +51,7 @@ def describe(folder):
             detail=f"{r['tok_s']:,.0f} tok/s  {r['peak_mib']/1024:.2f} GiB  CE {r['ce']:.4f}"
         else:
             detail=r['status']
-        label='Torch FP32 (4.55)' if case=='torch-production' else 'BF16 '+case.replace('-',' ')
+        label='Torch FP32 (4.60)' if case=='torch-production' else 'BF16 '+case.replace('-',' ')
         lines.append(f"{label:19} {detail}")
     if 'fla-matched' in good and 'torch-matched' in good:
         a,b=good['fla-matched'],good['torch-matched']

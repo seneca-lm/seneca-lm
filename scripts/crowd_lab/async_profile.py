@@ -25,6 +25,9 @@ class ProfileFailed(Nope):
 class ProfileCache:
     def __init__(self, work, exe):
         device, memory, self.fla = selected_device(exe)
+        # Only a coarse capability tier may leave the device in peer mode.
+        self.memory_tier = ('small' if memory<12*1024 else 'medium' if memory<20*1024
+                            else 'large') if memory else None
         cap = os.getenv('SENECA_DESKTOP_CAP') if os.getenv('SENECA_DESKTOP') == '1' else None
         self.small = memory < 15 * 1024 or (cap is not None and float(cap) < 13.13)
         key = ['async-bf16-v1', RELEASE, REV, LAB['profile'], device, memory, self.fla, cap]

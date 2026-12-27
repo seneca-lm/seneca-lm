@@ -206,8 +206,8 @@ def test_unmatched_fixed_settings_reported_without_speed_claim(lab,tmp_path):
     lab.tune.compare(tmp_path,launch,live=True)
     report=json.loads((tmp_path/'comparison.json').read_text())
     assert report['decision'].startswith('1/2')
-    assert 'change_pct' not in report['runs']['client-4.55-fixed']
-    assert report['runs']['client-4.55-planner']['change_pct']==0
+    assert 'change_pct' not in report['runs']['client-4.60-fixed']
+    assert report['runs']['client-4.60-planner']['change_pct']==0
 
 
 def test_only_confirmed_plan_is_reused_in_reference_runs(lab,tmp_path,monkeypatch):
@@ -436,7 +436,7 @@ def test_host_retry_is_bounded_and_can_be_cancelled(async_lab,tmp_path,reason):
     assert not (tmp_path/'packet.bin').exists()
 
 
-@pytest.mark.parametrize('startup',['quick','cached','direct','optimize','pause','repeat','outlier'])
+@pytest.mark.parametrize('startup',['quick','cached','direct','optimize','pause','repeat','outlier','peer'])
 def test_desktop_pilot_runs_private_probes_then_only_uploads_the_three_full_packets(
         async_lab,tmp_path,monkeypatch,startup):
     from contextlib import nullcontext
@@ -457,18 +457,27 @@ def test_desktop_pilot_runs_private_probes_then_only_uploads_the_three_full_pack
     cache.measure('fla-tuned',70)
     if startup in ('cached','optimize','outlier'):
         cache.remember('fla-tuned')
+    monkeypatch.setattr(importlib.import_module('setup_env'),'selected_backend',lambda exe:'CUDA')
     stages=[]
     def request(path,auth=None,*,body=None,headers=None,**kwargs):
         if path=='study':
-            return dict(version=0,spec=client.SPEC)
+            return dict(version=0,spec=client.SPEC,peers='blind-v1')
         assert auth in (ticket,other)
         index=len(uploads)-(3 if auth==other else 0)
+        if path.startswith('peer/'):
+            assert startup=='peer' and path==f'peer/{index}/heartbeat'
+            return dict(active=True)
         if path=='receipt':
             return dict(checks=[dict(turn=i,state='queued') for i in range(3)])
         if body==b'':
             if startup=='pause' and path=='turn/0' and index==1:
                 return dict(epoch='0'*32,state='queued')
             assert path=='turn/'+str(index)
+            if startup=='peer':
+                assert headers['X-Seneca-Backend']=='CUDA' and headers['X-Seneca-Memory']=='medium'
+                assert headers['X-Seneca-Peer']=='blind-v1'
+                return dict(epoch='0'*32,block=index,state='uploading',base=0,history=[],
+                            offset=0,sha=None,profile='fla-tuned',role='reviewer')
             return dict(epoch='0'*32,block=len(uploads),state='uploading',base=0,history=[],
                         offset=0,sha=None,profile=None)
         assert path==f'turn/{index}/0'
@@ -518,12 +527,16 @@ def test_desktop_pilot_runs_private_probes_then_only_uploads_the_three_full_pack
         choose=lambda *a,**k:'python',reserve=reserve,invoke=invoke,prepare_windows=lambda _:None,
         verify_windows=lambda _:None,verify=lambda _:None,checkpoint=lambda:tmp_path,
         call=lambda _:dict(assignment=desktop.PLAN,beta4=desktop.LAB))
-    mode={'optimize':'pilot_optimize','direct':'pilot_direct'}.get(startup,'pilot')
+    mode={'optimize':'pilot_optimize','direct':'pilot_direct','peer':'pilot_peer'}.get(startup,'pilot')
     def run():
         desktop.execute(app,mode,False,lambda:None,lambda name,**d:events.append((name,d)),
                         stop=stop,repeat=startup=='repeat')
     run()
-    folder=tmp_path/'full-long'
+    folder=tmp_path/('full-peer' if startup=='peer' else 'full-long')
+    if startup=='peer':
+        assert [d['phase'] for k,d in events if k=='peer_role']==['reviewer']*3
+        assert not (tmp_path/'async-start.json').exists()
+        assert not (tmp_path/'full-long').exists()
     if startup=='pause':
         assert events[-1][0]=='paused' and len(uploads)==1
         assert not (folder/'finished').exists()
@@ -548,6 +561,23 @@ def test_desktop_pilot_runs_private_probes_then_only_uploads_the_three_full_pack
         assert not phases and stages==([16] if startup in ('quick','pause','repeat') else [])+[40]*total
     assert 'never-store-this' not in str(events)
     assert events[-1][0]==('enrollment_limit' if startup=='repeat' else 'done')
+
+
+def test_async_resume_does_not_mix_peer_consent(async_lab,tmp_path):
+    import os
+    c=async_lab.client
+    assert c.study_folder(tmp_path,False)==tmp_path/'full-study'
+    normal=c.study_folder(tmp_path,True)
+    peer=c.study_folder(tmp_path,True,peer=True)
+    for folder in (normal,peer):
+        folder.mkdir()
+        (folder/'session.token').write_text(folder.name)
+    app=SimpleNamespace(reserve=lambda p,mode:(p/'session.token').read_text())
+    for current in (normal,peer,normal):
+        for folder in (normal,peer):
+            os.utime(folder/'session.token',(1000,1000))
+        assert c.reserve(app,current)==current.name
+        assert c.study_folder(tmp_path,False)==current
 
 
 @pytest.mark.parametrize('answer,mode',[('','pilot'),('d','pilot_direct'),('O','pilot_optimize')])
