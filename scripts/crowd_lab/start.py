@@ -345,7 +345,7 @@ def main():
     repeat=sys.argv[1:]==['--repeat']
     if sys.argv[1:] and not repeat:
         raise RuntimeError('Use --spk3-check, --tune, --live-compare, --async, --async-results, --compare, --send-comparison, --repeat, --setup, --check, --results or no arguments.')
-    print('SENECA  |  Crowd-v1.7  |  GPU study   |   Beta 4.18\n')
+    print('SENECA  |  Crowd-v1.7  |  GPU study   |   Beta 4.19\n')
     print('For a local memory test use TUNE.cmd or bash start.sh --tune.')
     print('Compare clients 4.49 and 4.60 locally with LIVE-COMPARE.cmd or bash start.sh --live-compare.')
     print('For the longer asynchronous run, use ASYNC.cmd or bash start.sh --async.')

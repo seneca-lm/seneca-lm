@@ -56,6 +56,15 @@ def protect_controls(optimizers, steps, control_size, *, gpu=None, backend=None,
     for opt in optimizers:
         if '8bit' not in type(opt).__name__:
             continue
+        if backend == 'MPS':
+            # MpsAdamW8bit reads the cutoff from each parameter group,
+            # unlike bitsandbytes. Protect controls before allocating state.
+            for group in opt.param_groups:
+                limit = group['min_8bit_size']
+                if type(limit) is not int or limit < 0:
+                    raise ValueError('Unsupported Metal AdamW8bit state threshold')
+                group['min_8bit_size'] = max(limit, control_size + 1)
+            continue
         limit = opt.args.min_8bit_size
         if type(limit) is not int or limit < 0:
             raise ValueError('Unsupported AdamW8bit state threshold')

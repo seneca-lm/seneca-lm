@@ -100,6 +100,8 @@ def _attempt(python,cache,out,scratch,n,check,extra,case,relay,tuning,attention)
             env.update(CUDA_VISIBLE_DEVICES='',HIP_VISIBLE_DEVICES='',ROCR_VISIBLE_DEVICES='',
                        OMP_NUM_THREADS=str(min(16,max(1,(os.cpu_count() or 2)//2))),
                        MKL_NUM_THREADS=str(min(16,max(1,(os.cpu_count() or 2)//2))))
+        if case=='torch-mps' and os.getenv('CROWDGPT_MPS_ADAMW8BIT','').strip().lower() in ('0','false','no','off'):
+            env['CROWDGPT_MPS_ADAMW8BIT']='0'
         env['SENECA_LAB_ATTN'] = attention
         if check:
             check()

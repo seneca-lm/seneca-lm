@@ -8,7 +8,7 @@ from sketch import measure
 from study import hardware
 from live_view import publish as send_frame, rate
 from lab_attention import Attention
-from profiles import PROBES, TRIAL, COMPARE, settings, FP32, precision
+from profiles import PROBES, TRIAL, COMPARE, settings, FP32, precision, mps_plan
 
 progress = dict(phase='startup',steps=0)
 plan = {}
@@ -165,7 +165,8 @@ def run(case,cache,out,n):
     # comparison, the old 8-step protocol and explicit low-memory retries.
     if case=='auto-bf16':
         case=kind+'-tuned'
-    policy=settings(case,budget,total,gpu,backend,legacy=legacy or mode=='live')
+    mps_safe = backend=='MPS' and os.environ.get('SENECA_MPS_SAFE')=='1'
+    policy=settings(case,budget,total,gpu,backend,legacy=legacy or mode=='live' or mps_safe)
     if mode=='native':
         policy=dict(serial=False,compile=True,chunk=None,ckpt=None)
     if mode=='live':
@@ -205,8 +206,12 @@ def run(case,cache,out,n):
             num_oom += 1
             progress.setdefault('first_oom',progress['phase'])
         print(m,flush=True)
-    opt = 'adamw32' if portable else 'adamw8bit'
-    forced = portable or c.placement._cohort_predegrade(2,c.batch_sizing.recommend_batch_size_v17(4096,force_mode=opt))
+    if backend=='MPS':
+        opt,forced = mps_plan(c,policy)
+        print('MPS |', 'serial fallback' if mps_safe else 'live planner', opt, flush=True)
+    else:
+        opt = 'adamw32' if portable else 'adamw8bit'
+        forced = portable or c.placement._cohort_predegrade(2,c.batch_sizing.recommend_batch_size_v17(4096,force_mode=opt))
     forced = forced or policy['serial']
     width = 2 if bf else 4
     offload = not portable and c.offload_plan.decide(backend,d,opt,2,4096,width,emit)
@@ -219,9 +224,13 @@ def run(case,cache,out,n):
     attention = dispatch.select(torch,c,d,bf,dtype,emit)
     progress['phase'] = 'model'
     snapshot(out)
+    # Live FP32 cohorts disable BF16 activation compression. The frozen
+    # 4.49 controls predate this argument and must never receive it.
+    mps_args = dict(allow_bf16_saved_acts=False) if backend=='MPS' and not mps_safe else {}
     model = c.crowd_v17.CrowdV17(backend,d,deltanet_kernel=kind,bs=2,sl=4096,
                 gpu_layers=0 if optimizing or backend=='CPU' else None,
-                u8_override=not portable,act_bytes_override=width,force_head_cpu=forced,optim_offload=offload)
+                u8_override=opt=='adamw8bit',act_bytes_override=width,force_head_cpu=forced,optim_offload=offload,
+                **mps_args)
     if optimizing:
         from placement_test import place
         place(model,spec)

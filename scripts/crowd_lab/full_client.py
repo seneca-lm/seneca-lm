@@ -217,6 +217,7 @@ class AsyncPlan:
     def __init__(self, path, launch, check, *, cache=None, optimize=True, direct=False):
         self.choice=None
         self.profile=None
+        self.mps_safe=False
         self.cache=cache
         self.path=path
         self.optimize=optimize
@@ -257,6 +258,25 @@ class AsyncPlan:
         check()
 
     def run(self, launch, dest, case, relay, check):
+        if case=='torch-mps':
+            check()
+            if self.mps_safe:
+                return launch(dest,SPEC['steps'],case,relay,retry=True)
+            result=launch(dest,SPEC['steps'],case,relay)
+            # Only restart a failed local computation. Never replace an upload,
+            # retry a timeout or cancel, or change the device, block or FP32 profile.
+            if result['status'] not in ('oom','centroid_outlier','grad_error','kernel_fallback') and not (
+                    result['status']=='failed' and result.get('phase') in
+                    ('model','compile','optimizer','forward_backward')):
+                return result
+            check()
+            if (dest/'packet.bin').exists():
+                raise Nope('Unexpected packet after failed MPS attempt')
+            if (dest/'run.log').exists():
+                (dest/'run.log').replace(dest/'first-attempt.log')
+            self.mps_safe=True
+            print('MPS | Retrying this block once with the serial FP32 plan.',flush=True)
+            return launch(dest,SPEC['steps'],case,relay,retry=True)
         if self.choice and case==self.profile:
             # A failed attempt must never leave a packet that resume could send.
             # Stage on the same volume and publish only a completed local update.
@@ -297,7 +317,7 @@ def encode_block(launch, dest, best, relay, check, placement):
     if trial['status']!='centroid_outlier':
         return trial
     if best in ('torch-cpu','torch-mps'):
-        # Already using FP32 Adam. The fallback would repeat the same calculation.
+        # CPU and the final MPS fallback already use FP32 Adam.
         from async_profile import EncodeFailed
         raise EncodeFailed('Async update outside the numeric limit. No upload for this block.')
     check()

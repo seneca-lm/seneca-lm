@@ -617,7 +617,85 @@ def test_host_retry_is_bounded_and_can_be_cancelled(async_lab,tmp_path,reason):
     assert not (tmp_path/'packet.bin').exists()
 
 
-@pytest.mark.parametrize('startup',['quick','cached','direct','optimize','pause','repeat','outlier','peer'])
+@pytest.mark.parametrize('opt,estimate,forced',[('adamw8bit',4,False),('adamw32',2,False),('adamw32',1,True)])
+def test_mps_follows_live_fp32_cohort_planner(lab,opt,estimate,forced):
+    profiles=importlib.import_module('profiles')
+    seen=[]
+    def recommend(sl,force_mode):
+        seen.append((sl,force_mode))
+        return estimate
+    c=SimpleNamespace(
+        optim_capability=SimpleNamespace(_predict_optim=lambda backend:opt if backend=='MPS' else None),
+        batch_sizing=SimpleNamespace(recommend_batch_size_v17=recommend),
+        placement=SimpleNamespace(_cohort_predegrade=lambda bs,est:bs>est))
+    plan=profiles.settings('torch-mps',24,32,'MPS','MPS')
+    assert plan==dict(serial=False,compile=True,chunk=None,ckpt=None)
+    assert profiles.mps_plan(c,plan)==(opt,forced)
+    safe=profiles.settings('torch-mps',24,32,'MPS','MPS',legacy=True)
+    assert safe==profiles.settings('torch-cpu',24,32,'CPU','CPU')
+    assert safe==dict(serial=True,compile=False,chunk=128,ckpt=28)
+    assert profiles.mps_plan(c,safe)==('adamw32',True)
+    assert seen==[(4096,opt)]
+
+
+def test_metal_adam_protects_all_spk3_control_groups(async_lab):
+    gpu=importlib.import_module('full_gpu')
+    metal=type('MpsAdamW8bit',(),{})()
+    metal.param_groups=[dict(min_8bit_size=v) for v in (4096,6144,8192)]
+    gpu.protect_controls([metal],8,6144,backend='MPS')
+    assert metal.param_groups[0]['min_8bit_size']==4096
+    gpu.protect_controls([object(),metal],40,6144,backend='MPS')
+    assert [g['min_8bit_size'] for g in metal.param_groups]==[6145,6145,8192]
+    metal.param_groups[0]['min_8bit_size']=-1
+    with pytest.raises(ValueError,match='Metal'):
+        gpu.protect_controls([metal],40,6144,backend='MPS')
+
+
+@pytest.mark.parametrize('status,phase,repeat',[
+    ('oom','model',True),('failed','optimizer',True),('failed','compile',True),
+    ('centroid_outlier','encode',True),('grad_error','optimizer',True),
+    ('time_limit','optimizer',False),('failed','encode',False),('runtime_exit','startup',False),
+    ('low_budget','startup',False),('ok','encode',False)])
+def test_mps_fallback_is_bounded_and_preserves_input(async_lab,tmp_path,status,phase,repeat):
+    client=async_lab.client
+    cache=SimpleNamespace(single='torch-mps',quick=lambda *a,**k:'torch-mps')
+    plan=client.AsyncPlan(tmp_path,None,lambda:None,cache=cache)
+    calls=[]
+    pilot=object()
+    def launch(dest,n,case,relay,retry=False):
+        assert relay is pilot and case=='torch-mps' and n==40
+        calls.append(retry)
+        (dest/'run.log').write_text(str(retry))
+        return dict(status=status,phase=phase)
+    plan.run(launch,tmp_path,'torch-mps',pilot,lambda:None)
+    assert calls==([False,True] if repeat else [False])
+    assert not (tmp_path/'packet.bin').exists()
+    if repeat:
+        assert (tmp_path/'first-attempt.log').read_text()=='False'
+        plan.run(launch,tmp_path,'torch-mps',pilot,lambda:None)
+        assert calls==[False,True,True]
+
+
+def test_mps_no_restart_after_cancel_or_existing_packet(async_lab,tmp_path):
+    client=async_lab.client
+    cache=SimpleNamespace(single='torch-mps',quick=lambda *a,**k:'torch-mps')
+    plan=client.AsyncPlan(tmp_path,None,lambda:None,cache=cache)
+    def launch(*args):
+        return dict(status='oom')
+    checks=iter([False,True])
+    def check():
+        if next(checks):
+            raise InterruptedError()
+    with pytest.raises(InterruptedError):
+        plan.run(launch,tmp_path,'torch-mps',None,check)
+    (tmp_path/'packet.bin').write_bytes(b'existing')
+    with pytest.raises(client.Nope,match='Unexpected packet'):
+        plan.run(launch,tmp_path,'torch-mps',None,lambda:None)
+    assert (tmp_path/'packet.bin').read_bytes()==b'existing'
+    assert not plan.mps_safe
+
+
+@pytest.mark.parametrize('startup',['quick','cached','direct','optimize','pause','repeat','outlier','peer','mps'])
 def test_desktop_pilot_runs_private_probes_then_only_uploads_the_three_full_packets(
         async_lab,tmp_path,monkeypatch,startup):
     from contextlib import nullcontext
@@ -635,14 +713,20 @@ def test_desktop_pilot_runs_private_probes_then_only_uploads_the_three_full_pack
     profile=importlib.import_module('async_profile')
     monkeypatch.setattr(profile,'selected_device',lambda exe:('a'*64,16384,True))
     cache=profile.ProfileCache(tmp_path,'python')
-    cache.measure('fla-tuned',70)
+    case_name='torch-mps' if startup=='mps' else 'fla-tuned'
+    if startup=='mps':
+        env=importlib.import_module('setup_env')
+        monkeypatch.setattr(env,'choose_async',lambda *a,**k:'python')
+        monkeypatch.setattr(env,'async_profile',lambda exe:case_name)
+        cache.configure(case_name)
+    cache.measure(case_name,70)
     if startup in ('cached','optimize','outlier'):
         cache.remember('fla-tuned')
     monkeypatch.setattr(importlib.import_module('setup_env'),'selected_backend',lambda exe:'CUDA')
     stages=[]
     def request(path,auth=None,*,body=None,headers=None,**kwargs):
         if path=='study':
-            return dict(version=0,spec=client.SPEC,peers='blind-v1')
+            return dict(version=0,spec=client.SPEC,peers='blind-v1',fp32=['torch-mps'])
         assert auth in (ticket,other)
         index=len(uploads)-(3 if auth==other else 0)
         if path.startswith('peer/'):
@@ -662,7 +746,7 @@ def test_desktop_pilot_runs_private_probes_then_only_uploads_the_three_full_pack
             return dict(epoch='0'*32,block=len(uploads),state='uploading',base=0,history=[],
                         offset=0,sha=None,profile=None)
         assert path==f'turn/{index}/0'
-        assert headers['X-Seneca-Profile']=='fla-tuned'
+        assert headers['X-Seneca-Profile']==case_name
         assert 'PAIR' not in str(headers) and 'never-store-this' not in str(headers)
         uploads.append(body)
         return dict(offset=len(body),state='queued')
@@ -678,7 +762,13 @@ def test_desktop_pilot_runs_private_probes_then_only_uploads_the_three_full_pack
                 return probe()
             return probe(tok_s=1400,window_s=[47]*3,resident=tuning['resident'],peak_mib=4700)
         assert n==40
-        if startup=='outlier':
+        if startup=='mps':
+            assert case=='torch-mps' and tuning is None
+            if len(stages)==1:
+                assert extra is None
+                return dict(status='oom')
+            assert extra=={'SENECA_MPS_SAFE':'1'}
+        elif startup=='outlier':
             if len(stages)==1:
                 assert extra is None
                 return dict(status='centroid_outlier',phase='encode')
@@ -693,6 +783,8 @@ def test_desktop_pilot_runs_private_probes_then_only_uploads_the_three_full_pack
             stop.set()
             check()
         (dest/'packet.bin').write_bytes(b'update'+bytes([len(uploads)]))
+        if startup=='mps':
+            return probe(steps=40,backend='MPS',kernel='torch',precision='fp32')
         return probe(steps=40)
     def reserve(path,*,mode):
         assert mode=='async'
@@ -710,7 +802,7 @@ def test_desktop_pilot_runs_private_probes_then_only_uploads_the_three_full_pack
     mode={'optimize':'pilot_optimize','direct':'pilot_direct','peer':'pilot_peer'}.get(startup,'pilot')
     def run():
         desktop.execute(app,mode,False,lambda:None,lambda name,**d:events.append((name,d)),
-                        stop=stop,repeat=startup=='repeat')
+                        stop=stop,repeat=startup=='repeat',target='mps' if startup=='mps' else None)
     run()
     folder=tmp_path/('full-peer' if startup=='peer' else 'full-long')
     if startup=='peer':
@@ -729,10 +821,13 @@ def test_desktop_pilot_runs_private_probes_then_only_uploads_the_three_full_pack
     assert ticket not in str(events) and other not in str(events)
     assert [d['phase'] for k,d in events if k=='verification'][-1]=='P'*total
     assert [d['eta'] for k,d in events if k=='session' and d.get('case')][0]==210
-    assert cache.read()=='fla-tuned'
+    # MPS skips calibration. The fallback is scoped to this activation.
+    assert cache.read()==(None if startup=='mps' else case_name)
     assert uploads==[b'update'+bytes([i]) for i in range(total)]
     phases=[x['phase'] for k,x in events if k=='stage' and 'phase' in x]
-    if startup=='optimize':
+    if startup=='mps':
+        assert phases==['fallback']*3 and stages==[40]*4
+    elif startup=='optimize':
         assert phases==['baseline','candidate','candidate','tuned','tuned','tuned']
         assert stages.count(16)==4
     elif startup=='outlier':

@@ -19,9 +19,9 @@ def precision(case):
 def settings(case, budget, total, gpu, backend, *, legacy=False):
     kernel, variant = case.split('-')
     small = total < 15 or budget < 13.13
-    if variant in ('cpu', 'mps'):
+    if variant == 'cpu' or (variant == 'mps' and legacy):
         return dict(serial=True,compile=False,ckpt=28,chunk=128)
-    if variant in ('production', 'fp32') or (variant == 'tuned' and not legacy):
+    if variant in ('production', 'fp32', 'mps') or (variant == 'tuned' and not legacy):
         # The pinned production planner makes its own placement and compile decisions.
         return dict(serial=False,compile=True,ckpt=None,chunk=None)
     if variant == 'lean':
@@ -36,6 +36,15 @@ def settings(case, budget, total, gpu, backend, *, legacy=False):
         return dict(serial=False,compile=False,ckpt=8,chunk=1024)
     return dict(serial=False,compile=True,ckpt=16 if budget>=24 else 28,
                 chunk=512 if budget>=22 else 256)
+
+
+def mps_plan(client, policy):
+    """Match the live FP32 cohort's planner inputs for two 4096-token rows."""
+    if policy['serial']:
+        return 'adamw32', True
+    opt = client.optim_capability._predict_optim('MPS')
+    estimate = client.batch_sizing.recommend_batch_size_v17(4096, force_mode=opt)
+    return opt, client.placement._cohort_predegrade(2, estimate)
 
 def rank(trials):
     # Reject interrupted runs, FP32 controls and over-budget probes when a safer run exists.

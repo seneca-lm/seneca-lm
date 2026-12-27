@@ -157,6 +157,8 @@ def execute(app, mode, install, check, display=None, *, repeat=False, stop=None,
                                  'baseline' if tuning['mode']=='baseline' else 'candidate')
             elif retry:
                 detail['phase']='fallback'
+                if case=='torch-mps':
+                    options=dict(extra={'SENECA_MPS_SAFE':'1'})
             notify('stage', case=case, total=n, **detail)
             value = app.invoke(exe, data, dest, app.WORK/'cache', n,
                                check=progress_check or check, case=case, relay=relay, **options)
